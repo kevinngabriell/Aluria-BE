@@ -1,4 +1,6 @@
 <?php
+// CLI only: never run over HTTP (BE-CORE-01).
+if (PHP_SAPI !== "cli") { http_response_code(404); exit; }
 /**
  * Applies v56_warehouse_receive_delivery_link.md — schema + permission seed.
  * Idempotent: every ALTER/INSERT checks information_schema / existing rows first.

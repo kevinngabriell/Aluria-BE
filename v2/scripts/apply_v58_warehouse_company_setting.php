@@ -1,4 +1,6 @@
 <?php
+// CLI only: never run over HTTP (BE-CORE-01).
+if (PHP_SAPI !== "cli") { http_response_code(404); exit; }
 /**
  * Applies v58_warehouse_company_setting.md — schema only.
  * Idempotent: every CREATE checks information_schema first.

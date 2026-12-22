@@ -50,9 +50,13 @@ disk. Pretty URLs like `/v2/account/login` aren't real files — only
 404s on every `v2` route before your code ever runs (you'll see PHP's own
 plain-HTML "Not Found" page, not this app's JSON 404).
 
-[`router.php`](../../router.php) (repo root) fixes this: it serves real
-static files as-is and falls back to `v2/index.php` for everything else,
-mirroring what nginx does in production for the v2 route shape.
+[`router.php`](../../router.php) (repo root) fixes this: it sends every
+request to `v2/index.php`, mirroring what nginx does in production for the
+v2 route shape. It deliberately does **not** serve files from disk, so
+`.env`, `scripts/`, `storage/`, `docs/` and the rest of the repo are never
+reachable over HTTP. Production must apply the same rules via
+[`deploy/nginx/venken-api-hardening.conf`](../../deploy/nginx/venken-api-hardening.conf).
+Scripts in `v2/scripts/` only run from the CLI (`php v2/scripts/<name>.php`).
 
 ## Why nginx is required too
 

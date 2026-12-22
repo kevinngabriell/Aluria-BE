@@ -1,5 +1,13 @@
 RewriteEngine On
 
+# Never serve dotfiles (.env, .git, .htaccess-adjacent secrets) or non-public
+# directories over HTTP. Must come before every other rule.
+<FilesMatch "^\.">
+    Require all denied
+</FilesMatch>
+RewriteRule (^|/)\.(?!well-known/) - [F,L]
+RewriteRule ^(scripts|storage|docs|migrations|helpers|connection)(/|$) - [F,L]
+
 # CORS headers on every response (including errors)
 Header always set Access-Control-Allow-Origin "*"
 Header always set Access-Control-Allow-Methods "GET, POST, PUT, PATCH, DELETE, OPTIONS"

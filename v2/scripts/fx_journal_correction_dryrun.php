@@ -1,4 +1,6 @@
 <?php
+// CLI only: never run over HTTP (BE-CORE-01).
+if (PHP_SAPI !== "cli") { http_response_code(404); exit; }
 /**
  * F0-2 dry-run: finds General Journal entries posted before the P0-1 fix
  * (purchase_invoice recognition + finance_payment settlement) that were posted
