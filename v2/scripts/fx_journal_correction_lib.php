@@ -1,4 +1,6 @@
 <?php
+// CLI only: never run over HTTP (BE-CORE-01).
+if (PHP_SAPI !== "cli") { http_response_code(404); exit; }
 /**
  * Shared logic for the P0-1 FX journal correction (dry-run + actual apply).
  * Kept in one place so the script that WRITES to prod computes the exact same

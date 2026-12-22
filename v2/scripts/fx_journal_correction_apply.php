@@ -1,4 +1,6 @@
 <?php
+// CLI only: never run over HTTP (BE-CORE-01).
+if (PHP_SAPI !== "cli") { http_response_code(404); exit; }
 /**
  * F0-2 apply: corrects the General Journal entries found by
  * fx_journal_correction_dryrun.php (purchase_invoice recognition +

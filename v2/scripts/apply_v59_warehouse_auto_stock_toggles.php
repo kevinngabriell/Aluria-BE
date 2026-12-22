@@ -1,4 +1,6 @@
 <?php
+// CLI only: never run over HTTP (BE-CORE-01).
+if (PHP_SAPI !== "cli") { http_response_code(404); exit; }
 /**
  * Applies v59_warehouse_auto_stock_toggles.md — schema only.
  * Idempotent: the ALTER checks information_schema first.
