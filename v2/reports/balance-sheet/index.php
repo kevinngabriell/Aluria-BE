@@ -136,13 +136,13 @@ function writeBalanceSheetSection($sheet, $row, $title, $accounts, $total) {
         $name = $account['account_code_name'] . ($account['is_deleted'] ? ' (dihapus)' : '');
         $sheet->setCellValue("A$row", $account['account_code'] ?? '');
         $sheet->setCellValue("B$row", $name);
-        $sheet->setCellValue("C$row", number_format($account['total'], 2));
+        setNumericCell($sheet, "C$row", $account['total'], 2);
         $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
         $row++;
     }
 
     $sheet->setCellValue("B$row", 'TOTAL ' . $title);
-    $sheet->setCellValue("C$row", number_format($total, 2));
+    setNumericCell($sheet, "C$row", $total, 2);
     $sheet->getStyle("B$row:C$row")->getFont()->setBold(true);
     $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     $row++;
@@ -173,13 +173,13 @@ function exportBalanceSheetReport($conn, $company_id, $params) {
     $row++;
 
     $sheet->setCellValue("B$row", 'TOTAL LIABILITAS + EKUITAS');
-    $sheet->setCellValue("C$row", number_format($data['liabilities_and_equity'], 2));
+    setNumericCell($sheet, "C$row", $data['liabilities_and_equity'], 2);
     $sheet->getStyle("B$row:C$row")->getFont()->setBold(true);
     $sheet->getStyle("B$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     $row++;
 
     $sheet->setCellValue("B$row", 'SELISIH (ASET - (L + E))');
-    $sheet->setCellValue("C$row", number_format($data['difference'], 2));
+    setNumericCell($sheet, "C$row", $data['difference'], 2);
     $sheet->setCellValue("A$row", $data['is_balanced'] ? 'SEIMBANG' : 'TIDAK SEIMBANG');
     $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 

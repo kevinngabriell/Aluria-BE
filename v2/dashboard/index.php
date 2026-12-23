@@ -5,20 +5,33 @@ require_once __DIR__ . '/../helpers/cache.php';
 require_once __DIR__ . '/../connection/db.php';
 require_once __DIR__ . '/../helpers/finance_payment.php';
 require_once __DIR__ . '/../helpers/fx_rate.php';
-// Purchase-order status_id literals — same values already relied on by the
-// purchase-order approval flow and the pre-existing overview widgets.
-const PO_STATUS_DRAFT    = 'd7ab6134-d157-11ee-8';
-const PO_STATUS_APPROVED = 'e71e4fc4-d157-11ee-8';
-const PO_STATUS_RECEIVED = 'e73d9d9c-1438-11ef-9';
-const PO_STATUS_INVOICED = 'e4376c01-1438-11ef-9';
+require_once __DIR__ . '/../helpers/report_dates.php';       // isValidYmdDate (BE-HLP-02)
+require_once __DIR__ . '/../helpers/cash_book.php';          // sumber saldo kas bersama (BE-DSH-02)
+require_once __DIR__ . '/../helpers/sales_profit_report.php'; // definisi profit/margin bersama (BE-RPT-10)
+require_once __DIR__ . '/../helpers/invoice_due_date.php';   // jatuh tempo invoice untuk aging (BE-RPT-09)
+require_once __DIR__ . '/../helpers/document_common.php';    // lookup status PO lewat status_code (BE-NIT-06)
 
+// BE-NIT-06: status PO dicari lewat status_code, bukan UUID hard-coded. UUID berbeda tiap environment,
+// jadi dulu widget diam-diam menampilkan nol di environment yang seed-nya lain. Id-nya di-cache per request
+// oleh getDocumentStatusId(). Kalau baris status dengan kode itu belum ada, request gagal keras dengan
+// pesan jelas, bukan menghitung dengan kondisi yang salah.
+function poStatusNotSql($conn, string $column, string $label): string {
+    $status_id = getPurchaseStatusIdByName($conn, $label);
+    if ($status_id === null) {
+        throw new RuntimeException("Status PO '$label' (status_code) belum ada di purchase_status. "
+            . 'Jalankan v2/scripts/apply_document_status_code.php dan cek WARNING-nya.');
+    }
+    return $column . " != '" . mysqli_real_escape_string($conn, $status_id) . "'";
+}
+
+// BE-NIT-10: app_role_id lewat prepared statement, sama dengan userHasPermission (MED-6).
 function getPermittedDashboardKeys($conn, $app_role_id) {
     $permitted = [];
-    $result = mysqli_query($conn, "SELECT p.permission_key
+    $rows = dbAll($conn, "SELECT p.permission_key
         FROM " . CORE_SCHEMA . ".app_role_permission rp
         JOIN " . CORE_SCHEMA . ".app_permission p ON p.permission_id = rp.permission_id
-        WHERE rp.app_role_id = '$app_role_id' AND p.permission_key LIKE 'dashboard.%'");
-    while ($row = mysqli_fetch_assoc($result)) {
+        WHERE rp.app_role_id = ? AND p.permission_key LIKE 'dashboard.%'", [(string)$app_role_id]);
+    foreach ($rows as $row) {
         $permitted[$row['permission_key']] = true;
     }
     return $permitted;
@@ -75,13 +88,12 @@ function buildRevenueTrend($conn, $company_id) {
 
 function buildProfitSummary($conn, $company_id) {
     $result = mysqli_query($conn, "SELECT
-            DATE_FORMAT(sp.created_at, '%Y-%m') AS ym,
+            DATE_FORMAT(" . SALES_PROFIT_DOC_DATE_SQL . ", '%Y-%m') AS ym,
             SUM((spi.price - spi.landed_cost) * spi.quantity) AS profit,
             SUM(spi.price * spi.quantity) AS revenue
-        FROM " . APP_SCHEMA . ".sales_profit sp
-        JOIN " . APP_SCHEMA . ".sales_profit_item spi ON spi.sales_profit_id = sp.id AND spi.deleted_at IS NULL
+        FROM " . salesProfitApprovedFromSql() . "
         WHERE sp.company_id = '$company_id' AND sp.deleted_at IS NULL
-          AND sp.created_at >= DATE_SUB(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 1 MONTH)
+          AND " . SALES_PROFIT_DOC_DATE_SQL . " >= DATE_SUB(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 1 MONTH)
         GROUP BY ym");
 
     $this_month = date('Y-m');
@@ -109,11 +121,11 @@ function buildCashPosition($conn, $company_id) {
 }
 
 function computeCashPosition($conn, $company_id) {
+    // BE-DSH-02: saldo = jumlah signed_amount buku kas (masuk positif, keluar negatif, termasuk pelunasan).
     $result = mysqli_query($conn, "SELECT ba.id, ba.bank_name, ba.bank_number,
-            COALESCE(SUM(ft.amount), 0) AS balance
+            COALESCE(SUM(u.signed_amount), 0) AS balance
         FROM " . APP_SCHEMA . ".bank_account ba
-        LEFT JOIN " . APP_SCHEMA . ".finance_transaction ft
-               ON ft.bank_account_id = ba.id AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
+        LEFT JOIN (" . buildCashBookUnion($company_id) . ") u ON u.bank_account_id = ba.id
         WHERE ba.company_id = '$company_id' AND ba.deleted_at IS NULL
         GROUP BY ba.id, ba.bank_name, ba.bank_number
         LIMIT 100");
@@ -142,12 +154,12 @@ function buildArApSummary($conn, $company_id, $date_to = null) {
 
     $result = mysqli_query($conn, "SELECT
             " . fxSqlReceivableOutstandingIdr() . " AS outstanding,
-            DATEDIFF($as_of_date_expr, DATE_ADD(si.invoice_date, INTERVAL COALESCE(c.customer_top_days, 0) DAY)) AS days_overdue
+            DATEDIFF($as_of_date_expr, " . sqlArDueDate() . ") AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
         LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON si.invoice_display_number = fp.invoice_number AND si.company_id = fp.company_id
         WHERE fp.company_id = '$company_id' AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
-        GROUP BY fp.invoice_number, fp.company_id, si.invoice_date, c.customer_top_days
+        GROUP BY fp.invoice_number, fp.company_id, si.invoice_date, c.customer_top_days, si.due_date
         HAVING outstanding > 0");
     while ($row = mysqli_fetch_assoc($result)) {
         $ar[agingBucket((int)$row['days_overdue'])] = bcadd($ar[agingBucket((int)$row['days_overdue'])], $row['outstanding'], 2);
@@ -155,13 +167,13 @@ function buildArApSummary($conn, $company_id, $date_to = null) {
 
     $result = mysqli_query($conn, "SELECT
             " . fxSqlPayableOutstandingIdr() . " AS outstanding,
-            DATEDIFF($as_of_date_expr, DATE_ADD(pi.invoice_date, INTERVAL COALESCE(pt.days, 0) DAY)) AS days_overdue
+            DATEDIFF($as_of_date_expr, " . sqlApDueDate() . ") AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
         LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = s.supplier_term_id
         LEFT JOIN " . APP_SCHEMA . ".purchase_invoice pi ON pi.invoice_display_number = fp.invoice_number AND pi.company_id = fp.company_id
         WHERE fp.company_id = '$company_id' AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
-        GROUP BY fp.invoice_number, pi.invoice_date, pt.days
+        GROUP BY fp.invoice_number, pi.invoice_date, pt.days, pi.due_date
         HAVING outstanding > 0");
     while ($row = mysqli_fetch_assoc($result)) {
         $ap[agingBucket((int)$row['days_overdue'])] = bcadd($ap[agingBucket((int)$row['days_overdue'])], $row['outstanding'], 2);
@@ -175,10 +187,16 @@ function buildPendingApprovals($conn, $company_id) {
 }
 
 function computePendingApprovals($conn, $company_id) {
-    $po_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".purchase_order
-        WHERE company_id = '$company_id' AND deleted_at IS NULL AND approved_by IS NULL");
-    $so_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_order
-        WHERE company_id = '$company_id' AND deleted_at IS NULL AND approved_by IS NULL");
+    // BE-DSH-02: dokumen yang ditolak atau di-void tidak pernah terisi approved_by, jadi harus dikecualikan
+    // dari "menunggu approval". Kalau tidak, SO yang ditolak terhitung pending selamanya.
+    $po_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".purchase_order po
+        LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = po.status_id
+        WHERE po.company_id = '$company_id' AND po.deleted_at IS NULL AND po.approved_by IS NULL
+          AND COALESCE(ps.status_code, '') NOT IN ('REJECTED', 'VOIDED')");
+    $so_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_order so
+        LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = so.status_id
+        WHERE so.company_id = '$company_id' AND so.deleted_at IS NULL AND so.approved_by IS NULL
+          AND COALESCE(ss.status_code, '') NOT IN ('REJECTED', 'VOIDED')");
 
     return [
         'purchase_orders' => (int)mysqli_fetch_assoc($po_result)['total'],
@@ -296,15 +314,25 @@ function buildFinanceEntriesToday($conn, $company_id) {
 // per tipe akun dengan dua kolom: total bulan berjalan (P&L) dan total sepanjang waktu (neraca).
 function buildAccountTypeTotals($conn, $company_id) {
     return dashboardOnce("account_types:$company_id", function () use ($conn, $company_id) {
-        $result = mysqli_query($conn, "SELECT ac.account_type,
-                COALESCE(SUM(ftd.amount), 0) AS total_all,
-                COALESCE(SUM(CASE WHEN " . currentMonthRangeSql('ft.transaction_date') . " THEN ftd.amount ELSE 0 END), 0) AS total_month
-            FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
-            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
-            JOIN " . APP_SCHEMA . ".account_code ac ON ac.id = ftd.account_code_id
-            WHERE ft.company_id = '$company_id' AND ftd.deleted_at IS NULL
-              AND ac.account_type IN ('revenue', 'expense', 'asset', 'liability', 'equity')
-            GROUP BY ac.account_type");
+        // BE-DSH-02: sumber sama dengan laporan resmi: kas/bank posted DAN jurnal umum posted.
+        $result = mysqli_query($conn, "SELECT src.account_type,
+                COALESCE(SUM(src.amount), 0) AS total_all,
+                COALESCE(SUM(CASE WHEN " . currentMonthRangeSql('src.transaction_date') . " THEN src.amount ELSE 0 END), 0) AS total_month
+            FROM (
+                SELECT ac.account_type, ftd.amount, ft.transaction_date
+                FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
+                JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
+                JOIN " . APP_SCHEMA . ".account_code ac ON ac.id = ftd.account_code_id
+                WHERE ft.company_id = '$company_id' AND ftd.deleted_at IS NULL
+                UNION ALL
+                SELECT ac.account_type, gjd.amount, gj.transaction_date
+                FROM " . APP_SCHEMA . ".general_journal_detail gjd
+                JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
+                JOIN " . APP_SCHEMA . ".account_code ac ON ac.id = gjd.account_code_id
+                WHERE gj.company_id = '$company_id' AND gjd.deleted_at IS NULL
+            ) src
+            WHERE src.account_type IN ('revenue', 'expense', 'asset', 'liability', 'equity')
+            GROUP BY src.account_type");
 
         $totals = [];
         while ($row = mysqli_fetch_assoc($result)) {
@@ -363,12 +391,12 @@ function buildArAging($conn, $company_id, $date_to = null) {
     $result = mysqli_query($conn, "SELECT
             fp.invoice_number, c.customer_name, c.id AS customer_id, si.invoice_date,
             " . fxSqlReceivableOutstandingIdr() . " AS outstanding,
-            DATEDIFF($as_of_date_expr, DATE_ADD(si.invoice_date, INTERVAL COALESCE(c.customer_top_days, 0) DAY)) AS days_overdue
+            DATEDIFF($as_of_date_expr, " . sqlArDueDate() . ") AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
         LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON si.invoice_display_number = fp.invoice_number AND si.company_id = fp.company_id
         WHERE fp.company_id = '$company_id' AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
-        GROUP BY fp.invoice_number, fp.company_id, c.customer_name, c.id, si.invoice_date, c.customer_top_days
+        GROUP BY fp.invoice_number, fp.company_id, c.customer_name, c.id, si.invoice_date, c.customer_top_days, si.due_date
         HAVING outstanding > 0
         ORDER BY days_overdue DESC");
 
@@ -387,13 +415,13 @@ function buildApAging($conn, $company_id, $date_to = null) {
     $result = mysqli_query($conn, "SELECT
             fp.invoice_number, s.supplier_name, s.id AS supplier_id, pi.invoice_date,
             " . fxSqlPayableOutstandingIdr() . " AS outstanding,
-            DATEDIFF($as_of_date_expr, DATE_ADD(pi.invoice_date, INTERVAL COALESCE(pt.days, 0) DAY)) AS days_overdue
+            DATEDIFF($as_of_date_expr, " . sqlApDueDate() . ") AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
         LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = s.supplier_term_id
         LEFT JOIN " . APP_SCHEMA . ".purchase_invoice pi ON pi.invoice_display_number = fp.invoice_number AND pi.company_id = fp.company_id
         WHERE fp.company_id = '$company_id' AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
-        GROUP BY fp.invoice_number, s.supplier_name, s.id, pi.invoice_date, pt.days
+        GROUP BY fp.invoice_number, s.supplier_name, s.id, pi.invoice_date, pt.days, pi.due_date
         HAVING outstanding > 0
         ORDER BY days_overdue DESC");
 
@@ -433,7 +461,7 @@ function buildOpenPos($conn, $company_id) {
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id
         JOIN " . APP_SCHEMA . ".purchase_order_item poi ON poi.purchase_order_id = po.id AND poi.deleted_at IS NULL
         WHERE po.company_id = '$company_id' AND po.deleted_at IS NULL
-          AND po.approved_by IS NOT NULL AND po.status_id != '" . PO_STATUS_INVOICED . "'
+          AND po.approved_by IS NOT NULL AND " . poStatusNotSql($conn, 'po.status_id', 'Invoiced') . "
         GROUP BY po.id, po.po_display_number, po.po_date, s.supplier_name
         ORDER BY total DESC LIMIT 5");
 
@@ -442,7 +470,7 @@ function buildOpenPos($conn, $company_id) {
 
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".purchase_order
         WHERE company_id = '$company_id' AND deleted_at IS NULL
-          AND approved_by IS NOT NULL AND status_id != '" . PO_STATUS_INVOICED . "'");
+          AND approved_by IS NOT NULL AND " . poStatusNotSql($conn, 'status_id', 'Invoiced') . "");
 
     return ['total_open' => (int)mysqli_fetch_assoc($count_result)['total'], 'top_by_value' => $rows];
 }
@@ -462,11 +490,12 @@ function buildIncomingEta($conn, $company_id) {
 }
 
 function buildInvoiceMatching($conn, $company_id) {
+    // BE-DSH-02: EXISTS, bukan JOIN. PO dengan beberapa penerimaan (partial) tidak terhitung berkali-kali.
     $result = mysqli_query($conn, "SELECT COUNT(*) AS total
         FROM " . APP_SCHEMA . ".purchase_order po
-        JOIN " . APP_SCHEMA . ".purchase_receive pr ON pr.purchase_order_id = po.id AND pr.deleted_at IS NULL
-        LEFT JOIN " . APP_SCHEMA . ".purchase_invoice pi ON pi.purchase_order_id = po.id AND pi.deleted_at IS NULL
-        WHERE po.company_id = '$company_id' AND po.deleted_at IS NULL AND pi.id IS NULL");
+        WHERE po.company_id = '$company_id' AND po.deleted_at IS NULL
+          AND EXISTS (SELECT 1 FROM " . APP_SCHEMA . ".purchase_receive pr WHERE pr.purchase_order_id = po.id AND pr.deleted_at IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM " . APP_SCHEMA . ".purchase_invoice pi WHERE pi.purchase_order_id = po.id AND pi.deleted_at IS NULL)");
 
     return ['received_not_invoiced' => (int)mysqli_fetch_assoc($result)['total']];
 }
@@ -474,8 +503,11 @@ function buildInvoiceMatching($conn, $company_id) {
 // ── Admin Sales ──────────────────────────────────────────────────────────────
 
 function buildOpenSos($conn, $company_id) {
-    $result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_order
-        WHERE company_id = '$company_id' AND deleted_at IS NULL AND approved_by IS NOT NULL");
+    // BE-DSH-02: "open" = sudah approved dan belum ditagihkan. SO yang sudah punya invoice dianggap selesai,
+    // sama dengan urutan dokumen penjualan (SO → DO → invoice). Tidak lagi menghitung semua SO approved.
+    $result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_order so
+        WHERE so.company_id = '$company_id' AND so.deleted_at IS NULL AND so.approved_by IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM " . APP_SCHEMA . ".sales_invoice si WHERE si.sales_order_id = so.id AND si.deleted_at IS NULL)");
 
     return ['total_open' => (int)mysqli_fetch_assoc($result)['total']];
 }
@@ -485,11 +517,11 @@ function buildSoPendingApproval($conn, $company_id) {
 }
 
 function buildDeliveryStatus($conn, $company_id) {
+    // BE-DSH-02: satu SO dihitung sekali. Dengan EXISTS, SO yang punya banyak DO tidak terhitung ganda.
     $result = mysqli_query($conn, "SELECT
-            SUM(CASE WHEN sd.id IS NULL THEN 1 ELSE 0 END) AS not_yet_delivered,
-            SUM(CASE WHEN sd.id IS NOT NULL THEN 1 ELSE 0 END) AS delivered
+            SUM(CASE WHEN EXISTS (SELECT 1 FROM " . APP_SCHEMA . ".sales_delivery sd WHERE sd.sales_order_id = so.id AND sd.deleted_at IS NULL) THEN 0 ELSE 1 END) AS not_yet_delivered,
+            SUM(CASE WHEN EXISTS (SELECT 1 FROM " . APP_SCHEMA . ".sales_delivery sd WHERE sd.sales_order_id = so.id AND sd.deleted_at IS NULL) THEN 1 ELSE 0 END) AS delivered
         FROM " . APP_SCHEMA . ".sales_order so
-        LEFT JOIN " . APP_SCHEMA . ".sales_delivery sd ON sd.sales_order_id = so.id AND sd.deleted_at IS NULL
         WHERE so.company_id = '$company_id' AND so.deleted_at IS NULL AND so.approved_by IS NOT NULL");
 
     $row = mysqli_fetch_assoc($result);
@@ -526,7 +558,7 @@ function buildShipmentsInTransit($conn, $company_id) {
     $purchase = mysqli_fetch_all(mysqli_query($conn, "SELECT id, po_display_number, vessel_name, container_number, bl_number, etd_date, eta_date
         FROM " . APP_SCHEMA . ".purchase_order
         WHERE company_id = '$company_id' AND deleted_at IS NULL AND approved_by IS NOT NULL
-          AND status_id != '" . PO_STATUS_RECEIVED . "' AND status_id != '" . PO_STATUS_INVOICED . "'
+          AND " . poStatusNotSql($conn, 'status_id', 'Received') . " AND " . poStatusNotSql($conn, 'status_id', 'Invoiced') . "
           AND (vessel_name IS NOT NULL OR container_number IS NOT NULL)
         ORDER BY eta_date ASC LIMIT 100"), MYSQLI_ASSOC);
 
@@ -569,7 +601,7 @@ function buildAtRiskShipments($conn, $company_id) {
         WHERE po.company_id = '$company_id' AND po.deleted_at IS NULL AND po.approved_by IS NOT NULL
           AND po.eta_date IS NOT NULL
           AND po.eta_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 3 DAY)
-          AND po.status_id != '" . PO_STATUS_RECEIVED . "' AND po.status_id != '" . PO_STATUS_INVOICED . "'
+          AND " . poStatusNotSql($conn, 'po.status_id', 'Received') . " AND " . poStatusNotSql($conn, 'po.status_id', 'Invoiced') . "
         LIMIT 100");
 
     return mysqli_fetch_all($result, MYSQLI_ASSOC);
@@ -678,7 +710,8 @@ $authUser    = requireAuth();
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
 $app_role_id = $authUser['app_role_id'] ?? null;
-$date_from   = $_GET['date_from'] ?? null;
+// BE-DSH-02: date_from tidak dipakai widget mana pun (saldo, aging, dan snapshot berlaku "sampai sekarang"
+// atau sampai date_to). Parameternya dihapus, bukan divalidasi tanpa efek.
 $date_to     = $_GET['date_to'] ?? null;
 
 if (!$company_id) {
@@ -694,8 +727,8 @@ if ($method !== 'GET') {
     exit;
 }
 
-foreach (['date_from' => $date_from, 'date_to' => $date_to] as $field => $value) {
-    if ($value !== null && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $value)) {
+foreach (['date_to' => $date_to] as $field => $value) {
+    if ($value !== null && !isValidYmdDate($value)) {
         jsonResponse(400, "$field must be YYYY-MM-DD format");
         exit;
     }
@@ -765,7 +798,7 @@ try {
 
     // BE-DSH-01: hasil widget dicache per company + role + rentang tanggal (Redis, 120 detik, lihat
     // helpers/cache.php). Subscription tidak dicache karena bergantung pada token pengguna.
-    $cache_key = "dashboard:$company_id:$app_role_id:" . ($date_from ?? '') . ':' . ($date_to ?? '');
+    $cache_key = "dashboard:$company_id:$app_role_id:" . ($date_to ?? '');
     $widgets   = cacheGet($cache_key);
     if (!is_array($widgets)) {
         $widgets = [];

@@ -9,6 +9,7 @@ require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
 require_once __DIR__ . '/../../helpers/ppn.php';
+require_once __DIR__ . '/../../helpers/finance_payment.php'; // BE-GAP-03: credit limit memakai outstanding AR
 require_once __DIR__ . '/../../helpers/permission.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
@@ -341,6 +342,35 @@ function deleteSalesOrder($conn, $sales_order_id, $username, $company_id) {
         });
 }
 
+// BE-GAP-03: credit limit customer ditegakkan saat SO di-approve (ini titik submit di alur Aluria).
+// Exposure = sisa tagihan AR customer (definisi tunggal FINANCE_INVOICE_OUTSTANDING_SQL) + nilai SO ini.
+// Limit NULL atau 0 berarti tanpa batas. Keputusan: blokir (409), tanpa jalur approval terpisah.
+// Catatan: SO yang sudah approved tapi belum ditagih belum ikut dihitung.
+function salesOrderCreditLimitError($conn, string $company_id, ?string $customer_id, string $so_total): ?array {
+    if (!$customer_id) {
+        return null;
+    }
+    $customer = dbOne($conn, "SELECT credit_limit FROM " . APP_SCHEMA . ".customer
+        WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$customer_id, $company_id]);
+    $limit = $customer['credit_limit'] ?? null;
+    if ($limit === null || bccomp((string)$limit, '0', 2) <= 0) {
+        return null;
+    }
+
+    $cid = mysqli_real_escape_string($conn, $company_id);
+    $pid = mysqli_real_escape_string($conn, $customer_id);
+    $row = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COALESCE(SUM(GREATEST(b.outstanding, 0)), 0) AS ar
+        FROM (" . financeInvoiceBalanceSql('customer_id', $cid, $pid) . ") b"));
+    $ar       = bcadd((string)($row['ar'] ?? '0'), '0', 2);
+    $exposure = bcadd($ar, $so_total, 2);
+    if (bccomp($exposure, (string)$limit, 2) > 0) {
+        return ['code' => 409, 'message' => 'Credit limit customer terlampaui: sisa tagihan Rp ' . number_format((float)$ar, 0, ',', '.')
+            . ' + nilai SO Rp ' . number_format((float)$so_total, 0, ',', '.')
+            . ' melebihi limit Rp ' . number_format((float)$limit, 0, ',', '.')];
+    }
+    return null;
+}
+
 function approveSalesOrder($conn, $sales_order_id, $input, $username, $company_id) {
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
     transitionDocumentStatus($conn, [
@@ -353,13 +383,17 @@ function approveSalesOrder($conn, $sales_order_id, $input, $username, $company_i
         'target'       => 'Approved',
         'stamp'        => 'approved',
         'success'      => 'Sales order approved successfully',
-        'pre'          => function (array &$ctx) use ($conn, $company_id) {
-            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT so.so_display_number, so.created_by, c.customer_name, pt.ppn_percentage, pt.ppn_name
+        'pre'          => function (array &$ctx) use ($conn, $company_id, $sales_order_id) {
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT so.so_display_number, so.created_by, so.customer_id, c.customer_name, pt.ppn_percentage, pt.ppn_name
                 FROM " . APP_SCHEMA . ".sales_order so
                 LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id AND c.company_id = so.company_id
                 LEFT JOIN " . APP_SCHEMA . ".ppn_type pt ON pt.id = so.ppn_type_id
                 WHERE so.id = '{$ctx['id_sql']}' AND so.company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
-            return null;
+            if (empty($ctx['doc'])) {
+                return null;
+            }
+            $so_total = calculateSalesOrderTotal($conn, $sales_order_id, $ctx['doc']['ppn_percentage'] ?? 0, $ctx['doc']['ppn_name'] ?? '');
+            return salesOrderCreditLimitError($conn, $company_id, $ctx['doc']['customer_id'] ?? null, $so_total);
         },
         'after'        => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
             $doc = $ctx['doc'];
@@ -516,10 +550,10 @@ function exportSalesOrder($conn, $sales_order_id, $company_id) {
         $sheet->setCellValue("D$row", $item['uom_name']);
         $sheet->setCellValue("E$row", $item['currency_name']);
         $sheet->setCellValue("F$row", formatUnitPrice($item['unit_price']));
-        $sheet->setCellValue("G$row", number_format($dpp, 2));
-        $sheet->setCellValue("H$row", number_format((string)$item['kurs'], 2));
-        $sheet->setCellValue("I$row", number_format($dpp, 2));
-        $sheet->setCellValue("J$row", number_format($ppn, 2));
+        setNumericCell($sheet, "G$row", $dpp, 2);
+        setNumericCell($sheet, "H$row", (string)$item['kurs'], 2);
+        setNumericCell($sheet, "I$row", $dpp, 2);
+        setNumericCell($sheet, "J$row", $ppn, 2);
 
         $sheet->getStyle("A$row:J$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
@@ -539,14 +573,14 @@ function exportSalesOrder($conn, $sales_order_id, $company_id) {
     $row++;
 
     $sheet->setCellValue("F$row", 'Total :');
-    $sheet->setCellValue("G$row", number_format($total_dpp, 2));
-    $sheet->setCellValue("I$row", number_format($total_dpp, 2));
-    $sheet->setCellValue("J$row", number_format($total_ppn, 2));
+    setNumericCell($sheet, "G$row", $total_dpp, 2);
+    setNumericCell($sheet, "I$row", $total_dpp, 2);
+    setNumericCell($sheet, "J$row", $total_ppn, 2);
     $sheet->getStyle("A$row:J$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     $row++;
 
     $sheet->mergeCells("I$row:J$row");
-    $sheet->setCellValue("I$row", number_format(bcadd($total_dpp, $total_ppn, 2), 2));
+    setNumericCell($sheet, "I$row", bcadd($total_dpp, $total_ppn, 2), 2);
     $sheet->getStyle("A$row:J$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     $row++;
 

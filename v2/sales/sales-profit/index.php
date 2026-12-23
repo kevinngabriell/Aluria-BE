@@ -508,7 +508,9 @@ function exportSalesProfit($conn, $sales_profit_id, $company_id) {
     $sheet->setCellValue('A4', 'Cust .');
     $sheet->setCellValue('B4', $sales_profit['customer_name']);
 
-    $table_headers = ['No', 'Nama Barang', 'Qty', 'Harga Jual Satuan', 'Landed Cost', 'PROFIT', 'Profit %'];
+    // BE-RPT-10: "Profit %" di dokumen ini adalah markup atas landed cost (profit / HPP), bukan margin.
+    // Margin laba kotor (profit / harga jual) ada di laporan HPP dan analytics. Label dibedakan supaya tidak tertukar.
+    $table_headers = ['No', 'Nama Barang', 'Qty', 'Harga Jual Satuan', 'Landed Cost', 'PROFIT', 'Markup % (thd Landed Cost)'];
     $sheet->fromArray($table_headers, null, 'A6');
     $sheet->getStyle('A6:G6')->getFont()->setBold(true);
     $sheet->getStyle('A6:G6')->getAlignment()->setHorizontal(Alignment::HORIZONTAL_CENTER);
@@ -524,7 +526,6 @@ function exportSalesProfit($conn, $sales_profit_id, $company_id) {
     $total_price      = '0';
     $total_landed     = '0';
     $total_profit     = '0';
-    $total_percentage = '0';
 
     foreach ($items as $item) {
         $quantity    = (string)$item['quantity'];
@@ -535,10 +536,10 @@ function exportSalesProfit($conn, $sales_profit_id, $company_id) {
 
         $sheet->setCellValue("A$row", $no);
         $sheet->setCellValue("B$row", $item['product_name']);
-        $sheet->setCellValue("C$row", number_format($quantity, 0));
+        setNumericCell($sheet, "C$row", $quantity, 0);
         $sheet->setCellValue("D$row", formatUnitPrice($price));
-        $sheet->setCellValue("E$row", number_format($landed_cost, 2));
-        $sheet->setCellValue("F$row", number_format($profit, 2));
+        setNumericCell($sheet, "E$row", $landed_cost, 2);
+        setNumericCell($sheet, "F$row", $profit, 2);
         $sheet->setCellValue("G$row", round((float)$percentage, 2));
 
         $sheet->getStyle("A$row:G$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
@@ -547,7 +548,6 @@ function exportSalesProfit($conn, $sales_profit_id, $company_id) {
         $total_price      = bcadd($total_price, $price, 2);
         $total_landed     = bcadd($total_landed, $landed_cost, 2);
         $total_profit     = bcadd($total_profit, $profit, 2);
-        $total_percentage = bcadd($total_percentage, $percentage, 2);
 
         $row++;
         $no++;
@@ -565,11 +565,13 @@ function exportSalesProfit($conn, $sales_profit_id, $company_id) {
     $row++;
 
     $sheet->setCellValue("B$row", 'TOTAL');
-    $sheet->setCellValue("C$row", number_format($total_qty, 0));
-    $sheet->setCellValue("D$row", number_format($total_price, 2));
-    $sheet->setCellValue("E$row", number_format($total_landed, 2));
-    $sheet->setCellValue("F$row", number_format($total_profit, 2));
-    $sheet->setCellValue("G$row", round((float)$total_percentage, 2));
+    setNumericCell($sheet, "C$row", $total_qty, 0);
+    setNumericCell($sheet, "D$row", $total_price, 2);
+    setNumericCell($sheet, "E$row", $total_landed, 2);
+    setNumericCell($sheet, "F$row", $total_profit, 2);
+    // Total markup dihitung dari total profit dibagi total landed cost, bukan dengan menjumlahkan persentase per baris.
+    $total_markup = bccomp($total_landed, '0', 2) !== 0 ? bcmul(bcdiv($total_profit, $total_landed, 4), '100', 2) : '0';
+    $sheet->setCellValue("G$row", round((float)$total_markup, 2));
     $sheet->getStyle("A$row:G$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     $row++;
 

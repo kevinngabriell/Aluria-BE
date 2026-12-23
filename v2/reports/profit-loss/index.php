@@ -64,13 +64,13 @@ function writeAccountBreakdownSection($sheet, $row, $title, $accounts, $total) {
     foreach ($accounts as $account) {
         $sheet->setCellValue("A$row", $account['account_code']);
         $sheet->setCellValue("B$row", $account['account_code_name']);
-        $sheet->setCellValue("C$row", number_format($account['total'], 2));
+        setNumericCell($sheet, "C$row", $account['total'], 2);
         $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
         $row++;
     }
 
     $sheet->setCellValue("B$row", 'TOTAL ' . $title);
-    $sheet->setCellValue("C$row", number_format($total, 2));
+    setNumericCell($sheet, "C$row", $total, 2);
     $sheet->getStyle("B$row:C$row")->getFont()->setBold(true);
     $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     $row++;
@@ -111,7 +111,7 @@ function exportProfitLossReport($conn, $company_id, $params) {
     $row++;
 
     $sheet->setCellValue("B$row", 'LABA/RUGI BERSIH');
-    $sheet->setCellValue("C$row", number_format($net_profit, 2));
+    setNumericCell($sheet, "C$row", $net_profit, 2);
     $sheet->getStyle("B$row:C$row")->getFont()->setBold(true);
     $sheet->getStyle("B$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 

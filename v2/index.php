@@ -297,6 +297,15 @@ switch ($module) {
     case 'cash-book':
         require __DIR__ . '/reports/cash-book/index.php';
         break;
+    case 'trial-balance': // BE-GAP-01
+        require __DIR__ . '/reports/trial-balance/index.php';
+        break;
+    case 'vat-report': // BE-GAP-01: rekap PPN keluaran/masukan per bulan
+        require __DIR__ . '/reports/vat-report/index.php';
+        break;
+    case 'cash-flow': // BE-GAP-01: arus kas metode langsung
+        require __DIR__ . '/reports/cash-flow/index.php';
+        break;
     case 'cogs-report':
         require __DIR__ . '/reports/cogs-report/index.php';
         break;

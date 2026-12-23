@@ -3,13 +3,13 @@
 require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../connection/db.php';
 
-// Minimal, read-only. The one thing an owner needs to invite an employee is
-// their own company_code (auth/register.php: self-registration takes
-// company_code + OTP, no in-app "invite" exists) — until now there was no
-// endpoint that returned it to the caller. Full company-profile
+// Minimal, read-only. Returns the caller's own company identity: company_code
+// (the one thing an owner needs to invite an employee; auth/register.php takes
+// company_code + OTP, no in-app "invite" exists), plus name and address for
+// printed documents (PO detail header). Full company-profile
 // editing is a separate, not-yet-built concern.
 function getMyCompany($conn, $company_id) {
-    $result = mysqli_query($conn, "SELECT company_code, company_name
+    $result = mysqli_query($conn, "SELECT company_code, company_name, company_address
         FROM " . CORE_SCHEMA . ".app_company WHERE company_id = '$company_id' LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Company not found');

@@ -2,11 +2,15 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/master_import.php'; // BE-GAP-03
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/finance_payment.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
+require_once __DIR__ . '/../../helpers/master_usage.php'; // BE-MST-07: guard pemakaian
+require_once __DIR__ . '/../../helpers/audit_log.php';    // BE-MST-07: audit before/after
 
 function getAllSuppliers($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -64,6 +68,7 @@ function getAllSuppliers($conn, $company_id, $params) {
 }
 
 function createSupplier($conn, $input, $username, $company_id) {
+    $input    = requireMasterInputObject($input);
     $required = ['supplier_name', 'supplier_origin_id'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -142,6 +147,7 @@ function createSupplier($conn, $input, $username, $company_id) {
             VALUES ('$supplier_id', '$company_id', '$supplier_name', '$supplier_origin_id', $supplier_address_sql, $supplier_phone_sql, $supplier_pic_name_sql, $supplier_pic_contact_sql, $supplier_currency_id_sql, $supplier_term_id_sql, $supplier_bank_information_sql, $npwp_sql, $tax_invoice_name_sql, $tax_invoice_address_sql, '$username', '$now')";
 
     mysqli_query($conn, $sql);
+    insertAuditLog($conn, $company_id, 'supplier', $supplier_id, 'created', $username);
     jsonResponse(201, 'Supplier created successfully', ['supplier_id' => $supplier_id]);
 }
 
@@ -164,7 +170,9 @@ function getDetailSupplier($conn, $supplier_id, $company_id) {
 }
 
 function updateSupplier($conn, $supplier_id, $input, $username, $company_id) {
-    $supplier_id = mysqli_real_escape_string($conn, $supplier_id);
+    $input           = requireMasterInputObject($input);
+    $raw_supplier_id = (string)$supplier_id; // readAuditFields memakai prepared statement, jadi nilai mentah
+    $supplier_id     = mysqli_real_escape_string($conn, $supplier_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".supplier WHERE id = '$supplier_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($check) === 0) {
@@ -289,12 +297,20 @@ function updateSupplier($conn, $supplier_id, $input, $username, $company_id) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
+    // BE-MST-07: perubahan field bernilai dicatat before/after (rekening, pajak, mata uang, TOP).
+    $audit_fields = ['supplier_name', 'supplier_origin_id', 'supplier_address', 'supplier_phone', 'supplier_pic_name',
+        'supplier_pic_contact', 'supplier_currency_id', 'supplier_term_id', 'supplier_bank_information', 'npwp',
+        'tax_invoice_name', 'tax_invoice_address'];
+    $before = readAuditFields($conn, 'supplier', $raw_supplier_id, $company_id, $audit_fields);
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".supplier SET " . implode(', ', $updates) . " WHERE id = '$supplier_id' AND company_id = '$company_id'");
+    $after = readAuditFields($conn, 'supplier', $raw_supplier_id, $company_id, $audit_fields);
+    insertAuditLog($conn, $company_id, 'supplier', $raw_supplier_id, 'updated', $username, null, auditFieldDiff($before, $after));
     jsonResponse(200, 'Supplier updated successfully');
 }
 
 function deleteSupplier($conn, $supplier_id, $username, $company_id) {
-    $supplier_id = mysqli_real_escape_string($conn, $supplier_id);
+    $raw_supplier_id = (string)$supplier_id;
+    $supplier_id     = mysqli_real_escape_string($conn, $supplier_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".supplier WHERE id = '$supplier_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($check) === 0) {
@@ -305,6 +321,7 @@ function deleteSupplier($conn, $supplier_id, $username, $company_id) {
     $now = date('Y-m-d H:i:s');
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".supplier SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$supplier_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'supplier', $raw_supplier_id, 'deleted', $username);
     jsonResponse(200, 'Supplier deleted successfully');
 }
 
@@ -367,6 +384,6 @@ try {
         }
     }
 
-} catch (Exception $e) {
+} catch (Throwable $e) {
     handleModuleException($e);
 }

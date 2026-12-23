@@ -4,9 +4,11 @@ require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/report_dates.php'; // isValidYmdDate (as_of_date)
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/finance_payment.php';
 require_once __DIR__ . '/../../helpers/fx_rate.php';
+require_once __DIR__ . '/../../helpers/invoice_due_date.php'; // BE-RPT-09: aging memakai jatuh tempo tersimpan
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
@@ -28,25 +30,26 @@ function agingBucket($days) {
 //  - AP: sisa tagihan valas × kurs invoice, sama dengan nilai hutang yang diakui di jurnal.
 //  - AR: sisa tagihan valas × kurs sales invoice (v77), sama dengan piutang yang diakui di jurnal.
 // Umur (days_overdue) dihitung di sini, bukan di PHP, supaya bucket bisa dipakai di WHERE.
-function arApSourceSql(): string {
+function arApSourceSql(string $as_of): string {
     $ar = "SELECT 'ar' AS type, fp.invoice_number, c.customer_name AS partner_name, c.id AS partner_id, si.invoice_date,
             " . fxSqlReceivableOutstandingIdr() . " AS outstanding,
             " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, " . fxSqlSalesKursForInvoice() . " AS kurs,
             COALESCE(cur_ar.currency_code, 'IDR') AS currency_code,
-            COALESCE(DATEDIFF(CURDATE(), DATE_ADD(si.invoice_date, INTERVAL COALESCE(c.customer_top_days, 0) DAY)), 0) AS days_overdue
+            COALESCE(DATEDIFF('$as_of', " . sqlArDueDate() . "), 0) AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
         LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON si.invoice_display_number = fp.invoice_number AND si.company_id = fp.company_id
         LEFT JOIN " . APP_SCHEMA . ".currency cur_ar ON cur_ar.id = si.currency_id
         WHERE fp.company_id = ? AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
-        GROUP BY fp.company_id, fp.invoice_number, c.customer_name, c.id, si.invoice_date, c.customer_top_days, cur_ar.currency_code
+          AND (si.invoice_date IS NULL OR si.invoice_date <= '$as_of') AND (fp.payment_date IS NULL OR fp.payment_date <= '$as_of')
+        GROUP BY fp.company_id, fp.invoice_number, c.customer_name, c.id, si.invoice_date, c.customer_top_days, si.due_date, cur_ar.currency_code
         HAVING outstanding > 0";
 
     $ap = "SELECT 'ap' AS type, fp.invoice_number, s.supplier_name AS partner_name, s.id AS partner_id, pi.invoice_date,
             " . fxSqlPayableOutstandingIdr() . " AS outstanding,
             " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, " . fxSqlPurchaseKursForInvoice() . " AS kurs,
             COALESCE(cur_ap.currency_code, 'IDR') AS currency_code,
-            COALESCE(DATEDIFF(CURDATE(), DATE_ADD(pi.invoice_date, INTERVAL COALESCE(pt.days, 0) DAY)), 0) AS days_overdue
+            COALESCE(DATEDIFF('$as_of', " . sqlApDueDate() . "), 0) AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
         LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = s.supplier_term_id
@@ -54,7 +57,8 @@ function arApSourceSql(): string {
         LEFT JOIN " . APP_SCHEMA . ".purchase_order po_ap ON po_ap.id = pi.purchase_order_id
         LEFT JOIN " . APP_SCHEMA . ".currency cur_ap ON cur_ap.id = po_ap.currency_id
         WHERE fp.company_id = ? AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
-        GROUP BY fp.company_id, fp.invoice_number, s.supplier_name, s.id, pi.invoice_date, pt.days, cur_ap.currency_code
+          AND (pi.invoice_date IS NULL OR pi.invoice_date <= '$as_of') AND (fp.payment_date IS NULL OR fp.payment_date <= '$as_of')
+        GROUP BY fp.company_id, fp.invoice_number, s.supplier_name, s.id, pi.invoice_date, pt.days, pi.due_date, cur_ap.currency_code
         HAVING outstanding > 0";
 
     // Derived table `t` dibungkus lagi supaya kolom bucket bisa dipakai di WHERE luar.
@@ -99,13 +103,24 @@ function arApParseFilters(array $params): array {
     ];
 }
 
+// BE-GAP-03: aging per tanggal tertentu (as_of_date). Default hari ini, seperti sebelumnya.
+// Invoice dan pembayaran setelah tanggal ini tidak ikut. Kurs memakai kurs invoice (bukan kurs penutupan).
+function arApAsOfDate(array $params): string {
+    $as_of = isset($params['as_of_date']) && trim((string)$params['as_of_date']) !== '' ? trim((string)$params['as_of_date']) : date('Y-m-d');
+    if (!isValidYmdDate($as_of)) {
+        throw new InvalidArgumentException('as_of_date harus berformat YYYY-MM-DD');
+    }
+    return $as_of;
+}
+
 // Ringkasan aging: tidak ikut filter tipe, bucket, atau pencarian (sama seperti sebelumnya).
-function arApSummary($conn, $company_id): array {
+function arApSummary($conn, $company_id, ?string $as_of = null): array {
+    $as_of = $as_of ?? date('Y-m-d');
     $receivables = array_fill_keys(AR_AP_BUCKETS, '0.00');
     $payables    = $receivables;
 
     $rows = dbAll($conn, "SELECT f.type, f.bucket, SUM(f.outstanding) AS total
-        FROM (" . arApSourceSql() . ") f
+        FROM (" . arApSourceSql($as_of) . ") f
         GROUP BY f.type, f.bucket", [$company_id, $company_id]);
     foreach ($rows as $row) {
         if (!isset($receivables[$row['bucket']])) continue;
@@ -119,8 +134,9 @@ function arApSummary($conn, $company_id): array {
     return ['receivables' => $receivables, 'payables' => $payables];
 }
 
-function arApRows($conn, $company_id, string $where_sql, array $filter_params, string $limit_sql = ''): array {
-    $rows = dbAll($conn, "SELECT f.* FROM (" . arApSourceSql() . ") f $where_sql
+function arApRows($conn, $company_id, string $where_sql, array $filter_params, string $limit_sql = '', ?string $as_of = null): array {
+    $as_of = $as_of ?? date('Y-m-d');
+    $rows = dbAll($conn, "SELECT f.* FROM (" . arApSourceSql($as_of) . ") f $where_sql
         ORDER BY f.days_overdue DESC, f.invoice_number ASC $limit_sql",
         [$company_id, $company_id, ...$filter_params]);
     foreach ($rows as &$row) {
@@ -130,8 +146,9 @@ function arApRows($conn, $company_id, string $where_sql, array $filter_params, s
     return $rows;
 }
 
-function arApCount($conn, $company_id, string $where_sql, array $filter_params): int {
-    $row = dbOne($conn, "SELECT COUNT(*) AS total FROM (" . arApSourceSql() . ") f $where_sql",
+function arApCount($conn, $company_id, string $where_sql, array $filter_params, ?string $as_of = null): int {
+    $as_of = $as_of ?? date('Y-m-d');
+    $row = dbOne($conn, "SELECT COUNT(*) AS total FROM (" . arApSourceSql($as_of) . ") f $where_sql",
         [$company_id, $company_id, ...$filter_params]);
     return (int)($row['total'] ?? 0);
 }
@@ -144,11 +161,12 @@ function getArApReport($conn, $company_id, $params) {
     [$type, $bucket, $search] = arApParseFilters($params);
     [$where_sql, $filter_params] = arApFilter($type, $bucket, $search);
 
-    $total       = arApCount($conn, $company_id, $where_sql, $filter_params);
+    $as_of       = arApAsOfDate($params);
+    $total       = arApCount($conn, $company_id, $where_sql, $filter_params, $as_of);
     $total_pages = (int)ceil($total / $limit);
     // $limit dan $page sudah di-cast dan di-clamp di atas, jadi aman disisipkan sebagai angka.
     $offset      = ($page - 1) * $limit;
-    $data        = arApRows($conn, $company_id, $where_sql, $filter_params, "LIMIT $limit OFFSET $offset");
+    $data        = arApRows($conn, $company_id, $where_sql, $filter_params, "LIMIT $limit OFFSET $offset", $as_of);
 
     jsonResponse(200, 'AR/AP report found', [
         'data'       => $data,
@@ -158,7 +176,8 @@ function getArApReport($conn, $company_id, $params) {
             'limit'       => $limit,
             'total_pages' => $total_pages,
         ],
-        'summary' => arApSummary($conn, $company_id),
+        'summary' => arApSummary($conn, $company_id, $as_of),
+        'as_of_date' => $as_of,
     ]);
 }
 
@@ -166,7 +185,7 @@ function exportArApReport($conn, $company_id, $params) {
     // Export returns binary .xlsx content — bypasses jsonResponse()
     [$type, $bucket, $search] = arApParseFilters($params);
     [$where_sql, $filter_params] = arApFilter($type, $bucket, $search);
-    $rows = arApRows($conn, $company_id, $where_sql, $filter_params);
+    $rows = arApRows($conn, $company_id, $where_sql, $filter_params, '', arApAsOfDate($params));
 
     $bucket_labels = ['current' => 'Current', '30' => '1-30 hari', '60' => '31-60 hari', '90' => '61-90 hari', '90+' => '> 90 hari'];
 
@@ -193,12 +212,12 @@ function exportArApReport($conn, $company_id, $params) {
         $sheet->setCellValue("C$row", $item['invoice_number']);
         $sheet->setCellValue("D$row", $item['partner_name'] ?? '-');
         $sheet->setCellValue("E$row", $item['invoice_date'] ?? '-');
-        $sheet->setCellValue("F$row", number_format($item['outstanding'], 2));
+        setNumericCell($sheet, "F$row", $item['outstanding'], 2);
         $sheet->setCellValue("G$row", $item['days_overdue']);
         $sheet->setCellValue("H$row", $bucket_labels[$item['bucket']]);
         $sheet->setCellValue("I$row", $item['currency_code']);
-        $sheet->setCellValue("J$row", number_format((float)$item['outstanding_valas'], 2, '.', ','));
-        $sheet->setCellValue("K$row", number_format((float)$item['kurs'], 2, '.', ','));
+        setNumericCell($sheet, "J$row", (float)$item['outstanding_valas'], 2);
+        setNumericCell($sheet, "K$row", (float)$item['kurs'], 2);
         $sheet->getStyle("A$row:K$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
         $total_outstanding = bcadd($total_outstanding, $item['outstanding'], 2);
@@ -207,11 +226,11 @@ function exportArApReport($conn, $company_id, $params) {
     }
 
     $sheet->setCellValue("E$row", 'TOTAL');
-    $sheet->setCellValue("F$row", number_format($total_outstanding, 2));
+    setNumericCell($sheet, "F$row", $total_outstanding, 2);
     $sheet->getStyle("E$row:F$row")->getFont()->setBold(true);
     $sheet->getStyle("A$row:K$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
-    $summary = arApSummary($conn, $company_id);
+    $summary = arApSummary($conn, $company_id, arApAsOfDate($params));
     $receivables = $summary['receivables'];
     $payables    = $summary['payables'];
 
@@ -225,8 +244,8 @@ function exportArApReport($conn, $company_id, $params) {
     $row++;
     foreach ($bucket_labels as $key => $label) {
         $sheet->setCellValue("A$row", $label);
-        $sheet->setCellValue("B$row", number_format($receivables[$key], 2));
-        $sheet->setCellValue("C$row", number_format($payables[$key], 2));
+        setNumericCell($sheet, "B$row", $receivables[$key], 2);
+        setNumericCell($sheet, "C$row", $payables[$key], 2);
         $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
         $row++;
     }
@@ -268,6 +287,8 @@ try {
     } else {
         getArApReport($conn, $company_id, $_GET);
     }
+} catch (InvalidArgumentException $e) {
+    jsonResponse(400, $e->getMessage());
 } catch (Exception $e) {
     handleModuleException($e);
 }

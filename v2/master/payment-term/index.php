@@ -1,11 +1,12 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllPaymentTerms($conn, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -17,13 +18,11 @@ function getAllPaymentTerms($conn, $params) {
         $where .= " AND pt.term_name LIKE '%$search%'";
     }
 
-    $from = APP_SCHEMA . ".payment_term pt
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pt.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pt.updated_by";
+    $from = APP_SCHEMA . ".payment_term pt";
 
     $result       = mysqli_query($conn, "SELECT pt.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY pt.term_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".payment_term pt WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -46,6 +45,7 @@ function getAllPaymentTerms($conn, $params) {
 }
 
 function createPaymentTerm($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
     $required = ['term_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -79,12 +79,10 @@ function createPaymentTerm($conn, $input, $username) {
 function getDetailPaymentTerm($conn, $payment_term_id) {
     $payment_term_id = mysqli_real_escape_string($conn, $payment_term_id);
 
-    $from   = APP_SCHEMA . ".payment_term pt
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pt.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pt.updated_by";
+    $from   = APP_SCHEMA . ".payment_term pt";
     $result = mysqli_query($conn, "SELECT pt.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE pt.id = '$payment_term_id' AND pt.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Payment term not found');
@@ -95,6 +93,7 @@ function getDetailPaymentTerm($conn, $payment_term_id) {
 }
 
 function updatePaymentTerm($conn, $payment_term_id, $input, $username) {
+    $input = requireMasterInputObject($input);
     $payment_term_id = mysqli_real_escape_string($conn, $payment_term_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".payment_term WHERE id = '$payment_term_id' AND deleted_at IS NULL LIMIT 1");

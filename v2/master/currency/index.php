@@ -1,11 +1,13 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
+require_once __DIR__ . '/../../helpers/master_usage.php'; // BE-MST-07
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllCurrencies($conn, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -17,13 +19,11 @@ function getAllCurrencies($conn, $params) {
         $where .= " AND (cur.currency_code LIKE '%$search%' OR cur.currency_name LIKE '%$search%')";
     }
 
-    $from = APP_SCHEMA . ".currency cur
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = cur.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = cur.updated_by";
+    $from = APP_SCHEMA . ".currency cur";
 
     $result       = mysqli_query($conn, "SELECT cur.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY cur.currency_code ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".currency cur WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -46,6 +46,7 @@ function getAllCurrencies($conn, $params) {
 }
 
 function createCurrency($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
     $required = ['currency_code', 'currency_symbol'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -80,12 +81,10 @@ function createCurrency($conn, $input, $username) {
 function getDetailCurrency($conn, $currency_id) {
     $currency_id = mysqli_real_escape_string($conn, $currency_id);
 
-    $from   = APP_SCHEMA . ".currency cur
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = cur.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = cur.updated_by";
+    $from   = APP_SCHEMA . ".currency cur";
     $result = mysqli_query($conn, "SELECT cur.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE cur.id = '$currency_id' AND cur.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Currency not found');
@@ -96,6 +95,7 @@ function getDetailCurrency($conn, $currency_id) {
 }
 
 function updateCurrency($conn, $currency_id, $input, $username) {
+    $input = requireMasterInputObject($input);
     $currency_id = mysqli_real_escape_string($conn, $currency_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".currency WHERE id = '$currency_id' AND deleted_at IS NULL LIMIT 1");
@@ -145,6 +145,7 @@ function updateCurrency($conn, $currency_id, $input, $username) {
 }
 
 function deleteCurrency($conn, $currency_id, $username) {
+    $raw_currency_id = (string)$currency_id; // BE-MST-07: rujukan dicek dengan nilai mentah (prepared)
     $currency_id = mysqli_real_escape_string($conn, $currency_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".currency WHERE id = '$currency_id' AND deleted_at IS NULL LIMIT 1");
@@ -152,6 +153,9 @@ function deleteCurrency($conn, $currency_id, $username) {
         jsonResponse(404, 'Currency not found');
         return;
     }
+
+    // BE-MST-07: mata uang yang sudah dipakai (rekening, dokumen, pelunasan) tidak boleh dihapus.
+    assertMasterNotInUse($conn, 'currency', 'currency_id', $raw_currency_id, 'Mata uang');
 
     $now = date('Y-m-d H:i:s');
 

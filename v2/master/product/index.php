@@ -2,10 +2,12 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/master_import.php'; // BE-GAP-03
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 
 function getAllProducts($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -46,6 +48,7 @@ function getAllProducts($conn, $company_id, $params) {
 }
 
 function createProduct($conn, $input, $username, $company_id) {
+    $input    = requireMasterInputObject($input);
     $required = ['product_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -109,6 +112,7 @@ function getDetailProduct($conn, $product_id, $company_id) {
 }
 
 function updateProduct($conn, $product_id, $input, $username, $company_id) {
+    $input      = requireMasterInputObject($input);
     $product_id = mysqli_real_escape_string($conn, $product_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
@@ -207,7 +211,18 @@ try {
     $company_id = mysqli_real_escape_string($conn, $company_id);
     $username = mysqli_real_escape_string($conn, $username);
 
-    if ($product_id) {
+    // BE-GAP-03: import CSV (dry-run dulu) dan pemulihan data yang dihapus.
+    if ($method === 'POST' && $product_id === 'import') {
+        if (!userHasPermission($conn, $app_role_id, 'master.product.create')) {
+            jsonResponse(403, 'You do not have permission to manage this master data');
+        }
+        handleMasterCsvImport($conn, 'product', json_decode(file_get_contents('php://input'), true) ?? [], $company_id, $username);
+    } elseif ($method === 'POST' && $product_id && route_param(4) === 'restore') {
+        if (!userHasPermission($conn, $app_role_id, 'master.product.update')) {
+            jsonResponse(403, 'You do not have permission to manage this master data');
+        }
+        handleMasterRestore($conn, 'product', $product_id, $company_id, $username);
+    } elseif ($product_id) {
         switch ($method) {
             case 'GET':
                 getDetailProduct($conn, $product_id, $company_id);
@@ -245,6 +260,6 @@ try {
         }
     }
 
-} catch (Exception $e) {
+} catch (Throwable $e) {
     handleModuleException($e);
 }

@@ -1,11 +1,12 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllPaymentMethods($conn, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -17,13 +18,11 @@ function getAllPaymentMethods($conn, $params) {
         $where .= " AND pm.method_name LIKE '%$search%'";
     }
 
-    $from = APP_SCHEMA . ".payment_method pm
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pm.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pm.updated_by";
+    $from = APP_SCHEMA . ".payment_method pm";
 
     $result       = mysqli_query($conn, "SELECT pm.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY pm.method_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".payment_method pm WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -46,6 +45,7 @@ function getAllPaymentMethods($conn, $params) {
 }
 
 function createPaymentMethod($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
     $required = ['method_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -75,12 +75,10 @@ function createPaymentMethod($conn, $input, $username) {
 function getDetailPaymentMethod($conn, $payment_method_id) {
     $payment_method_id = mysqli_real_escape_string($conn, $payment_method_id);
 
-    $from   = APP_SCHEMA . ".payment_method pm
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pm.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pm.updated_by";
+    $from   = APP_SCHEMA . ".payment_method pm";
     $result = mysqli_query($conn, "SELECT pm.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE pm.id = '$payment_method_id' AND pm.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Payment method not found');
@@ -91,6 +89,7 @@ function getDetailPaymentMethod($conn, $payment_method_id) {
 }
 
 function updatePaymentMethod($conn, $payment_method_id, $input, $username) {
+    $input = requireMasterInputObject($input);
     $payment_method_id = mysqli_real_escape_string($conn, $payment_method_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".payment_method WHERE id = '$payment_method_id' AND deleted_at IS NULL LIMIT 1");

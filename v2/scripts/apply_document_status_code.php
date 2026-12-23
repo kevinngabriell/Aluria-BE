@@ -48,7 +48,7 @@ foreach ([DOCUMENT_STATUS_TABLE_PURCHASE, DOCUMENT_STATUS_TABLE_SALES] as $table
         echo "  = index idx_{$table}_status_code exists\n";
     }
 
-    foreach (DOCUMENT_STATUS_CODES as $label => $code) {
+    foreach (statusCodesForTable($table) as $label => $code) {
         $label_sql = $conn->real_escape_string($label);
         $code_sql  = $conn->real_escape_string($code);
         $conn->query("UPDATE $schema.$table SET status_code = '$code_sql'
@@ -66,7 +66,7 @@ foreach ([DOCUMENT_STATUS_TABLE_PURCHASE, DOCUMENT_STATUS_TABLE_SALES] as $table
     }
 
     $missing = [];
-    foreach (DOCUMENT_STATUS_CODES as $label => $code) {
+    foreach (statusCodesForTable($table) as $label => $code) {
         $check = $conn->query("SELECT 1 FROM $schema.$table WHERE status_code = '" . $conn->real_escape_string($code) . "' AND deleted_at IS NULL LIMIT 1");
         if (!$check || $check->num_rows === 0) {
             $missing[] = "$label ($code)";

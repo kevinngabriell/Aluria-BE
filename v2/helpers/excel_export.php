@@ -26,6 +26,15 @@ class SafeExportValueBinder extends DefaultValueBinder implements IValueBinder {
 
 Cell::setValueBinder(new SafeExportValueBinder());
 
+// BE-NIT-07: sel angka ditulis sebagai angka dengan format tampilan, bukan string "1,234.00". Dengan begitu
+// user bisa menjumlah dan mem-pivot kolom di Excel tanpa konversi manual. Tampilan tetap ber-pemisah ribuan.
+function setNumericCell($sheet, string $coordinate, $value, int $decimals = 2): void {
+    $sheet->setCellValueExplicit($coordinate, (float)$value, DataType::TYPE_NUMERIC);
+    $sheet->getStyle($coordinate)->getNumberFormat()->setFormatCode(
+        $decimals > 0 ? '#,##0.' . str_repeat('0', $decimals) : '#,##0'
+    );
+}
+
 // BE-RPT-05 untuk CSV: nilai yang diawali = + - @ tab/CR diberi apostrof, supaya Excel tidak menjalankannya sebagai formula.
 function csvSafeValue($value) {
     if (is_string($value) && $value !== '' && in_array($value[0], ['=', '+', '-', '@', "\t", "\r"], true)) {

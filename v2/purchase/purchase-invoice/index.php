@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/invoice_due_date.php'; // BE-RPT-09: jatuh tempo invoice
 require_once __DIR__ . '/../../helpers/invoice_void.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
@@ -268,6 +269,7 @@ function createPurchaseInvoice($conn, $input, $username, $company_id) {
         if (!mysqli_query($conn, $sql)) {
             throw new Exception(mysqli_error($conn));
         }
+        refreshPurchaseInvoiceDueDate($conn, $purchase_invoice_id, $company_id); // BE-RPT-09: jatuh tempo disimpan saat dibuat
 
         foreach ($input['items'] as $item) {
             $item_id        = generateUUID();
@@ -425,6 +427,7 @@ function updatePurchaseInvoice($conn, $purchase_invoice_id, $input, $username, $
             if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_invoice SET " . implode(', ', $updates) . " WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
                 throw new Exception(mysqli_error($conn));
             }
+            refreshPurchaseInvoiceDueDate($conn, $purchase_invoice_id, $company_id); // BE-RPT-09: tanggal/supplier berubah = jatuh tempo dihitung ulang
             // BE-TRX-16: supplier baru harus sama dengan PO, dan qty tetap dalam sisa PO.
             assertDocumentLinks($conn, $company_id, 'purchase_invoice', $purchase_invoice_id);
 

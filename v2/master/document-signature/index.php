@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
@@ -34,6 +35,7 @@ function getAllDocumentSignatures($conn, $company_id) {
 }
 
 function updateDocumentSignature($conn, $document_type, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
     if (!in_array($document_type, DOCUMENT_SIGNATURE_TYPES, true)) {
         jsonResponse(404, 'Unknown document type');
         return;
@@ -71,6 +73,11 @@ $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
 $username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
+// BE-MST-11: tanpa konteks company, baris yang ditulis tidak punya pemilik dan bisa terlihat lintas tenant.
+if (!$company_id) {
+    jsonResponse(403, 'Company context required');
+    return;
+}
 
 $document_type = !empty(route_action()) ? route_action() : null;
 

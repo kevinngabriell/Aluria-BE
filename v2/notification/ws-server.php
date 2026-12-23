@@ -17,7 +17,8 @@
 //
 // The internal publish listener (127.0.0.1:{WS_PUBLISH_PORT}, used by
 // v2/helpers/notification.php's pushWebSocketEvent() from ordinary PHP-FPM
-// requests) is deliberately NOT a second Worker instance — Workerman forks a
+// requests; every line carries WS_PUBLISH_SECRET, checked with hash_equals) is
+// deliberately NOT a second Worker instance — Workerman forks a
 // separate child process per Worker object even at count=1, and a second
 // process cannot see this process's static ConnectionRegistry. Instead the
 // publish socket is a plain stream_socket_server() bound manually inside
@@ -63,13 +64,20 @@ class ConnectionRegistry {
 
     public static function remove(TcpConnection $connection): void {
         unset(self::$pending[$connection->id]);
-        $userId = $connection->authUserId ?? null;
-        if ($userId !== null) {
-            unset(self::$byUser[$userId][$connection->id]);
-            if (empty(self::$byUser[$userId])) {
-                unset(self::$byUser[$userId]);
+        self::detach($connection);
+    }
+
+    // BE-NIT-11: melepas koneksi dari user yang sekarang tercatat di koneksi itu. Dipanggil sebelum auth
+    // ulang, supaya notifikasi user lama tidak sampai ke koneksi yang sudah dipakai user lain.
+    public static function detach(TcpConnection $connection): void {
+        $previous = $connection->authUserId ?? null;
+        if ($previous !== null) {
+            unset(self::$byUser[$previous][$connection->id]);
+            if (empty(self::$byUser[$previous])) {
+                unset(self::$byUser[$previous]);
             }
         }
+        $connection->authUserId = null;
     }
 
     public static function send(string $userId, array $frame): void {
@@ -123,6 +131,7 @@ $wsWorker->onMessage = function (TcpConnection $connection, $data) {
     }
 
     if (($message['type'] ?? '') === 'auth') {
+        ConnectionRegistry::detach($connection); // BE-NIT-11: auth ulang tidak meninggalkan entri user lama
         try {
             $claims = JWT::decode((string)($message['token'] ?? ''));
         } catch (Exception $e) {
@@ -213,6 +222,12 @@ $wsWorker->onWorkerStart = function () {
         }
     });
 
+    // Without a secret nothing could be authenticated, so the publish socket stays closed (BE-NIT-14).
+    if (WS_PUBLISH_SECRET === '') {
+        Worker::log('WS_PUBLISH_SECRET is not set: publish socket not started, pushes will be skipped');
+        return;
+    }
+
     $publishSocket = stream_socket_server('tcp://127.0.0.1:' . WS_PUBLISH_PORT, $errno, $errstr);
     if (!$publishSocket) {
         Worker::log("Failed to bind publish socket on " . WS_PUBLISH_PORT . ": $errstr");
@@ -244,7 +259,13 @@ $wsWorker->onWorkerStart = function () {
                 foreach (explode("\n", trim($buffer)) as $line) {
                     if ($line === '') continue;
                     $message = json_decode($line, true);
-                    if (is_array($message) && isset($message['user_id'], $message['event'])) {
+                    // Every line must carry the shared secret; anything else is dropped without being forwarded (BE-NIT-14).
+                    if (!is_array($message) || !isset($message['secret']) || !is_string($message['secret'])
+                        || !hash_equals(WS_PUBLISH_SECRET, $message['secret'])) {
+                        Worker::log('Publish line rejected: missing or invalid secret');
+                        continue;
+                    }
+                    if (isset($message['user_id'], $message['event'])) {
                         ConnectionRegistry::send((string)$message['user_id'], [
                             'event'   => $message['event'],
                             'payload' => $message['payload'] ?? null,

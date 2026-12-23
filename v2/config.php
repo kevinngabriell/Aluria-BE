@@ -150,6 +150,8 @@ if (!defined('WAHA_API_KEY'))  define('WAHA_API_KEY',  $_ENV['WAHA_API_KEY']  ??
 
 if (!defined('WS_PORT'))          define('WS_PORT',          (int)($_ENV['WS_PORT'] ?? 9502));
 if (!defined('WS_PUBLISH_PORT'))  define('WS_PUBLISH_PORT',  (int)($_ENV['WS_PUBLISH_PORT'] ?? 9503));
+// Shared secret every publish line must carry (BE-NIT-14). Empty = publish disabled on both sides.
+if (!defined('WS_PUBLISH_SECRET')) define('WS_PUBLISH_SECRET', trim((string)($_ENV['WS_PUBLISH_SECRET'] ?? '')));
 if (!defined('APPROVAL_BASE_URL')) define('APPROVAL_BASE_URL', $_ENV['APPROVAL_BASE_URL'] ?? '');
 
 if (!defined('SUMOPOD_BASE_URL'))       define('SUMOPOD_BASE_URL',       $_ENV['SUMOPOD_BASE_URL']       ?? 'https://api-pay.sumopod.com');

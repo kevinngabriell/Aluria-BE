@@ -6,6 +6,10 @@
 // or the export job instead of silently getting a partial list.
 const LIST_ALL_MAX_ROWS = 5000;
 
+// BE-GAP-03: daftar master boleh meminta page size sampai 100 (default tetap 15), supaya tenant baru
+// tidak perlu ratusan halaman. Modul lain tetap memakai batas 15 bawaan.
+const MASTER_LIST_MAX_PAGE_SIZE = 100;
+
 // Resolves page/limit/offset for list endpoints. `limit=all` returns the first LIST_ALL_MAX_ROWS
 // matching rows (page 1); otherwise the page size is clamped to 1..$default_max (15 by default).
 function resolveListPaging(array $params, int $default_max = 15): array {

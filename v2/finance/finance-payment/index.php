@@ -219,7 +219,7 @@ function exportFinancePayments($conn, $company_id, $params) {
         $sheet->setCellValue("E$row", $item['partner_name'] ?? '-');
         $sheet->setCellValue("F$row", $item['bank_name'] ?? '-');
         $sheet->setCellValue("G$row", $item['cheque_number'] ?? '-');
-        $sheet->setCellValue("H$row", number_format($paid_amount, 2));
+        setNumericCell($sheet, "H$row", $paid_amount, 2);
         $sheet->setCellValue("I$row", $item['transaction_status']);
         $sheet->getStyle("A$row:I$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
@@ -229,7 +229,7 @@ function exportFinancePayments($conn, $company_id, $params) {
     }
 
     $sheet->setCellValue("G$row", 'TOTAL');
-    $sheet->setCellValue("H$row", number_format($total, 2));
+    setNumericCell($sheet, "H$row", $total, 2);
     $sheet->getStyle("G$row:H$row")->getFont()->setBold(true);
     $sheet->getStyle("A$row:I$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 

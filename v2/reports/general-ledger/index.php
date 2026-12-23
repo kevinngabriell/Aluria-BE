@@ -19,6 +19,16 @@ function glAccountVisibilitySql(string $company_id, string $date_to): string {
             WHERE vis.account_code_id = ac.id AND vis.transaction_date <= '$date_to'))";
 }
 
+// BE-RPT-11: kondisi mutasi untuk saldo awal (sebelum date_from).
+// Akun neraca (aset, liabilitas, ekuitas) membawa saldo dari awal waktu.
+// Akun nominal (pendapatan, beban) hanya membawa mutasi sejak 1 Januari tahun date_from, karena saldonya
+// ditutup tiap tahun. Belum ada setting tahun fiskal, jadi tahun buku = tahun kalender.
+// $account_type_expr: ekspresi SQL untuk tipe akun (kolom, atau literal '...').
+function glOpeningCondition(string $account_type_expr, string $date_column, string $date_from): string {
+    $nominal_from = substr($date_from, 0, 4) . '-01-01';
+    return "$date_column < '$date_from' AND ($account_type_expr NOT IN ('revenue', 'expense') OR $date_column >= '$nominal_from')";
+}
+
 function getAllGeneralLedgerAccounts($conn, $company_id, $params) {
     $paging = resolveListPaging($params);
     $page   = $paging['page'];
@@ -32,7 +42,7 @@ function getAllGeneralLedgerAccounts($conn, $company_id, $params) {
     $where = "ac.company_id = '$company_id' AND " . glAccountVisibilitySql($company_id, $date_to);
 
     $result = mysqli_query($conn, "SELECT ac.id AS account_code_id, ac.account_code, ac.account_code_name, ac.account_type,
-            COALESCE(SUM(CASE WHEN combined.transaction_date < '$date_from' THEN combined.amount ELSE 0 END), 0) AS opening_balance,
+            COALESCE(SUM(CASE WHEN " . glOpeningCondition('ac.account_type', 'combined.transaction_date', $date_from) . " THEN combined.amount ELSE 0 END), 0) AS opening_balance,
             COALESCE(SUM(CASE WHEN combined.transaction_date BETWEEN '$date_from' AND '$date_to' THEN combined.amount ELSE 0 END), 0) AS period_movement
         FROM " . APP_SCHEMA . ".account_code ac
         LEFT JOIN " . postedLedgerSubquery($company_id, null, $date_to) . " combined ON combined.account_code_id = ac.id AND combined.transaction_date <= '$date_to'
@@ -94,7 +104,7 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
 
     $opening_result = mysqli_query($conn, "SELECT COALESCE(SUM(amount), 0) AS opening_balance
         FROM $combined
-        WHERE account_code_id = '$account_code_id' AND transaction_date < '$date_from'");
+        WHERE account_code_id = '$account_code_id' AND " . glOpeningCondition("'" . $account['account_type'] . "'", 'transaction_date', $date_from) . "");
     $opening_balance = bcadd(mysqli_fetch_assoc($opening_result)['opening_balance'], '0', 2);
 
     $paging = resolveListPaging($params);
@@ -159,7 +169,7 @@ function exportGeneralLedgerSummary($conn, $company_id, $params) {
     $where = "ac.company_id = '$company_id' AND " . glAccountVisibilitySql($company_id, $date_to);
 
     $result = mysqli_query($conn, "SELECT ac.account_code, ac.account_code_name, ac.account_type,
-            COALESCE(SUM(CASE WHEN combined.transaction_date < '$date_from' THEN combined.amount ELSE 0 END), 0) AS opening_balance,
+            COALESCE(SUM(CASE WHEN " . glOpeningCondition('ac.account_type', 'combined.transaction_date', $date_from) . " THEN combined.amount ELSE 0 END), 0) AS opening_balance,
             COALESCE(SUM(CASE WHEN combined.transaction_date BETWEEN '$date_from' AND '$date_to' THEN combined.amount ELSE 0 END), 0) AS period_movement
         FROM " . APP_SCHEMA . ".account_code ac
         LEFT JOIN " . postedLedgerSubquery($company_id, null, $date_to) . " combined ON combined.account_code_id = ac.id AND combined.transaction_date <= '$date_to'
@@ -194,9 +204,9 @@ function exportGeneralLedgerSummary($conn, $company_id, $params) {
         $sheet->setCellValue("A$row", $no);
         $sheet->setCellValue("B$row", $account['account_code']);
         $sheet->setCellValue("C$row", $account['account_code_name']);
-        $sheet->setCellValue("D$row", number_format($opening_balance, 2));
-        $sheet->setCellValue("E$row", number_format($period_movement, 2));
-        $sheet->setCellValue("F$row", number_format($closing_balance, 2));
+        setNumericCell($sheet, "D$row", $opening_balance, 2);
+        setNumericCell($sheet, "E$row", $period_movement, 2);
+        setNumericCell($sheet, "F$row", $closing_balance, 2);
         $sheet->getStyle("A$row:F$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
         $row++;
@@ -244,7 +254,7 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
 
     $opening_result = mysqli_query($conn, "SELECT COALESCE(SUM(amount), 0) AS opening_balance
         FROM $combined
-        WHERE account_code_id = '$account_code_id' AND transaction_date < '$date_from'");
+        WHERE account_code_id = '$account_code_id' AND " . glOpeningCondition("'" . $account['account_type'] . "'", 'transaction_date', $date_from) . "");
     $opening_balance = bcadd(mysqli_fetch_assoc($opening_result)['opening_balance'], '0', 2);
 
     $result = mysqli_query($conn, "SELECT transaction_date, reference_number, memo, source, amount AS account_amount
@@ -273,7 +283,7 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
 
     $row = 6;
     $sheet->setCellValue("E$row", 'Saldo Awal');
-    $sheet->setCellValue("F$row", number_format($opening_balance, 2));
+    setNumericCell($sheet, "F$row", $opening_balance, 2);
     $sheet->getStyle("E$row:F$row")->getFont()->setBold(true);
     $sheet->getStyle("A$row:F$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     $row++;
@@ -289,7 +299,7 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
         $sheet->setCellValue("C$row", $item['reference_number'] ?? '-');
         $sheet->setCellValue("D$row", $item['memo'] ?? '-');
         $sheet->setCellValue("E$row", $item['source']);
-        $sheet->setCellValue("F$row", number_format($account_amount, 2));
+        setNumericCell($sheet, "F$row", $account_amount, 2);
         $sheet->getStyle("A$row:F$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
         $row++;
@@ -297,7 +307,7 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
     }
 
     $sheet->setCellValue("E$row", 'Saldo Akhir');
-    $sheet->setCellValue("F$row", number_format($running_balance, 2));
+    setNumericCell($sheet, "F$row", $running_balance, 2);
     $sheet->getStyle("E$row:F$row")->getFont()->setBold(true);
     $sheet->getStyle("A$row:F$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 

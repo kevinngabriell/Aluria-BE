@@ -1,11 +1,12 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllSalaryCategories($conn, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -21,13 +22,11 @@ function getAllSalaryCategories($conn, $params) {
         $where .= " AND sc.category_type = '$category_type'";
     }
 
-    $from = APP_SCHEMA . ".salary_category sc
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sc.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sc.updated_by";
+    $from = APP_SCHEMA . ".salary_category sc";
 
     $result       = mysqli_query($conn, "SELECT sc.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY sc.category_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".salary_category sc WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -50,6 +49,7 @@ function getAllSalaryCategories($conn, $params) {
 }
 
 function createSalaryCategory($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
     $required = ['category_name', 'category_type'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -85,12 +85,10 @@ function createSalaryCategory($conn, $input, $username) {
 function getDetailSalaryCategory($conn, $salary_category_id) {
     $salary_category_id = mysqli_real_escape_string($conn, $salary_category_id);
 
-    $from   = APP_SCHEMA . ".salary_category sc
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sc.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sc.updated_by";
+    $from   = APP_SCHEMA . ".salary_category sc";
     $result = mysqli_query($conn, "SELECT sc.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE sc.id = '$salary_category_id' AND sc.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Salary category not found');
@@ -101,6 +99,7 @@ function getDetailSalaryCategory($conn, $salary_category_id) {
 }
 
 function updateSalaryCategory($conn, $salary_category_id, $input, $username) {
+    $input = requireMasterInputObject($input);
     $salary_category_id = mysqli_real_escape_string($conn, $salary_category_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".salary_category WHERE id = '$salary_category_id' AND deleted_at IS NULL LIMIT 1");

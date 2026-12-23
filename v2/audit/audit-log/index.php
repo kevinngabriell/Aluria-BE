@@ -31,7 +31,8 @@ function getAllAuditLogs($conn, $company_id, $params) {
             CONCAT(au.first_name, ' ', au.last_name) AS action_by,
             ap.position_name
             FROM $from WHERE $where ORDER BY al.action_at DESC LIMIT $limit OFFSET $offset");
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $from WHERE $where");
+    // BE-AUD-01: count hanya dari audit_log. Filter di $where hanya memakai kolom al.*, jadi JOIN user tidak perlu.
+    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".audit_log al WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
     if ($result && mysqli_num_rows($result) > 0) {

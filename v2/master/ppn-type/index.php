@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/sql_numeric.php';
@@ -16,7 +17,7 @@ function validatedPpnPercentage($value): string {
 }
 
 function getAllPpnTypes($conn, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -28,13 +29,11 @@ function getAllPpnTypes($conn, $params) {
         $where .= " AND pt.ppn_name LIKE '%$search%'";
     }
 
-    $from = APP_SCHEMA . ".ppn_type pt
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pt.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pt.updated_by";
+    $from = APP_SCHEMA . ".ppn_type pt";
 
     $result       = mysqli_query($conn, "SELECT pt.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY pt.ppn_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".ppn_type pt WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -45,7 +44,7 @@ function getAllPpnTypes($conn, $params) {
         $data = [];
     }
 
-    jsonResponse(200, 'Ppn types found', [
+    jsonResponse(200, 'PPN types found', [
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
@@ -57,6 +56,7 @@ function getAllPpnTypes($conn, $params) {
 }
 
 function createPpnType($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
     $required = ['ppn_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -73,7 +73,7 @@ function createPpnType($conn, $input, $username) {
 
     $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".ppn_type WHERE ppn_name = '$ppn_name' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($dup) > 0) {
-        jsonResponse(409, 'Ppn type already exists');
+        jsonResponse(409, 'PPN type already exists');
         return;
     }
 
@@ -84,33 +84,32 @@ function createPpnType($conn, $input, $username) {
             VALUES ('$ppn_type_id', '$ppn_name', $ppn_percentage_sql, '$username', '$now')";
 
     mysqli_query($conn, $sql);
-    jsonResponse(201, 'Ppn type created successfully', ['ppn_type_id' => $ppn_type_id]);
+    jsonResponse(201, 'PPN type created successfully', ['ppn_type_id' => $ppn_type_id]);
 }
 
 function getDetailPpnType($conn, $ppn_type_id) {
     $ppn_type_id = mysqli_real_escape_string($conn, $ppn_type_id);
 
-    $from   = APP_SCHEMA . ".ppn_type pt
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pt.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pt.updated_by";
+    $from   = APP_SCHEMA . ".ppn_type pt";
     $result = mysqli_query($conn, "SELECT pt.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE pt.id = '$ppn_type_id' AND pt.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
-        jsonResponse(404, 'Ppn type not found');
+        jsonResponse(404, 'PPN type not found');
         return;
     }
 
-    jsonResponse(200, 'Ppn type found', mysqli_fetch_assoc($result));
+    jsonResponse(200, 'PPN type found', mysqli_fetch_assoc($result));
 }
 
 function updatePpnType($conn, $ppn_type_id, $input, $username) {
+    $input = requireMasterInputObject($input);
     $ppn_type_id = mysqli_real_escape_string($conn, $ppn_type_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".ppn_type WHERE id = '$ppn_type_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Ppn type not found');
+        jsonResponse(404, 'PPN type not found');
         return;
     }
 
@@ -137,7 +136,7 @@ function updatePpnType($conn, $ppn_type_id, $input, $username) {
     $updates[] = "updated_at = '$now'";
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".ppn_type SET " . implode(', ', $updates) . " WHERE id = '$ppn_type_id'");
-    jsonResponse(200, 'Ppn type updated successfully');
+    jsonResponse(200, 'PPN type updated successfully');
 }
 
 function deletePpnType($conn, $ppn_type_id, $username) {
@@ -145,14 +144,14 @@ function deletePpnType($conn, $ppn_type_id, $username) {
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".ppn_type WHERE id = '$ppn_type_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Ppn type not found');
+        jsonResponse(404, 'PPN type not found');
         return;
     }
 
     $now = date('Y-m-d H:i:s');
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".ppn_type SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$ppn_type_id'");
-    jsonResponse(200, 'Ppn type deleted successfully');
+    jsonResponse(200, 'PPN type deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────

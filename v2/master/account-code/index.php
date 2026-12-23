@@ -1,12 +1,14 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
-require_once __DIR__ . '/../../helpers/general_journal.php'; // DEFAULT_ACCOUNT_FLAG_COLUMNS, dbOne (BE-MST-02)
+require_once __DIR__ . '/../../helpers/general_journal.php'; // DEFAULT_ACCOUNT_FLAG_COLUMNS, dbOne, txBegin/txCommit/txRollback (BE-MST-02, BE-MST-04)
+require_once __DIR__ . '/../../helpers/audit_log.php';   // BE-MST-07: audit before/after
 
 function getAllAccountCodes($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -66,12 +68,56 @@ const DEFAULT_ACCOUNT_FLAG_TYPES = [
 
 // Only one account per company can hold a given default-account flag (e.g. one
 // "default receivable" account) — clears the flag off every other account first.
+// BE-MST-04: wajib dipanggil di dalam txBegin() setelah lockCompanyAccountCodes().
 function setSingleDefaultAccountFlag($conn, $company_id, $flag_column, $account_code_id) {
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".account_code SET $flag_column = 0
             WHERE company_id = '$company_id' AND id != '$account_code_id'");
 }
 
+// BE-MST-04: penulisan akun berjalan dalam satu transaksi dengan kunci semua baris akun perusahaan.
+// Tanpa kunci ini, dua request paralel bisa sama-sama mereset lalu memasang default flag, sehingga
+// hasilnya dua default atau nol default. Kunci per perusahaan juga menjaga pengecekan parent tetap konsisten.
+function lockCompanyAccountCodes($conn, $company_id): void {
+    dbAll($conn, "SELECT id FROM " . APP_SCHEMA . ".account_code WHERE company_id = ? FOR UPDATE", [$company_id]);
+}
+
+// BE-MST-04: jumlah posting (kas/bank dan jurnal umum) yang memakai akun ini. Dipakai untuk menolak ganti tipe.
+function accountCodePostingCount($conn, string $account_code_id): int {
+    $row = dbOne($conn, "SELECT
+            (SELECT COUNT(*) FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
+                JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id
+                WHERE ftd.account_code_id = ? AND ftd.deleted_at IS NULL AND ft.deleted_at IS NULL)
+          + (SELECT COUNT(*) FROM " . APP_SCHEMA . ".general_journal_detail gjd
+                JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id
+                WHERE gjd.account_code_id = ? AND gjd.deleted_at IS NULL AND gj.deleted_at IS NULL) AS n",
+        [$account_code_id, $account_code_id]);
+    return (int)($row['n'] ?? 0);
+}
+
+// BE-MST-04: parent tidak boleh akun itu sendiri atau salah satu keturunannya. Telusuri ancestor parent
+// sampai root. Batas kedalaman mencegah loop kalau data lama sudah terlanjur membentuk siklus.
+function isAccountCodeParentCycle($conn, string $company_id, string $account_code_id, string $parent_id): bool {
+    if ($parent_id === $account_code_id) return true;
+    $current = $parent_id;
+    for ($depth = 0; $depth < 100; $depth++) {
+        $row = dbOne($conn, "SELECT parent_account_code_id FROM " . APP_SCHEMA . ".account_code
+            WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$current, $company_id]);
+        if (!$row || $row['parent_account_code_id'] === null) return false;
+        if ($row['parent_account_code_id'] === $account_code_id) return true;
+        $current = $row['parent_account_code_id'];
+    }
+    return true; // kedalaman tidak wajar: anggap siklus
+}
+
+// Kesalahan aturan akun. Ditangkap di fungsi pemanggil supaya transaksi bisa di-rollback dulu.
+class AccountCodeRuleException extends Exception {
+    public function __construct(public int $status, string $message) {
+        parent::__construct($message);
+    }
+}
+
 function createAccountCode($conn, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
     $required = ['account_code', 'account_code_name', 'account_type'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -93,17 +139,6 @@ function createAccountCode($conn, $input, $username, $company_id) {
         ? "'" . mysqli_real_escape_string($conn, trim($input['account_code_name_alias'])) . "'"
         : 'NULL';
 
-    $parent_account_code_id_sql = 'NULL';
-    if (isset($input['parent_account_code_id']) && trim($input['parent_account_code_id']) !== '') {
-        $parent_account_code_id = mysqli_real_escape_string($conn, $input['parent_account_code_id']);
-        $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".account_code WHERE id = '$parent_account_code_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-        if (mysqli_num_rows($check) === 0) {
-            jsonResponse(404, 'Parent account code not found');
-            return;
-        }
-        $parent_account_code_id_sql = "'$parent_account_code_id'";
-    }
-
     $is_active = isset($input['is_active']) ? (!empty($input['is_active']) ? 1 : 0) : 1;
 
     $default_flag_values = [];
@@ -115,27 +150,51 @@ function createAccountCode($conn, $input, $username, $company_id) {
         }
     }
 
-    $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".account_code WHERE company_id = '$company_id' AND account_code = '$account_code' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($dup) > 0) {
-        jsonResponse(409, 'Account code already exists');
-        return;
-    }
-
     $account_code_id = generateUUID();
     $now             = date('Y-m-d H:i:s');
 
-    $flag_columns = implode(', ', DEFAULT_ACCOUNT_FLAGS);
-    $flag_values  = implode(', ', $default_flag_values);
+    txBegin($conn);
+    try {
+        lockCompanyAccountCodes($conn, $company_id);
 
-    $sql = "INSERT INTO " . APP_SCHEMA . ".account_code
-            (id, company_id, account_code, account_code_name, account_code_name_alias, account_type, parent_account_code_id, is_active, $flag_columns, created_by, created_at)
-            VALUES ('$account_code_id', '$company_id', '$account_code', '$account_code_name', $account_code_name_alias_sql, '$account_type', $parent_account_code_id_sql, $is_active, $flag_values, '$username', '$now')";
-
-    mysqli_query($conn, $sql);
-    foreach (DEFAULT_ACCOUNT_FLAGS as $flag) {
-        if ($default_flag_values[$flag] === 1) {
-            setSingleDefaultAccountFlag($conn, $company_id, $flag, $account_code_id);
+        $parent_account_code_id_sql = 'NULL';
+        if (isset($input['parent_account_code_id']) && trim($input['parent_account_code_id']) !== '') {
+            $parent_account_code_id = mysqli_real_escape_string($conn, $input['parent_account_code_id']);
+            $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".account_code WHERE id = '$parent_account_code_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+            if (mysqli_num_rows($check) === 0) {
+                throw new AccountCodeRuleException(404, 'Parent account code not found');
+            }
+            $parent_account_code_id_sql = "'$parent_account_code_id'";
         }
+
+        $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".account_code WHERE company_id = '$company_id' AND account_code = '$account_code' AND deleted_at IS NULL LIMIT 1");
+        if (mysqli_num_rows($dup) > 0) {
+            throw new AccountCodeRuleException(409, 'Account code already exists');
+        }
+
+        $flag_columns = implode(', ', DEFAULT_ACCOUNT_FLAGS);
+        $flag_values  = implode(', ', $default_flag_values);
+
+        $sql = "INSERT INTO " . APP_SCHEMA . ".account_code
+                (id, company_id, account_code, account_code_name, account_code_name_alias, account_type, parent_account_code_id, is_active, $flag_columns, created_by, created_at)
+                VALUES ('$account_code_id', '$company_id', '$account_code', '$account_code_name', $account_code_name_alias_sql, '$account_type', $parent_account_code_id_sql, $is_active, $flag_values, '$username', '$now')";
+
+        mysqli_query($conn, $sql);
+        foreach (DEFAULT_ACCOUNT_FLAGS as $flag) {
+            if ($default_flag_values[$flag] === 1) {
+                setSingleDefaultAccountFlag($conn, $company_id, $flag, $account_code_id);
+            }
+        }
+        // BE-MST-07: pembuatan akun dicatat dalam transaksi yang sama.
+        insertAuditLog($conn, $company_id, 'account_code', $account_code_id, 'created', $username);
+        txCommit($conn);
+    } catch (AccountCodeRuleException $e) {
+        txRollback($conn);
+        jsonResponse($e->status, $e->getMessage());
+        return;
+    } catch (Throwable $e) {
+        txRollback($conn);
+        throw $e;
     }
     jsonResponse(201, 'Account code created successfully', ['account_code_id' => $account_code_id]);
 }
@@ -165,97 +224,133 @@ function getDetailAccountCode($conn, $account_code_id, $company_id) {
 }
 
 function updateAccountCode($conn, $account_code_id, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
+    $raw_account_code_id = (string)$account_code_id; // readAuditFields memakai prepared statement
     $account_code_id = mysqli_real_escape_string($conn, $account_code_id);
 
-    $check = mysqli_query($conn, "SELECT account_type FROM " . APP_SCHEMA . ".account_code WHERE id = '$account_code_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Account code not found');
+    txBegin($conn);
+    try {
+        lockCompanyAccountCodes($conn, $company_id);
+
+        $check = mysqli_query($conn, "SELECT account_type FROM " . APP_SCHEMA . ".account_code WHERE id = '$account_code_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+        if (mysqli_num_rows($check) === 0) {
+            throw new AccountCodeRuleException(404, 'Account code not found');
+        }
+        $existing_account_type = mysqli_fetch_assoc($check)['account_type'];
+
+        $updates = [];
+
+        if (isset($input['account_code'])) {
+            $val = trim(mysqli_real_escape_string($conn, $input['account_code']));
+            if ($val === '') throw new AccountCodeRuleException(400, 'account_code cannot be empty');
+            $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".account_code WHERE company_id = '$company_id' AND account_code = '$val' AND id != '$account_code_id' AND deleted_at IS NULL LIMIT 1");
+            if (mysqli_num_rows($dup) > 0) {
+                throw new AccountCodeRuleException(409, 'Account code already exists');
+            }
+            $updates[] = "account_code = '$val'";
+        }
+
+        if (isset($input['account_code_name'])) {
+            $val = trim(mysqli_real_escape_string($conn, $input['account_code_name']));
+            if ($val === '') throw new AccountCodeRuleException(400, 'account_code_name cannot be empty');
+            $updates[] = "account_code_name = '$val'";
+        }
+
+        if (array_key_exists('account_code_name_alias', $input)) {
+            $val = isset($input['account_code_name_alias']) && trim($input['account_code_name_alias']) !== ''
+                ? "'" . mysqli_real_escape_string($conn, trim($input['account_code_name_alias'])) . "'"
+                : 'NULL';
+            $updates[] = "account_code_name_alias = $val";
+        }
+
+        // BE-MST-04: tipe tidak boleh berubah kalau akun sudah punya posting. Saldo historis
+        // akan ikut berpindah kelas (misal expense menjadi asset) dan laporan lama tidak cocok lagi.
+        $resulting_account_type = $existing_account_type;
+        $type_changed           = false;
+        if (isset($input['account_type'])) {
+            if (!in_array($input['account_type'], ['asset', 'liability', 'equity', 'revenue', 'expense'], true)) {
+                throw new AccountCodeRuleException(400, 'account_type must be asset, liability, equity, revenue, or expense');
+            }
+            $type_changed = $input['account_type'] !== $existing_account_type;
+            if ($type_changed && accountCodePostingCount($conn, $account_code_id) > 0) {
+                throw new AccountCodeRuleException(409, 'Tipe akun tidak bisa diubah karena akun sudah punya transaksi. Buat akun baru sebagai gantinya.');
+            }
+            $resulting_account_type = $input['account_type'];
+            $account_type = mysqli_real_escape_string($conn, $input['account_type']);
+            $updates[] = "account_type = '$account_type'";
+        }
+
+        if (array_key_exists('parent_account_code_id', $input)) {
+            if ($input['parent_account_code_id'] === null || trim((string)$input['parent_account_code_id']) === '') {
+                $updates[] = "parent_account_code_id = NULL";
+            } else {
+                $parent_account_code_id = mysqli_real_escape_string($conn, $input['parent_account_code_id']);
+                $parent_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".account_code WHERE id = '$parent_account_code_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+                if (mysqli_num_rows($parent_check) === 0) {
+                    throw new AccountCodeRuleException(404, 'Parent account code not found');
+                }
+                // BE-MST-04: parent tidak boleh diri sendiri atau membentuk siklus di tree akun.
+                if (isAccountCodeParentCycle($conn, $company_id, $account_code_id, (string)$input['parent_account_code_id'])) {
+                    throw new AccountCodeRuleException(400, 'Parent tidak boleh akun itu sendiri atau turunannya');
+                }
+                $updates[] = "parent_account_code_id = '$parent_account_code_id'";
+            }
+        }
+
+        if (isset($input['is_active'])) {
+            $is_active = !empty($input['is_active']) ? 1 : 0;
+            $updates[] = "is_active = $is_active";
+        }
+
+        $flags_to_set_exclusive = [];
+        foreach (DEFAULT_ACCOUNT_FLAGS as $flag) {
+            if (isset($input[$flag])) {
+                $value = !empty($input[$flag]) ? 1 : 0;
+                if ($value === 1 && $resulting_account_type !== DEFAULT_ACCOUNT_FLAG_TYPES[$flag]) {
+                    throw new AccountCodeRuleException(400, "$flag can only be set on an account_type=" . DEFAULT_ACCOUNT_FLAG_TYPES[$flag] . ' account');
+                }
+                $updates[] = "$flag = $value";
+                if ($value === 1) {
+                    $flags_to_set_exclusive[] = $flag;
+                }
+            }
+        }
+
+        // BE-MST-04: saat tipe berubah, default flag yang tidak cocok dengan tipe baru dilepas.
+        if ($type_changed) {
+            foreach (DEFAULT_ACCOUNT_FLAG_TYPES as $flag => $required_type) {
+                if (!isset($input[$flag]) && $required_type !== $resulting_account_type) {
+                    $updates[] = "$flag = 0";
+                }
+            }
+        }
+
+        if (empty($updates)) {
+            throw new AccountCodeRuleException(400, 'No fields provided for update');
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $updates[] = "updated_by = '$username'";
+        $updates[] = "updated_at = '$now'";
+
+        // BE-MST-07: perubahan akun (kode, tipe, parent, status, flag default) dicatat before/after.
+        $audit_fields = array_merge(['account_code', 'account_code_name', 'account_code_name_alias', 'account_type',
+            'parent_account_code_id', 'is_active'], DEFAULT_ACCOUNT_FLAGS);
+        $before = readAuditFields($conn, 'account_code', $raw_account_code_id, $company_id, $audit_fields);
+        mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".account_code SET " . implode(', ', $updates) . " WHERE id = '$account_code_id' AND company_id = '$company_id'");
+        foreach ($flags_to_set_exclusive as $flag) {
+            setSingleDefaultAccountFlag($conn, $company_id, $flag, $account_code_id);
+        }
+        $after = readAuditFields($conn, 'account_code', $raw_account_code_id, $company_id, $audit_fields);
+        insertAuditLog($conn, $company_id, 'account_code', $raw_account_code_id, 'updated', $username, null, auditFieldDiff($before, $after));
+        txCommit($conn);
+    } catch (AccountCodeRuleException $e) {
+        txRollback($conn);
+        jsonResponse($e->status, $e->getMessage());
         return;
-    }
-    $existing_account_type = mysqli_fetch_assoc($check)['account_type'];
-
-    $updates = [];
-
-    if (isset($input['account_code'])) {
-        $val = trim(mysqli_real_escape_string($conn, $input['account_code']));
-        if ($val === '') { jsonResponse(400, 'account_code cannot be empty'); return; }
-        $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".account_code WHERE company_id = '$company_id' AND account_code = '$val' AND id != '$account_code_id' AND deleted_at IS NULL LIMIT 1");
-        if (mysqli_num_rows($dup) > 0) {
-            jsonResponse(409, 'Account code already exists');
-            return;
-        }
-        $updates[] = "account_code = '$val'";
-    }
-
-    if (isset($input['account_code_name'])) {
-        $val = trim(mysqli_real_escape_string($conn, $input['account_code_name']));
-        if ($val === '') { jsonResponse(400, 'account_code_name cannot be empty'); return; }
-        $updates[] = "account_code_name = '$val'";
-    }
-
-    if (array_key_exists('account_code_name_alias', $input)) {
-        $val = isset($input['account_code_name_alias']) && trim($input['account_code_name_alias']) !== ''
-            ? "'" . mysqli_real_escape_string($conn, trim($input['account_code_name_alias'])) . "'"
-            : 'NULL';
-        $updates[] = "account_code_name_alias = $val";
-    }
-
-    if (isset($input['account_type'])) {
-        if (!in_array($input['account_type'], ['asset', 'liability', 'equity', 'revenue', 'expense'], true)) {
-            jsonResponse(400, 'account_type must be asset, liability, equity, revenue, or expense');
-            return;
-        }
-        $account_type = mysqli_real_escape_string($conn, $input['account_type']);
-        $updates[] = "account_type = '$account_type'";
-    }
-
-    if (array_key_exists('parent_account_code_id', $input)) {
-        if ($input['parent_account_code_id'] === null || trim((string)$input['parent_account_code_id']) === '') {
-            $updates[] = "parent_account_code_id = NULL";
-        } else {
-            $parent_account_code_id = mysqli_real_escape_string($conn, $input['parent_account_code_id']);
-            $parent_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".account_code WHERE id = '$parent_account_code_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-            if (mysqli_num_rows($parent_check) === 0) {
-                jsonResponse(404, 'Parent account code not found');
-                return;
-            }
-            $updates[] = "parent_account_code_id = '$parent_account_code_id'";
-        }
-    }
-
-    if (isset($input['is_active'])) {
-        $is_active = !empty($input['is_active']) ? 1 : 0;
-        $updates[] = "is_active = $is_active";
-    }
-
-    $resulting_account_type = isset($input['account_type']) ? $input['account_type'] : $existing_account_type;
-    $flags_to_set_exclusive = [];
-    foreach (DEFAULT_ACCOUNT_FLAGS as $flag) {
-        if (isset($input[$flag])) {
-            $value = !empty($input[$flag]) ? 1 : 0;
-            if ($value === 1 && $resulting_account_type !== DEFAULT_ACCOUNT_FLAG_TYPES[$flag]) {
-                jsonResponse(400, "$flag can only be set on an account_type=" . DEFAULT_ACCOUNT_FLAG_TYPES[$flag] . ' account');
-                return;
-            }
-            $updates[] = "$flag = $value";
-            if ($value === 1) {
-                $flags_to_set_exclusive[] = $flag;
-            }
-        }
-    }
-
-    if (empty($updates)) {
-        jsonResponse(400, 'No fields provided for update');
-        return;
-    }
-
-    $now = date('Y-m-d H:i:s');
-    $updates[] = "updated_by = '$username'";
-    $updates[] = "updated_at = '$now'";
-
-    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".account_code SET " . implode(', ', $updates) . " WHERE id = '$account_code_id' AND company_id = '$company_id'");
-    foreach ($flags_to_set_exclusive as $flag) {
-        setSingleDefaultAccountFlag($conn, $company_id, $flag, $account_code_id);
+    } catch (Throwable $e) {
+        txRollback($conn);
+        throw $e;
     }
     jsonResponse(200, 'Account code updated successfully');
 }
@@ -314,6 +409,7 @@ function deleteAccountCode($conn, $account_code_id, $username, $company_id) {
     $now = date('Y-m-d H:i:s');
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".account_code SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$account_code_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'account_code', $raw_account_code_id, 'deleted', $username);
     jsonResponse(200, 'Account code deleted successfully');
 }
 

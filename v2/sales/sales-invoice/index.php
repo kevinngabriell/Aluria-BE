@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/invoice_due_date.php'; // BE-RPT-09: jatuh tempo invoice
 require_once __DIR__ . '/../../helpers/invoice_void.php';
 require_once __DIR__ . '/../../helpers/document_number.php';
 require_once __DIR__ . '/../../connection/db.php';
@@ -284,6 +285,7 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
         if (!mysqli_query($conn, $sql)) {
             throw new Exception(mysqli_error($conn));
         }
+        refreshSalesInvoiceDueDate($conn, $sales_invoice_id, $company_id); // BE-RPT-09: jatuh tempo disimpan saat dibuat
 
         foreach ($input['items'] as $item) {
             $item_id      = generateUUID();
@@ -415,6 +417,7 @@ function updateSalesInvoice($conn, $sales_invoice_id, $input, $username, $compan
                 if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice SET " . implode(', ', $updates) . " WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
                     throw new Exception(mysqli_error($conn));
                 }
+                refreshSalesInvoiceDueDate($conn, $sales_invoice_id, $company_id); // BE-RPT-09: tanggal/customer berubah = jatuh tempo dihitung ulang
             } catch (mysqli_sql_exception $e) {
                 // BE-TRX-10: nomor invoice yang diedit bentrok dengan dokumen lain = 409, bukan 500.
                 if (isDuplicateKeyException($e)) {
@@ -670,10 +673,10 @@ function exportSalesInvoice($conn, $sales_invoice_id, $company_id) {
 
         $sheet->setCellValue("A$row", $no);
         $sheet->setCellValue("B$row", $item['product_name']);
-        $sheet->setCellValue("C$row", number_format($quantity, 0));
+        setNumericCell($sheet, "C$row", $quantity, 0);
         $sheet->setCellValue("D$row", formatUnitPrice($unit_price));
         $sheet->setCellValue("E$row", $tax);
-        $sheet->setCellValue("F$row", number_format($subtotal, 2));
+        setNumericCell($sheet, "F$row", $subtotal, 2);
 
         $sheet->getStyle("A$row:F$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
@@ -683,7 +686,7 @@ function exportSalesInvoice($conn, $sales_invoice_id, $company_id) {
     }
 
     $sheet->setCellValue("E$row", 'TOTAL');
-    $sheet->setCellValue("F$row", number_format($total_amount, 2));
+    setNumericCell($sheet, "F$row", $total_amount, 2);
     $sheet->getStyle("A$row:F$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     $row += 3;
 

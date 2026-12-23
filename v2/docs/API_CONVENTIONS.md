@@ -33,6 +33,19 @@ banyak pemanggil dan kontrak FE, dan manfaatnya kecil.
 - Status: `finance-transaction` dan `warehouse-transaction` sudah pindah. Sekitar 40 endpoint
   lain (master, reports, items.php) masih menulis `min(15, ...)` sendiri. Pindahkan saat
   menyentuh file itu.
+- `limit=all` sampai `LIST_ALL_MAX_ROWS` (5000) baris. Kalau hasilnya terpotong, respons
+  membawa `pagination.truncated = true`. Klien yang butuh semua data harus memakai filter atau
+  export. Batas ini belum diturunkan ke 500 karena halaman FE `SeeAll*` (sales, purchase)
+  masih memakai `limit=all`.
+
+## Akses database
+
+- Query baru memakai prepared statement lewat `dbAll()`, `dbOne()`, dan `dbExec()`
+  (helpers/db.php). Nilai dikirim sebagai parameter `?`, jangan diinterpolasi.
+- `mysqli_real_escape_string` hanya untuk kode lama yang belum dipindah. Jangan dipakai di kode baru.
+  Banyak file lama masih memakainya, jadi pindahkan saat menyentuh file itu.
+- Nilai yang diinterpolasi tanpa tanda kutip (angka, id) harus lolos `is_numeric` atau cast
+  `(int)` dulu, lihat BE-TRX-01.
 
 ## Penamaan
 

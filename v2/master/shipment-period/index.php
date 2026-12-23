@@ -1,11 +1,12 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllShipmentPeriods($conn, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -17,13 +18,11 @@ function getAllShipmentPeriods($conn, $params) {
         $where .= " AND sp.period_name LIKE '%$search%'";
     }
 
-    $from = APP_SCHEMA . ".shipment_period sp
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sp.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sp.updated_by";
+    $from = APP_SCHEMA . ".shipment_period sp";
 
     $result       = mysqli_query($conn, "SELECT sp.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY sp.sort_order ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".shipment_period sp WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -46,6 +45,7 @@ function getAllShipmentPeriods($conn, $params) {
 }
 
 function createShipmentPeriod($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
     $required = ['period_name', 'sort_order'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
@@ -76,12 +76,10 @@ function createShipmentPeriod($conn, $input, $username) {
 function getDetailShipmentPeriod($conn, $shipment_period_id) {
     $shipment_period_id = mysqli_real_escape_string($conn, $shipment_period_id);
 
-    $from   = APP_SCHEMA . ".shipment_period sp
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sp.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sp.updated_by";
+    $from   = APP_SCHEMA . ".shipment_period sp";
     $result = mysqli_query($conn, "SELECT sp.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE sp.id = '$shipment_period_id' AND sp.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Shipment period not found');
@@ -92,6 +90,7 @@ function getDetailShipmentPeriod($conn, $shipment_period_id) {
 }
 
 function updateShipmentPeriod($conn, $shipment_period_id, $input, $username) {
+    $input = requireMasterInputObject($input);
     $shipment_period_id = mysqli_real_escape_string($conn, $shipment_period_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".shipment_period WHERE id = '$shipment_period_id' AND deleted_at IS NULL LIMIT 1");

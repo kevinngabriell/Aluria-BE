@@ -5,10 +5,19 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
+require_once __DIR__ . '/../../helpers/sales_profit_report.php'; // BE-RPT-10: tanggal dokumen, grup produk, margin
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
+
+// BE-RPT-10: periode memakai tanggal dokumen (so_date), dikelompokkan per product_id, hanya APPROVED.
+// Margin = laba kotor / pendapatan (salesProfitMarginPercent). Definisi lengkap ada di helpers/sales_profit_report.php.
+function cogsReportRowsSql(string $company_id, string $date_from, string $date_to): array {
+    $where = "sp.company_id = '$company_id' AND sp.deleted_at IS NULL
+              AND " . SALES_PROFIT_DOC_DATE_SQL . " BETWEEN '$date_from' AND '$date_to'";
+    return [salesProfitApprovedFromSql(), $where];
+}
 
 function getCogsReport($conn, $company_id, $params) {
     $paging = resolveListPaging($params);
@@ -20,29 +29,25 @@ function getCogsReport($conn, $company_id, $params) {
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
-    $where = "sp.company_id = '$company_id' AND sp.deleted_at IS NULL
-              AND sp.created_at BETWEEN '$date_from 00:00:00' AND '$date_to 23:59:59'";
+    [$from, $where] = cogsReportRowsSql($company_id, $date_from, $date_to);
+    $group = SALES_PROFIT_PRODUCT_KEY_SQL;
 
-    $from = APP_SCHEMA . ".sales_profit sp
-            JOIN " . APP_SCHEMA . ".sales_profit_item spi ON spi.sales_profit_id = sp.id AND spi.deleted_at IS NULL"
-            . " JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sp.status_id AND ss.status_code = 'APPROVED'";
-
-    $result = mysqli_query($conn, "SELECT spi.product_name,
+    $result = mysqli_query($conn, "SELECT MAX(spi.product_id) AS product_id, MAX(spi.product_name) AS product_name,
             SUM(spi.quantity) AS quantity_sold,
             SUM(spi.price * spi.quantity) AS revenue,
             SUM(spi.landed_cost * spi.quantity) AS cogs
         FROM $from WHERE $where
-        GROUP BY spi.product_name ORDER BY revenue DESC LIMIT $limit OFFSET $offset");
-    $count_result = mysqli_query($conn, "SELECT COUNT(DISTINCT spi.product_name) AS total FROM $from WHERE $where");
+        GROUP BY $group ORDER BY revenue DESC LIMIT $limit OFFSET $offset");
+    $count_result = mysqli_query($conn, "SELECT COUNT(DISTINCT $group) AS total FROM $from WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
     $data = mysqli_fetch_all($result, MYSQLI_ASSOC);
     foreach ($data as &$row) {
-        $row['quantity_sold'] = (float)$row['quantity_sold'];
-        $row['revenue']       = bcadd($row['revenue'], '0', 2);
-        $row['cogs']          = bcadd($row['cogs'], '0', 2);
-        $row['gross_profit']  = bcsub($row['revenue'], $row['cogs'], 2);
-        $row['margin_percent'] = bccomp($row['revenue'], '0', 2) > 0 ? round((float)bcdiv($row['gross_profit'], $row['revenue'], 8) * 100, 2) : 0;
+        $row['quantity_sold']  = (float)$row['quantity_sold'];
+        $row['revenue']        = bcadd($row['revenue'], '0', 2);
+        $row['cogs']           = bcadd($row['cogs'], '0', 2);
+        $row['gross_profit']   = bcsub($row['revenue'], $row['cogs'], 2);
+        $row['margin_percent'] = salesProfitMarginPercent($row['revenue'], $row['gross_profit']);
     }
 
     $summary_result = mysqli_query($conn, "SELECT
@@ -68,7 +73,7 @@ function getCogsReport($conn, $company_id, $params) {
             'total_revenue'          => $total_revenue,
             'total_cogs'             => $total_cogs,
             'total_gross_profit'     => $total_gross_profit,
-            'overall_margin_percent' => bccomp($total_revenue, '0', 2) > 0 ? round((float)bcdiv($total_gross_profit, $total_revenue, 8) * 100, 2) : 0,
+            'overall_margin_percent' => salesProfitMarginPercent($total_revenue, $total_gross_profit),
         ],
     ]);
 }
@@ -80,19 +85,15 @@ function exportCogsReport($conn, $company_id, $params) {
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
-    $where = "sp.company_id = '$company_id' AND sp.deleted_at IS NULL
-              AND sp.created_at BETWEEN '$date_from 00:00:00' AND '$date_to 23:59:59'";
+    [$from, $where] = cogsReportRowsSql($company_id, $date_from, $date_to);
+    $group = SALES_PROFIT_PRODUCT_KEY_SQL;
 
-    $from = APP_SCHEMA . ".sales_profit sp
-            JOIN " . APP_SCHEMA . ".sales_profit_item spi ON spi.sales_profit_id = sp.id AND spi.deleted_at IS NULL"
-            . " JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sp.status_id AND ss.status_code = 'APPROVED'";
-
-    $result = mysqli_query($conn, "SELECT spi.product_name,
+    $result = mysqli_query($conn, "SELECT MAX(spi.product_id) AS product_id, MAX(spi.product_name) AS product_name,
             SUM(spi.quantity) AS quantity_sold,
             SUM(spi.price * spi.quantity) AS revenue,
             SUM(spi.landed_cost * spi.quantity) AS cogs
         FROM $from WHERE $where
-        GROUP BY spi.product_name ORDER BY revenue DESC");
+        GROUP BY $group ORDER BY revenue DESC");
     $rows = mysqli_fetch_all($result, MYSQLI_ASSOC);
 
     $spreadsheet = new Spreadsheet();
@@ -121,14 +122,14 @@ function exportCogsReport($conn, $company_id, $params) {
         $revenue       = bcadd($item['revenue'], '0', 2);
         $cogs          = bcadd($item['cogs'], '0', 2);
         $gross_profit  = bcsub($revenue, $cogs, 2);
-        $margin        = bccomp($revenue, '0', 2) > 0 ? round((float)bcdiv($gross_profit, $revenue, 8) * 100, 2) : 0;
+        $margin        = salesProfitMarginPercent($revenue, $gross_profit);
 
         $sheet->setCellValue("A$row", $no);
         $sheet->setCellValue("B$row", $item['product_name']);
-        $sheet->setCellValue("C$row", number_format($quantity_sold, 0));
-        $sheet->setCellValue("D$row", number_format($revenue, 2));
-        $sheet->setCellValue("E$row", number_format($cogs, 2));
-        $sheet->setCellValue("F$row", number_format($gross_profit, 2));
+        setNumericCell($sheet, "C$row", $quantity_sold, 0);
+        setNumericCell($sheet, "D$row", $revenue, 2);
+        setNumericCell($sheet, "E$row", $cogs, 2);
+        setNumericCell($sheet, "F$row", $gross_profit, 2);
         $sheet->setCellValue("G$row", $margin);
         $sheet->getStyle("A$row:G$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
@@ -139,12 +140,12 @@ function exportCogsReport($conn, $company_id, $params) {
         $no++;
     }
 
-    $overall_margin = bccomp($total_revenue, '0', 2) > 0 ? round((float)bcdiv($total_gross_profit, $total_revenue, 8) * 100, 2) : 0;
+    $overall_margin = salesProfitMarginPercent($total_revenue, $total_gross_profit);
 
     $sheet->setCellValue("B$row", 'TOTAL');
-    $sheet->setCellValue("D$row", number_format($total_revenue, 2));
-    $sheet->setCellValue("E$row", number_format($total_cogs, 2));
-    $sheet->setCellValue("F$row", number_format($total_gross_profit, 2));
+    setNumericCell($sheet, "D$row", $total_revenue, 2);
+    setNumericCell($sheet, "E$row", $total_cogs, 2);
+    setNumericCell($sheet, "F$row", $total_gross_profit, 2);
     $sheet->setCellValue("G$row", $overall_margin);
     $sheet->getStyle("B$row:G$row")->getFont()->setBold(true);
     $sheet->getStyle("A$row:G$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);

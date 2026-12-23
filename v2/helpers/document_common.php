@@ -19,15 +19,31 @@ const DOCUMENT_STATUS_CODES = [
     'Voided'   => 'VOIDED', // BE-TRX-21: dokumen approved yang dibatalkan lewat jurnal pembalik (v72)
 ];
 
+// BE-NIT-06: status PO yang dipakai widget dashboard. Hanya ada di purchase_status, tidak di sales_status.
+const PURCHASE_ONLY_STATUS_CODES = [
+    'Received' => 'RECEIVED',
+    'Invoiced' => 'INVOICED',
+];
+
 const DOCUMENT_STATUS_TABLE_PURCHASE = 'purchase_status';
 const DOCUMENT_STATUS_TABLE_SALES    = 'sales_status';
 
+// Kode yang berlaku untuk tabel tertentu (dipakai skrip migrasi kode status).
+function statusCodesForTable(string $status_table): array {
+    return $status_table === DOCUMENT_STATUS_TABLE_PURCHASE
+        ? array_merge(DOCUMENT_STATUS_CODES, PURCHASE_ONLY_STATUS_CODES)
+        : DOCUMENT_STATUS_CODES;
+}
+
 // Label logis -> kode stabil. Label yang tidak dikenal adalah bug pemanggil, jadi dilempar keras.
 function documentStatusCode(string $label): string {
-    if (!isset(DOCUMENT_STATUS_CODES[$label])) {
-        throw new InvalidArgumentException("Unknown document status label: $label");
+    if (isset(DOCUMENT_STATUS_CODES[$label])) {
+        return DOCUMENT_STATUS_CODES[$label];
     }
-    return DOCUMENT_STATUS_CODES[$label];
+    if (isset(PURCHASE_ONLY_STATUS_CODES[$label])) {
+        return PURCHASE_ONLY_STATUS_CODES[$label];
+    }
+    throw new InvalidArgumentException("Unknown document status label: $label");
 }
 
 // Id baris status untuk label logis. Di-cache per request (static), jadi satu lookup per kombinasi

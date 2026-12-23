@@ -40,7 +40,7 @@ try {
     $conn = getConn();
     $company_id = mysqli_real_escape_string($conn, $company_id);
 
-    validateAnalyticsWindowParams($_GET) or jsonResponse(400, 'from/to must be YYYY-MM-DD format');
+    validateAnalyticsWindowParams($_GET) or jsonResponse(400, 'from/to must be valid YYYY-MM-DD dates, from <= to, maximum range 24 months');
 
     if (!userHasPermission($conn, $app_role_id, 'analytics.' . route_action() . '.view')) {
         jsonResponse(403, 'You do not have permission to view this analytics module');

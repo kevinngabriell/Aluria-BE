@@ -1,11 +1,12 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllFinanceCategories($conn, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -17,13 +18,11 @@ function getAllFinanceCategories($conn, $params) {
         $where .= " AND fc.category_name LIKE '%$search%'";
     }
 
-    $from = APP_SCHEMA . ".finance_category fc
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = fc.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = fc.updated_by";
+    $from = APP_SCHEMA . ".finance_category fc";
 
     $result       = mysqli_query($conn, "SELECT fc.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY fc.category_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".finance_category fc WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -46,6 +45,7 @@ function getAllFinanceCategories($conn, $params) {
 }
 
 function createFinanceCategory($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
     $required = ['category_name', 'category_type'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -81,12 +81,10 @@ function createFinanceCategory($conn, $input, $username) {
 function getDetailFinanceCategory($conn, $finance_category_id) {
     $finance_category_id = mysqli_real_escape_string($conn, $finance_category_id);
 
-    $from   = APP_SCHEMA . ".finance_category fc
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = fc.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = fc.updated_by";
+    $from   = APP_SCHEMA . ".finance_category fc";
     $result = mysqli_query($conn, "SELECT fc.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE fc.id = '$finance_category_id' AND fc.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Finance category not found');
@@ -97,6 +95,7 @@ function getDetailFinanceCategory($conn, $finance_category_id) {
 }
 
 function updateFinanceCategory($conn, $finance_category_id, $input, $username) {
+    $input = requireMasterInputObject($input);
     $finance_category_id = mysqli_real_escape_string($conn, $finance_category_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".finance_category WHERE id = '$finance_category_id' AND deleted_at IS NULL LIMIT 1");

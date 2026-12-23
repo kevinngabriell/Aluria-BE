@@ -1,11 +1,12 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllPurchaseStatuses($conn, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -17,13 +18,11 @@ function getAllPurchaseStatuses($conn, $params) {
         $where .= " AND ps.status_name LIKE '%$search%'";
     }
 
-    $from = APP_SCHEMA . ".purchase_status ps
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = ps.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = ps.updated_by";
+    $from = APP_SCHEMA . ".purchase_status ps";
 
     $result       = mysqli_query($conn, "SELECT ps.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY ps.status_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".purchase_status ps WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -46,6 +45,7 @@ function getAllPurchaseStatuses($conn, $params) {
 }
 
 function createPurchaseStatus($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
     $required = ['status_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -75,12 +75,10 @@ function createPurchaseStatus($conn, $input, $username) {
 function getDetailPurchaseStatus($conn, $purchase_status_id) {
     $purchase_status_id = mysqli_real_escape_string($conn, $purchase_status_id);
 
-    $from   = APP_SCHEMA . ".purchase_status ps
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = ps.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = ps.updated_by";
+    $from   = APP_SCHEMA . ".purchase_status ps";
     $result = mysqli_query($conn, "SELECT ps.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE ps.id = '$purchase_status_id' AND ps.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Purchase status not found');
@@ -91,6 +89,7 @@ function getDetailPurchaseStatus($conn, $purchase_status_id) {
 }
 
 function updatePurchaseStatus($conn, $purchase_status_id, $input, $username) {
+    $input = requireMasterInputObject($input);
     $purchase_status_id = mysqli_real_escape_string($conn, $purchase_status_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_status WHERE id = '$purchase_status_id' AND deleted_at IS NULL LIMIT 1");

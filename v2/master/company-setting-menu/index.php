@@ -1,11 +1,13 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/inline_image.php'; // BE-MST-08
 
 function getAllCompanySettingMenus($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -46,6 +48,7 @@ function getAllCompanySettingMenus($conn, $company_id, $params) {
 }
 
 function createCompanySettingMenu($conn, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
     $required = ['setting_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -62,11 +65,12 @@ function createCompanySettingMenu($conn, $input, $username, $company_id) {
 
     $setting_image = null;
     if (isset($input['setting_image']) && trim((string)$input['setting_image']) !== '') {
-        $setting_image = base64_decode($input['setting_image'], true);
-        if ($setting_image === false) {
-            jsonResponse(400, 'setting_image must be a valid base64 encoded string');
+        $image = decodeInlineImage($input['setting_image'], 'setting_image');
+        if (isset($image['error'])) {
+            jsonResponse($image['code'], $image['error']);
             return;
         }
+        $setting_image = $image['data'];
     }
 
     $company_setting_menu_id = generateUUID();
@@ -108,6 +112,7 @@ function getDetailCompanySettingMenu($conn, $company_setting_menu_id, $company_i
 }
 
 function updateCompanySettingMenu($conn, $company_setting_menu_id, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
     $company_setting_menu_id = mysqli_real_escape_string($conn, $company_setting_menu_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".company_setting_menu WHERE id = '$company_setting_menu_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
@@ -121,11 +126,12 @@ function updateCompanySettingMenu($conn, $company_setting_menu_id, $input, $user
     if (array_key_exists('setting_image', $input)) {
         $setting_image = null;
         if ($input['setting_image'] !== null && trim((string)$input['setting_image']) !== '') {
-            $setting_image = base64_decode($input['setting_image'], true);
-            if ($setting_image === false) {
-                jsonResponse(400, 'setting_image must be a valid base64 encoded string');
+            $image = decodeInlineImage($input['setting_image'], 'setting_image');
+            if (isset($image['error'])) {
+                jsonResponse($image['code'], $image['error']);
                 return;
             }
+            $setting_image = $image['data'];
         }
 
         $setting_name_sql = isset($input['setting_name'])

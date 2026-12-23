@@ -102,7 +102,7 @@ function exportSalesReport($conn, $company_id, $params) {
     $sheet->mergeCells('A2:D2');
 
     $sheet->setCellValue('A4', 'Total Omset');
-    $sheet->setCellValue('B4', number_format($report['summary']['total_omset'], 2));
+    setNumericCell($sheet, 'B4', $report['summary']['total_omset'], 2);
     $sheet->setCellValue('A5', 'Total Invoice');
     $sheet->setCellValue('B5', $report['summary']['total_invoices']);
 
@@ -117,7 +117,7 @@ function exportSalesReport($conn, $company_id, $params) {
     $row++;
     foreach ($report['monthly_trend'] as $item) {
         $sheet->setCellValue("A$row", $item['ym']);
-        $sheet->setCellValue("B$row", number_format($item['revenue'], 2));
+        setNumericCell($sheet, "B$row", $item['revenue'], 2);
         $sheet->getStyle("A$row:B$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
         $row++;
     }
@@ -133,8 +133,8 @@ function exportSalesReport($conn, $company_id, $params) {
     $row++;
     foreach ($report['top_products'] as $item) {
         $sheet->setCellValue("A$row", $item['product_name']);
-        $sheet->setCellValue("B$row", number_format($item['quantity'], 0));
-        $sheet->setCellValue("C$row", number_format($item['revenue'], 2));
+        setNumericCell($sheet, "B$row", $item['quantity'], 0);
+        setNumericCell($sheet, "C$row", $item['revenue'], 2);
         $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
         $row++;
     }
@@ -150,7 +150,7 @@ function exportSalesReport($conn, $company_id, $params) {
     $row++;
     foreach ($report['top_customers'] as $item) {
         $sheet->setCellValue("A$row", $item['customer_name']);
-        $sheet->setCellValue("B$row", number_format($item['total'], 2));
+        setNumericCell($sheet, "B$row", $item['total'], 2);
         $sheet->getStyle("A$row:B$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
         $row++;
     }

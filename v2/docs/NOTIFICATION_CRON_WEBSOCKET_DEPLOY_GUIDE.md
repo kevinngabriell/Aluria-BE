@@ -188,9 +188,11 @@ sudo journalctl -u notification-ws -n 100 --no-pager
 
 Only `WS_PORT` (9502) needs to be reachable from outside, and only via Nginx
 (section 3) — don't open it directly if Nginx is terminating TLS. Never open
-`WS_PUBLISH_PORT` (9503) to anything outside `127.0.0.1`; it has no auth and
-is meant to be written to only by local PHP-FPM requests via
-`pushWebSocketEvent()` in `v2/helpers/notification.php`.
+`WS_PUBLISH_PORT` (9503) to anything outside `127.0.0.1`. Publish lines are
+also checked against `WS_PUBLISH_SECRET` (set in `v2/.env` on the same host,
+e.g. `openssl rand -hex 32`); the daemon drops any line without the right
+secret, and `pushWebSocketEvent()` in `v2/helpers/notification.php` skips the
+push entirely when the secret is empty. Restart the WS service after changing it.
 
 ```bash
 sudo ufw status

@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/../helpers/finance_payment.php';
 require_once __DIR__ . '/../helpers/fx_rate.php';
+require_once __DIR__ . '/../helpers/sales_profit_report.php'; // BE-RPT-10: tanggal dokumen, hanya APPROVED, rumus margin sama dengan HPP
 // Revenue/cogs/gross_profit here follow the same landed-cost method as the
 // existing cogs-report and the dashboard's profit_summary widget — there is
 // no COGS-specific account_type in account_code (only revenue/expense), so
@@ -12,10 +13,9 @@ function buildFinanceRevenueCogs($conn, $company_id, $date_from, $date_to) {
     $result = mysqli_query($conn, "SELECT
             COALESCE(SUM(spi.price * spi.quantity), 0) AS revenue,
             COALESCE(SUM(spi.landed_cost * spi.quantity), 0) AS cogs
-        FROM " . APP_SCHEMA . ".sales_profit sp
-        JOIN " . APP_SCHEMA . ".sales_profit_item spi ON spi.sales_profit_id = sp.id AND spi.deleted_at IS NULL
+        FROM " . salesProfitApprovedFromSql() . "
         WHERE sp.company_id = '$company_id' AND sp.deleted_at IS NULL
-          AND sp.created_at BETWEEN '$date_from 00:00:00' AND '$date_to 23:59:59'");
+          AND " . SALES_PROFIT_DOC_DATE_SQL . " BETWEEN '$date_from' AND '$date_to'");
 
     $row = mysqli_fetch_assoc($result);
     return ['revenue' => bcadd($row['revenue'], '0', 2), 'cogs' => bcadd($row['cogs'], '0', 2)];
@@ -40,13 +40,12 @@ function buildFinanceMonthly($conn, $company_id, $monthly_from, $monthly_to) {
         $months[$ym] = ['month' => $ym, 'revenue' => '0.00', 'cogs' => '0.00', 'net_profit' => '0.00'];
     }
 
-    $result = mysqli_query($conn, "SELECT DATE_FORMAT(sp.created_at, '%Y-%m') AS ym,
+    $result = mysqli_query($conn, "SELECT DATE_FORMAT(" . SALES_PROFIT_DOC_DATE_SQL . ", '%Y-%m') AS ym,
             SUM(spi.price * spi.quantity) AS revenue,
             SUM(spi.landed_cost * spi.quantity) AS cogs
-        FROM " . APP_SCHEMA . ".sales_profit sp
-        JOIN " . APP_SCHEMA . ".sales_profit_item spi ON spi.sales_profit_id = sp.id AND spi.deleted_at IS NULL
+        FROM " . salesProfitApprovedFromSql() . "
         WHERE sp.company_id = '$company_id' AND sp.deleted_at IS NULL
-          AND sp.created_at BETWEEN '$monthly_from 00:00:00' AND '$monthly_to 23:59:59'
+          AND " . SALES_PROFIT_DOC_DATE_SQL . " BETWEEN '$monthly_from' AND '$monthly_to'
         GROUP BY ym LIMIT 100");
     while ($row = mysqli_fetch_assoc($result)) {
         if (isset($months[$row['ym']])) {

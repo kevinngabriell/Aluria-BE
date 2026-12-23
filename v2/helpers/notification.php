@@ -170,7 +170,11 @@ function getUnreadNotificationCount($conn, $company_id, $user_id) {
 // Fire-and-forget over a short-lived loopback socket — a down/unreachable
 // daemon must never fail the caller's main request.
 function pushWebSocketEvent($user_id, $event_name, $payload) {
-    $message = json_encode(['user_id' => $user_id, 'event' => $event_name, 'payload' => $payload]) . "\n";
+    if (WS_PUBLISH_SECRET === '') {
+        error_log("WS push skipped ($event_name): WS_PUBLISH_SECRET is not set");
+        return false;
+    }
+    $message = json_encode(['secret' => WS_PUBLISH_SECRET, 'user_id' => $user_id, 'event' => $event_name, 'payload' => $payload]) . "\n";
 
     $socket = @stream_socket_client('tcp://127.0.0.1:' . WS_PUBLISH_PORT, $errno, $errstr, 1);
     if (!$socket) {

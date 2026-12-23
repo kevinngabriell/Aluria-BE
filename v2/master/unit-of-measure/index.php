@@ -1,11 +1,13 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_usage.php'; // BE-MST-07
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05/06
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllUnitOfMeasures($conn, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -17,13 +19,11 @@ function getAllUnitOfMeasures($conn, $params) {
         $where .= " AND uom.uom_name LIKE '%$search%'";
     }
 
-    $from = APP_SCHEMA . ".unit_of_measure uom
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = uom.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = uom.updated_by";
+    $from = APP_SCHEMA . ".unit_of_measure uom";
 
     $result       = mysqli_query($conn, "SELECT uom.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY uom.uom_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".unit_of_measure uom WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -46,6 +46,7 @@ function getAllUnitOfMeasures($conn, $params) {
 }
 
 function createUnitOfMeasure($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
     $required = ['uom_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -56,8 +57,9 @@ function createUnitOfMeasure($conn, $input, $username) {
 
     $uom_name = trim(mysqli_real_escape_string($conn, $input['uom_name']));
 
+    // BE-MST-06: faktor konversi harus > 0 dan disimpan sebagai DECIMAL (bukan float).
     $conversion_factor_sql = isset($input['conversion_factor']) && $input['conversion_factor'] !== ''
-        ? (float)$input['conversion_factor']
+        ? masterDecimal($input['conversion_factor'], 'conversion_factor', '0.000001')
         : 'NULL';
 
     $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".unit_of_measure WHERE uom_name = '$uom_name' AND deleted_at IS NULL LIMIT 1");
@@ -79,12 +81,10 @@ function createUnitOfMeasure($conn, $input, $username) {
 function getDetailUnitOfMeasure($conn, $unit_of_measure_id) {
     $unit_of_measure_id = mysqli_real_escape_string($conn, $unit_of_measure_id);
 
-    $from   = APP_SCHEMA . ".unit_of_measure uom
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = uom.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = uom.updated_by";
+    $from   = APP_SCHEMA . ".unit_of_measure uom";
     $result = mysqli_query($conn, "SELECT uom.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE uom.id = '$unit_of_measure_id' AND uom.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Unit of measure not found');
@@ -95,6 +95,7 @@ function getDetailUnitOfMeasure($conn, $unit_of_measure_id) {
 }
 
 function updateUnitOfMeasure($conn, $unit_of_measure_id, $input, $username) {
+    $input = requireMasterInputObject($input);
     $unit_of_measure_id = mysqli_real_escape_string($conn, $unit_of_measure_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".unit_of_measure WHERE id = '$unit_of_measure_id' AND deleted_at IS NULL LIMIT 1");
@@ -112,7 +113,9 @@ function updateUnitOfMeasure($conn, $unit_of_measure_id, $input, $username) {
     }
 
     if (isset($input['conversion_factor'])) {
-        $conversion_factor_sql = $input['conversion_factor'] !== '' ? (float)$input['conversion_factor'] : 'NULL';
+        $conversion_factor_sql = $input['conversion_factor'] !== ''
+            ? masterDecimal($input['conversion_factor'], 'conversion_factor', '0.000001')
+            : 'NULL';
         $updates[] = "conversion_factor = $conversion_factor_sql";
     }
 
@@ -130,6 +133,7 @@ function updateUnitOfMeasure($conn, $unit_of_measure_id, $input, $username) {
 }
 
 function deleteUnitOfMeasure($conn, $unit_of_measure_id, $username) {
+    $raw_unit_of_measure_id = (string)$unit_of_measure_id; // BE-MST-07
     $unit_of_measure_id = mysqli_real_escape_string($conn, $unit_of_measure_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".unit_of_measure WHERE id = '$unit_of_measure_id' AND deleted_at IS NULL LIMIT 1");
@@ -137,6 +141,9 @@ function deleteUnitOfMeasure($conn, $unit_of_measure_id, $username) {
         jsonResponse(404, 'Unit of measure not found');
         return;
     }
+
+    // BE-MST-07: UOM yang masih dirujuk item transaksi atau pesanan tidak boleh dihapus.
+    assertMasterNotInUse($conn, 'unit_of_measure', 'uom_id', $raw_unit_of_measure_id, 'Satuan');
 
     $now = date('Y-m-d H:i:s');
 

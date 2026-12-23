@@ -1,11 +1,12 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllOrigins($conn, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -22,13 +23,11 @@ function getAllOrigins($conn, $params) {
     }
 
     $from = APP_SCHEMA . ".origin o
-            LEFT JOIN " . APP_SCHEMA . ".region r ON r.id = o.region_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = o.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = o.updated_by";
+            LEFT JOIN " . APP_SCHEMA . ".region r ON r.id = o.region_id";
 
     $result       = mysqli_query($conn, "SELECT o.*, r.region_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY o.origin_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".origin o WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -55,6 +54,7 @@ function getAllOrigins($conn, $params) {
 }
 
 function createOrigin($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
     $required = ['origin_name', 'region_id'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -93,12 +93,10 @@ function getDetailOrigin($conn, $origin_id) {
     $origin_id = mysqli_real_escape_string($conn, $origin_id);
 
     $from   = APP_SCHEMA . ".origin o
-            LEFT JOIN " . APP_SCHEMA . ".region r ON r.id = o.region_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = o.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = o.updated_by";
+            LEFT JOIN " . APP_SCHEMA . ".region r ON r.id = o.region_id";
     $result = mysqli_query($conn, "SELECT o.*, r.region_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE o.id = '$origin_id' AND o.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Origin not found');
@@ -114,6 +112,7 @@ function getDetailOrigin($conn, $origin_id) {
 }
 
 function updateOrigin($conn, $origin_id, $input, $username) {
+    $input = requireMasterInputObject($input);
     $origin_id = mysqli_real_escape_string($conn, $origin_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".origin WHERE id = '$origin_id' AND deleted_at IS NULL LIMIT 1");

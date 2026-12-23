@@ -2,6 +2,8 @@
 
 require_once __DIR__ . '/../helpers/finance_payment.php';
 require_once __DIR__ . '/../helpers/fx_rate.php'; // v77: omset dalam IDR
+require_once __DIR__ . '/../helpers/cash_book.php'; // BE-DSH-02: saldo kas
+require_once __DIR__ . '/../helpers/sales_profit_report.php'; // BE-RPT-10: profit/margin bersama
 function buildOverviewSummary($conn, $company_id, $ytd_from, $ytd_to) {
     $revenue_result = mysqli_query($conn, "SELECT COALESCE(SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . "), 0) AS revenue
         FROM " . APP_SCHEMA . ".sales_invoice si
@@ -13,10 +15,9 @@ function buildOverviewSummary($conn, $company_id, $ytd_from, $ytd_to) {
     $margin_result = mysqli_query($conn, "SELECT
             COALESCE(SUM(spi.price * spi.quantity), 0) AS revenue,
             COALESCE(SUM(spi.landed_cost * spi.quantity), 0) AS cogs
-        FROM " . APP_SCHEMA . ".sales_profit sp
-        JOIN " . APP_SCHEMA . ".sales_profit_item spi ON spi.sales_profit_id = sp.id AND spi.deleted_at IS NULL
+        FROM " . salesProfitApprovedFromSql() . "
         WHERE sp.company_id = '$company_id' AND sp.deleted_at IS NULL
-          AND sp.created_at BETWEEN '$ytd_from 00:00:00' AND '$ytd_to 23:59:59'");
+          AND " . SALES_PROFIT_DOC_DATE_SQL . " BETWEEN '$ytd_from' AND '$ytd_to'");
     $margin_row            = mysqli_fetch_assoc($margin_result);
     $profit_revenue         = bcadd($margin_row['revenue'], '0', 2);
     $profit_cogs            = bcadd($margin_row['cogs'], '0', 2);
@@ -25,10 +26,11 @@ function buildOverviewSummary($conn, $company_id, $ytd_from, $ytd_to) {
     // Point-in-time balances — cash position and AR/AP are "as of now", not
     // scoped to the requested window, same convention as the dashboard's
     // cash_position/ar_ap_summary widgets and the ar-ap-report endpoint.
-    $cash_result = mysqli_query($conn, "SELECT COALESCE(SUM(ft.amount), 0) AS total
-        FROM " . APP_SCHEMA . ".bank_account ba
-        LEFT JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.bank_account_id = ba.id AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
-        WHERE ba.company_id = '$company_id' AND ba.deleted_at IS NULL");
+    // BE-DSH-02: saldo kas memakai sumber buku kas (tanda masuk/keluar dan pelunasan ikut dihitung).
+    $cash_result = mysqli_query($conn, "SELECT COALESCE(SUM(u.signed_amount), 0) AS total
+        FROM (" . buildCashBookUnion($company_id) . ") u
+        JOIN " . APP_SCHEMA . ".bank_account ba ON ba.id = u.bank_account_id AND ba.deleted_at IS NULL
+        WHERE ba.company_id = '$company_id'");
     $cash_position = bcadd(mysqli_fetch_assoc($cash_result)['total'], '0', 2);
 
     $ar_result = mysqli_query($conn, "SELECT COALESCE(SUM(outstanding), 0) AS total FROM (

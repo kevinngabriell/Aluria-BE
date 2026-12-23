@@ -37,7 +37,8 @@ function getAllEmployees($conn, $company_id, $params) {
     $where      = $base_where;
 
     if (isset($params['search']) && trim($params['search']) !== '') {
-        $search = mysqli_real_escape_string($conn, trim($params['search']));
+        // BE-HR-03: % dan _ di input adalah wildcard LIKE. Di-escape dulu dengan addcslashes, lalu escape SQL.
+        $search = mysqli_real_escape_string($conn, addcslashes(trim($params['search']), '%_\\'));
         $where .= " AND (u.first_name LIKE '%$search%' OR u.last_name LIKE '%$search%'
             OR CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, '')) LIKE '%$search%'
             OR u.email LIKE '%$search%' OR u.username LIKE '%$search%'

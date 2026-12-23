@@ -1,10 +1,23 @@
 <?php
 
+require_once __DIR__ . '/report_dates.php'; // isValidYmdDate, reportRangeDays, REPORT_MAX_RANGE_DAYS
+
+// BE-HLP-02: from/to harus tanggal kalender yang valid, from <= to, rentang maksimal REPORT_MAX_RANGE_DAYS,
+// dan to tidak boleh lebih dari setahun ke depan. Tanpa batas ke depan, rentang default (from) bisa
+// membentang ribuan bulan saat dipakai buildAnalyticsMonthBuckets().
 function validateAnalyticsWindowParams($params): bool {
-    foreach (['from', 'to'] as $field) {
-        if (isset($params[$field]) && trim($params[$field]) !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $params[$field])) {
-            return false;
-        }
+    $from = isset($params['from']) && trim($params['from']) !== '' ? trim($params['from']) : null;
+    $to   = isset($params['to'])   && trim($params['to'])   !== '' ? trim($params['to'])   : null;
+
+    if ($from !== null && !isValidYmdDate($from)) return false;
+    if ($to !== null && !isValidYmdDate($to)) return false;
+    if ($to !== null && $to > date('Y-m-d', strtotime('+366 days'))) return false;
+
+    // Tanpa to, batas atas memakai hari ini. Tanpa from, from memakai default endpoint (paling jauh 12 bulan).
+    $effective_to = $to ?? date('Y-m-d');
+    if ($from !== null) {
+        if ($from > $effective_to) return false;
+        if (reportRangeDays($from, $effective_to) > REPORT_MAX_RANGE_DAYS) return false;
     }
     return true;
 }

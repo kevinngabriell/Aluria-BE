@@ -1,11 +1,12 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05/06
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllSalesTargets($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -45,6 +46,7 @@ function getAllSalesTargets($conn, $company_id, $params) {
 }
 
 function createSalesTarget($conn, $input, $username, $company_id) {
+    $input    = requireMasterInputObject($input);
     $required = ['target_year', 'target_value'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -59,7 +61,7 @@ function createSalesTarget($conn, $input, $username, $company_id) {
     }
 
     $target_year  = (int)$input['target_year'];
-    $target_value = (float)$input['target_value'];
+    $target_value = masterDecimal($input['target_value'], 'target_value'); // BE-MST-06: string desimal, bukan float
 
     $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_target WHERE company_id = '$company_id' AND target_year = $target_year AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($dup) > 0) {
@@ -96,6 +98,7 @@ function getDetailSalesTarget($conn, $sales_target_id, $company_id) {
 }
 
 function updateSalesTarget($conn, $sales_target_id, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
     $sales_target_id = mysqli_real_escape_string($conn, $sales_target_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_target WHERE id = '$sales_target_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
@@ -121,7 +124,7 @@ function updateSalesTarget($conn, $sales_target_id, $input, $username, $company_
     }
 
     if (isset($input['target_value'])) {
-        $target_value = (float)$input['target_value'];
+        $target_value = masterDecimal($input['target_value'], 'target_value');
         $updates[] = "target_value = $target_value";
     }
 

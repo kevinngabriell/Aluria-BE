@@ -1,11 +1,13 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
+require_once __DIR__ . '/../../helpers/master_usage.php'; // BE-MST-07
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllWarehouseLocations($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -46,6 +48,7 @@ function getAllWarehouseLocations($conn, $company_id, $params) {
 }
 
 function createWarehouseLocation($conn, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
     $required = ['location_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -95,6 +98,7 @@ function getDetailWarehouseLocation($conn, $warehouse_location_id, $company_id) 
 }
 
 function updateWarehouseLocation($conn, $warehouse_location_id, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
     $warehouse_location_id = mysqli_real_escape_string($conn, $warehouse_location_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".warehouse_location WHERE id = '$warehouse_location_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
@@ -137,6 +141,7 @@ function updateWarehouseLocation($conn, $warehouse_location_id, $input, $usernam
 }
 
 function deleteWarehouseLocation($conn, $warehouse_location_id, $username, $company_id) {
+    $raw_warehouse_location_id = (string)$warehouse_location_id; // BE-MST-07
     $warehouse_location_id = mysqli_real_escape_string($conn, $warehouse_location_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".warehouse_location WHERE id = '$warehouse_location_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
@@ -144,6 +149,10 @@ function deleteWarehouseLocation($conn, $warehouse_location_id, $username, $comp
         jsonResponse(404, 'Warehouse location not found');
         return;
     }
+
+    // BE-MST-07: lokasi yang sudah dipakai (lot stok, transaksi gudang, delivery) tidak boleh dihapus,
+    // supaya riwayat tidak kehilangan labelnya. Kolom sufiks 'location_id' mencakup sales_delivery.location_id.
+    assertMasterNotInUse($conn, 'warehouse_location', 'location_id', $raw_warehouse_location_id, 'Lokasi gudang');
 
     $now = date('Y-m-d H:i:s');
 

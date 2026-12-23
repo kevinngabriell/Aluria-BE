@@ -1,11 +1,12 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05/06
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllDocumentCenters($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -45,17 +46,36 @@ function getAllDocumentCenters($conn, $company_id, $params) {
     ]);
 }
 
+// BE-MST-11: ukuran dibaca dari file_object yang diunggah (uploadFile di files/), bukan dari klien.
+// Null bila file tidak ada, sudah dihapus, atau milik company lain.
+function documentCenterUploadedSize($conn, string $file_object_id, string $company_id): ?int {
+    $row = dbOne($conn, "SELECT file_size FROM " . APP_SCHEMA . ".file_object
+        WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$file_object_id, $company_id]);
+    return $row ? (int)$row['file_size'] : null;
+}
+
 function createDocumentCenter($conn, $input, $username, $company_id) {
-    $required = ['document_name', 'document_file_size'];
-    foreach ($required as $field) {
-        if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
-            jsonResponse(400, "$field is required");
-            return;
-        }
+    $input = requireMasterInputObject($input);
+    if (!isset($input['document_name']) || trim((string)$input['document_name']) === '') {
+        jsonResponse(400, 'document_name is required');
+        return;
+    }
+    if (array_key_exists('document_file_size', $input)) {
+        jsonResponse(400, 'document_file_size is computed by the server; upload the file and send file_object_id');
+        return;
+    }
+    $file_object_id = isset($input['file_object_id']) ? trim((string)$input['file_object_id']) : '';
+    if ($file_object_id === '') {
+        jsonResponse(400, 'file_object_id is required');
+        return;
+    }
+    $document_file_size = documentCenterUploadedSize($conn, $file_object_id, $company_id);
+    if ($document_file_size === null) {
+        jsonResponse(404, 'Uploaded file not found');
+        return;
     }
 
     $document_name      = trim(mysqli_real_escape_string($conn, $input['document_name']));
-    $document_file_size = (float)$input['document_file_size'];
 
     $document_center_id = generateUUID();
     $now                = date('Y-m-d H:i:s');
@@ -86,6 +106,7 @@ function getDetailDocumentCenter($conn, $document_center_id, $company_id) {
 }
 
 function updateDocumentCenter($conn, $document_center_id, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
     $document_center_id = mysqli_real_escape_string($conn, $document_center_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".document_center WHERE id = '$document_center_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
@@ -102,9 +123,10 @@ function updateDocumentCenter($conn, $document_center_id, $input, $username, $co
         $updates[] = "document_name = '$val'";
     }
 
-    if (isset($input['document_file_size'])) {
-        $document_file_size = (float)$input['document_file_size'];
-        $updates[] = "document_file_size = $document_file_size";
+    // BE-MST-11: ukuran file tidak bisa diubah dari klien. Dokumen lain tetap memakai ukuran dari upload aslinya.
+    if (array_key_exists('document_file_size', $input)) {
+        jsonResponse(400, 'document_file_size cannot be changed');
+        return;
     }
 
     if (empty($updates)) {

@@ -556,7 +556,7 @@ function exportSalesSppb($conn, $sales_sppb_id, $company_id) {
         $sheet->setCellValue("C$row", $item['send_to_address']);
         $sheet->setCellValue("D$row", formatIndonesianDate($item['send_date']));
         $sheet->setCellValue("E$row", $item['product_name']);
-        $sheet->setCellValue("F$row", number_format((string)$item['quantity'], 2));
+        setNumericCell($sheet, "F$row", (string)$item['quantity'], 2);
         $sheet->setCellValue("G$row", $item['uom_name']);
         $sheet->setCellValue("H$row", $item['description']);
 

@@ -29,3 +29,10 @@ function postedLedgerSubquery(string $company_id_sql, ?string $date_from = null,
             WHERE gjd.deleted_at IS NULL AND gj.company_id = '$company_id_sql'$date_sql
         )";
 }
+
+// Konvensi amount di general_journal_detail: nilai menambah saldo normal akun (asset/expense normal debit,
+// selain itu normal kredit). Mengubah net normal akun menjadi saldo debit-equivalent (+ = debit).
+// Dipakai neraca saldo (BE-GAP-01).
+function trialBalanceDebitEquivalent(string $account_type, string $net): string {
+    return in_array($account_type, ['asset', 'expense'], true) ? $net : bcmul($net, '-1', 2);
+}

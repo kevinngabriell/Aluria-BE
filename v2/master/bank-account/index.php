@@ -1,12 +1,15 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/db.php'; // dbOne (BE-MST-02)
+require_once __DIR__ . '/../../helpers/audit_log.php'; // BE-MST-07: audit before/after
+require_once __DIR__ . '/../../helpers/general_journal.php'; // txBegin/txCommit/txRollback (BE-NIT-09)
 
 function getAllBankAccounts($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -55,6 +58,7 @@ function getAllBankAccounts($conn, $company_id, $params) {
 }
 
 function createBankAccount($conn, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
     $required = ['bank_number', 'bank_name', 'currency_id'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -107,7 +111,19 @@ function createBankAccount($conn, $input, $username, $company_id) {
             (id, company_id, bank_number, bank_name, bank_branch, currency_id, account_code_id, is_primary, created_by, created_at)
             VALUES ('$bank_account_id', '$company_id', '$bank_number', '$bank_name', $bank_branch_sql, '$currency_id', $account_code_id_sql, $is_primary, '$username', '$now')";
 
-    mysqli_query($conn, $sql);
+    // BE-NIT-09: rekening primary hanya satu per company, jadi flag rekening lain direset dalam transaksi yang sama.
+    txBegin($conn);
+    try {
+        if ($is_primary === 1) {
+            clearOtherPrimaryBankAccounts($conn, $company_id, $username, null);
+        }
+        mysqli_query($conn, $sql);
+        txCommit($conn);
+    } catch (Throwable $e) {
+        txRollback($conn);
+        throw $e;
+    }
+    insertAuditLog($conn, $company_id, 'bank_account', $bank_account_id, 'created', $username);
     jsonResponse(201, 'Bank account created successfully', ['bank_account_id' => $bank_account_id]);
 }
 
@@ -134,13 +150,16 @@ function getDetailBankAccount($conn, $bank_account_id, $company_id) {
 }
 
 function updateBankAccount($conn, $bank_account_id, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
+    $raw_bank_account_id = (string)$bank_account_id; // parameter query memakai nilai mentah, bukan hasil escape
     $bank_account_id = mysqli_real_escape_string($conn, $bank_account_id);
 
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".bank_account WHERE id = '$bank_account_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
+    $check = mysqli_query($conn, "SELECT currency_id FROM " . APP_SCHEMA . ".bank_account WHERE id = '$bank_account_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+    if (!$check || mysqli_num_rows($check) === 0) {
         jsonResponse(404, 'Bank account not found');
         return;
     }
+    $current_currency_id = (string)mysqli_fetch_assoc($check)['currency_id'];
 
     $updates = [];
 
@@ -175,12 +194,24 @@ function updateBankAccount($conn, $bank_account_id, $input, $username, $company_
             jsonResponse(404, 'Currency not found');
             return;
         }
+        // BE-MST-09: kirim ulang mata uang yang sama tetap boleh. Hanya perubahan yang dikunci.
+        if ((string)$input['currency_id'] !== $current_currency_id) {
+            $usage = bankAccountUsage($conn, $raw_bank_account_id);
+            if ($usage) {
+                jsonResponse(409, 'Mata uang rekening tidak bisa diubah karena rekening sudah dipakai: '
+                    . implode(', ', $usage) . '. Buat rekening baru untuk mata uang lain.',
+                    ['usage' => $usage, 'suggestion' => 'create a new bank account in the new currency']);
+                return;
+            }
+        }
         $updates[] = "currency_id = '$currency_id'";
     }
 
+    $makes_primary = false;
     if (isset($input['is_primary'])) {
         $is_primary = !empty($input['is_primary']) ? 1 : 0;
         $updates[] = "is_primary = $is_primary";
+        $makes_primary = $is_primary === 1;
     }
 
     // BE-MST-02: arsip rekening (nonaktif) sebagai pengganti hapus kalau rekening sudah punya transaksi.
@@ -221,8 +252,60 @@ function updateBankAccount($conn, $bank_account_id, $input, $username, $company_
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".bank_account SET " . implode(', ', $updates) . " WHERE id = '$bank_account_id' AND company_id = '$company_id'");
+    // BE-MST-07: rekening bank tujuan transfer adalah vektor fraud klasik, jadi perubahannya dicatat before/after.
+    $audit_fields = ['bank_number', 'bank_name', 'bank_branch', 'currency_id', 'account_code_id', 'is_primary', 'is_active'];
+    $before = readAuditFields($conn, 'bank_account', $raw_bank_account_id, $company_id, $audit_fields);
+    // BE-NIT-09: lihat createBankAccount. Reset rekening primary lain dan update rekening ini harus satu transaksi.
+    txBegin($conn);
+    try {
+        if ($makes_primary) {
+            clearOtherPrimaryBankAccounts($conn, $company_id, $username, $raw_bank_account_id);
+        }
+        mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".bank_account SET " . implode(', ', $updates) . " WHERE id = '$bank_account_id' AND company_id = '$company_id'");
+        txCommit($conn);
+    } catch (Throwable $e) {
+        txRollback($conn);
+        throw $e;
+    }
+    $after = readAuditFields($conn, 'bank_account', $raw_bank_account_id, $company_id, $audit_fields);
+    insertAuditLog($conn, $company_id, 'bank_account', $raw_bank_account_id, 'updated', $username, null, auditFieldDiff($before, $after));
     jsonResponse(200, 'Bank account updated successfully');
+}
+
+// BE-NIT-09: rekening default dokumen harus satu per company. Mengosongkan flag primary rekening lain
+// dan mencatat tiap perubahannya di audit log. Dipanggil di dalam transaksi penulisan rekening primary.
+function clearOtherPrimaryBankAccounts($conn, $company_id, string $username, ?string $except_id): void {
+    $params = [(string)$company_id];
+    $where  = "company_id = ? AND is_primary = 1 AND deleted_at IS NULL";
+    if ($except_id !== null) {
+        $where    .= " AND id <> ?";
+        $params[]  = $except_id;
+    }
+
+    $others = dbAll($conn, "SELECT id FROM " . APP_SCHEMA . ".bank_account WHERE $where", $params);
+    if (!$others) {
+        return;
+    }
+    dbExec($conn, "UPDATE " . APP_SCHEMA . ".bank_account SET is_primary = 0, updated_by = ?, updated_at = ? WHERE $where",
+        array_merge([$username, date('Y-m-d H:i:s')], $params));
+    foreach ($others as $other) {
+        insertAuditLog($conn, $company_id, 'bank_account', $other['id'], 'updated', $username, null,
+            auditFieldDiff(['is_primary' => 1], ['is_primary' => 0]));
+    }
+}
+
+// BE-MST-02 / BE-MST-09: daftar pemakaian rekening (voucher kas/bank dan pelunasan). Rekening yang
+// sudah dipakai tidak boleh dihapus, dan mata uangnya tidak boleh diganti: semua mutasi historisnya
+// akan ditafsirkan ulang dan saldo buku kas berubah nilai.
+function bankAccountUsage($conn, string $raw_bank_account_id): array {
+    $usage = [];
+    $voucher_count = dbOne($conn, "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".finance_transaction
+        WHERE bank_account_id = ? AND deleted_at IS NULL", [$raw_bank_account_id]);
+    if ((int)($voucher_count['n'] ?? 0) > 0) $usage[] = 'voucher kas/bank (' . (int)$voucher_count['n'] . ')';
+    $payment_count = dbOne($conn, "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".finance_payment
+        WHERE bank_account_id = ? AND deleted_at IS NULL", [$raw_bank_account_id]);
+    if ((int)($payment_count['n'] ?? 0) > 0) $usage[] = 'pelunasan (' . (int)$payment_count['n'] . ')';
+    return $usage;
 }
 
 function deleteBankAccount($conn, $bank_account_id, $username, $company_id) {
@@ -237,13 +320,7 @@ function deleteBankAccount($conn, $bank_account_id, $username, $company_id) {
 
     // BE-MST-02: rekening yang sudah punya transaksi tidak boleh dihapus. Transaksi di buku kas
     // dan pelunasan akan kehilangan rekening induknya dan keluar dari laporan kas.
-    $usage = [];
-    $voucher_count = dbOne($conn, "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".finance_transaction
-        WHERE bank_account_id = ? AND deleted_at IS NULL", [$raw_bank_account_id]);
-    if ((int)($voucher_count['n'] ?? 0) > 0) $usage[] = 'voucher kas/bank (' . (int)$voucher_count['n'] . ')';
-    $payment_count = dbOne($conn, "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".finance_payment
-        WHERE bank_account_id = ? AND deleted_at IS NULL", [$raw_bank_account_id]);
-    if ((int)($payment_count['n'] ?? 0) > 0) $usage[] = 'pelunasan (' . (int)$payment_count['n'] . ')';
+    $usage = bankAccountUsage($conn, $raw_bank_account_id);
     if ($usage) {
         jsonResponse(409, 'Rekening bank tidak bisa dihapus karena sudah dipakai: ' . implode(', ', $usage)
             . '. Rekening dengan transaksi tidak bisa dihapus. Nonaktifkan rekening (is_active = false) sebagai gantinya.',
@@ -254,6 +331,7 @@ function deleteBankAccount($conn, $bank_account_id, $username, $company_id) {
     $now = date('Y-m-d H:i:s');
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".bank_account SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$bank_account_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'bank_account', $raw_bank_account_id, 'deleted', $username);
     jsonResponse(200, 'Bank account deleted successfully');
 }
 

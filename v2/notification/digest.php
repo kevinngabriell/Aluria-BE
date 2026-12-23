@@ -78,9 +78,10 @@ function getArApDueSoon($conn, $company_id, $days = 3) {
         GROUP BY fp.invoice_number, fp.company_id, si.invoice_date, c.customer_top_days
         HAVING outstanding > 0 AND days_until_due BETWEEN 0 AND $days");
 
-    $ar_due = 0.0;
+    // BE-MST-06: total dijumlahkan dengan bcmath (string), bukan float.
+    $ar_due = '0.00';
     while ($ar_result && ($row = mysqli_fetch_assoc($ar_result))) {
-        $ar_due += (float)$row['outstanding'];
+        $ar_due = bcadd($ar_due, (string)$row['outstanding'], 2);
     }
 
     $ap_result = mysqli_query($conn, "SELECT " . fxSqlPayableOutstandingIdr() . " AS outstanding,
@@ -93,9 +94,9 @@ function getArApDueSoon($conn, $company_id, $days = 3) {
         GROUP BY fp.invoice_number, pi.invoice_date, pt.days
         HAVING outstanding > 0 AND days_until_due BETWEEN 0 AND $days");
 
-    $ap_due = 0.0;
+    $ap_due = '0.00';
     while ($ap_result && ($row = mysqli_fetch_assoc($ap_result))) {
-        $ap_due += (float)$row['outstanding'];
+        $ap_due = bcadd($ap_due, (string)$row['outstanding'], 2);
     }
 
     return ['ar_due' => $ar_due, 'ap_due' => $ap_due];
@@ -114,8 +115,8 @@ function buildDigestMessage($items, $ar_ap_summary = null) {
 
     if ($ar_ap_summary !== null) {
         $lines[] = '';
-        $lines[] = '💰 AR jatuh tempo 3 hari ke depan: Rp ' . number_format($ar_ap_summary['ar_due'], 0, ',', '.');
-        $lines[] = '💰 AP jatuh tempo 3 hari ke depan: Rp ' . number_format($ar_ap_summary['ap_due'], 0, ',', '.');
+        $lines[] = '💰 AR jatuh tempo 3 hari ke depan: Rp ' . number_format((float)$ar_ap_summary['ar_due'], 0, ',', '.');
+        $lines[] = '💰 AP jatuh tempo 3 hari ke depan: Rp ' . number_format((float)$ar_ap_summary['ap_due'], 0, ',', '.');
     }
 
     return implode("\n", $lines);

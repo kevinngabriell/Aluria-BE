@@ -98,6 +98,24 @@ Until a role holds these, submitted sales/purchase orders write their notificati
 
 ---
 
+## Naming convention (BE-NIT-01)
+
+Aturan penamaan untuk key baru. Key yang sudah ada **tidak di-rename**, karena nama itu tersimpan di `app_permission` dan `app_role_permission` dan sudah di-grant ke role. Rename berarti migrasi data dan putus akses sementara.
+
+| Jenis | Pola | Contoh |
+|---|---|---|
+| Baca daftar/detail master | `master.<entitas>.view` | `master.currency.view` |
+| Tulis master (create/update/delete) | `master.<entitas>.manage` | `master.currency.manage` (dipakai satu key, sengaja: lihat di bawah) |
+| Baca transaksi | `<modul>.view` | `general_journal.view` |
+| Tulis transaksi | `<modul>.create`, `.update`, `.delete`, `.approve` | `purchase_order.create` |
+| Dashboard | `dashboard.<widget>.view` | `dashboard.ar_aging.view` |
+
+Aturan untuk key baru:
+
+- Gunakan pola tabel di atas. Pisah `view` dari tulis untuk setiap entitas baru.
+- Master data memakai satu key `.manage` untuk create, update, dan delete. Alasannya: master dikelola sebagai satu unit oleh role admin. Pisahkan `.create`/`.update`/`.delete` hanya kalau ada role yang butuh hak parsial, dan tulis migrasinya.
+- Nama key memakai bahasa Inggris, huruf kecil, dan `_` untuk spasi (`warehouse_lot`, bukan `warehouseLot`). Pemisah antar-segmen tetap `.`.
+
 ## Transaction write keys (`<module>.create|update|delete`, `<module>.approve`)
 
 Added by `migrations/v67_transaction_write_permissions.md` (BE-TRX-03). Enforced by `requireModuleWrite()` (`helpers/permission.php`) for POST/PUT/DELETE, and by explicit checks for approve/reject/revise.

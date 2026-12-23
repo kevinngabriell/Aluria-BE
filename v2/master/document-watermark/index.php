@@ -1,8 +1,10 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/inline_image.php'; // BE-MST-08
 
 // Keys issued by POST /api/v2/files are "{company_id}/{folder}/{uuid}.{ext}"; a company may
 // only reference its own objects. Mirrors validOwnedKey() in files/index.php.
@@ -14,7 +16,7 @@ function isOwnedFileKey(string $key, string $company_id): bool {
 }
 
 function getAllDocumentWatermarks($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $page   = $paging['page'];
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
@@ -46,6 +48,7 @@ function getAllDocumentWatermarks($conn, $company_id, $params) {
 }
 
 function createDocumentWatermark($conn, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
     if (!isset($input['watermark_name']) || trim((string)$input['watermark_name']) === '') {
         jsonResponse(400, 'watermark_name is required');
         return;
@@ -69,11 +72,12 @@ function createDocumentWatermark($conn, $input, $username, $company_id) {
             return;
         }
     } elseif ($has_b64) {
-        $watermark = base64_decode($input['watermark'], true);
-        if ($watermark === false) {
-            jsonResponse(400, 'watermark must be a valid base64 encoded string');
+        $image = decodeInlineImage($input['watermark'], 'watermark');
+        if (isset($image['error'])) {
+            jsonResponse($image['code'], $image['error']);
             return;
         }
+        $watermark = $image['data'];
     } else {
         jsonResponse(400, 'watermark or file_key is required');
         return;
@@ -123,6 +127,7 @@ function getDetailDocumentWatermark($conn, $document_watermark_id, $company_id) 
 }
 
 function updateDocumentWatermark($conn, $document_watermark_id, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
     $document_watermark_id = mysqli_real_escape_string($conn, $document_watermark_id);
 
     $updates         = [];
@@ -155,11 +160,12 @@ function updateDocumentWatermark($conn, $document_watermark_id, $input, $usernam
         $values[]  = $file_key;
         $updates[] = 'watermark = NULL';
     } elseif (isset($input['watermark']) && trim((string)$input['watermark']) !== '') {
-        $watermark = base64_decode($input['watermark'], true);
-        if ($watermark === false) {
-            jsonResponse(400, 'watermark must be a valid base64 encoded string');
+        $image = decodeInlineImage($input['watermark'], 'watermark');
+        if (isset($image['error'])) {
+            jsonResponse($image['code'], $image['error']);
             return;
         }
+        $watermark = $image['data'];
         $updates[]       = 'watermark = ?';
         $watermark_index = count($values);
         $values[]        = null;
