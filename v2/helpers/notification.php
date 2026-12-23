@@ -1,6 +1,8 @@
 <?php
 
 require_once __DIR__ . '/whatsapp.php';
+require_once __DIR__ . '/notification_outbox.php'; // enqueueWhatsAppOutbox (BE-NTF-02)
+require_once __DIR__ . '/general_journal.php'; // txInProgress / txAfterCommit (BE-TRX-19)
 
 const NOTIFICATION_ACTIONABLE_TYPES = ['approval_pending', 'approval_approved', 'approval_rejected', 'low_stock_alert', 'subscription_payment_stale'];
 const NOTIFICATION_WHATSAPP_ENABLED_KEY = 'notification.whatsapp.enabled';
@@ -215,14 +217,61 @@ function invalidateApprovalTokens($conn, $source_module, $source_document_id, $e
             WHERE source_module = '$source_module_sql' AND source_document_id = '$source_document_sql' AND used_at IS NULL$except_sql");
 }
 
+// BE-NTF-02: data penerima diambil sekali untuk semua penerima, bukan 6-8 query per penerima.
+// Dipakai hanya untuk tipe yang bisa ditindaklanjuti (yang punya WhatsApp).
+function loadRecipientContacts($conn, array $user_ids): array {
+    if (empty($user_ids)) return [];
+    $in_sql = implode(',', array_map(fn($id) => "'" . mysqli_real_escape_string($conn, $id) . "'", $user_ids));
+
+    $result   = mysqli_query($conn, "SELECT user_id, CONCAT(first_name, ' ', last_name) AS display_name, phone_number
+            FROM " . CORE_SCHEMA . ".app_user WHERE user_id COLLATE utf8mb4_general_ci IN ($in_sql)");
+    $contacts = [];
+    while ($result && ($row = mysqli_fetch_assoc($result))) {
+        $contacts[strtolower($row['user_id'])] = [
+            'name'  => $row['display_name'],
+            'phone' => !empty($row['phone_number']) ? $row['phone_number'] : null,
+        ];
+    }
+    return $contacts;
+}
+
+function loadWhatsAppPreferences($conn, array $user_ids): array {
+    if (empty($user_ids)) return [];
+    $in_sql = implode(',', array_map(fn($id) => "'" . mysqli_real_escape_string($conn, $id) . "'", $user_ids));
+
+    $result = mysqli_query($conn, "SELECT user_id, setting_value FROM " . APP_SCHEMA . ".user_setting
+            WHERE setting_key = '" . NOTIFICATION_WHATSAPP_ENABLED_KEY . "' AND user_id IN ($in_sql)");
+    $prefs = [];
+    while ($result && ($row = mysqli_fetch_assoc($result))) {
+        $prefs[strtolower($row['user_id'])] = $row['setting_value'];
+    }
+    return $prefs;
+}
+
+// Sama dengan isWhatsAppEnabledForUser(): baris yang tidak ada berarti aktif.
+function isWhatsAppEnabledFromPreferences(array $prefs, string $user_id): bool {
+    return ($prefs[strtolower($user_id)] ?? '1') !== '0';
+}
+
 // Central dispatcher — see v2/docs/migrations/v23_notification_schema.md and
 // Aluria-Notification-Module-Spec.md §4.1. $event:
 //   company_id, type, source_module, source_document_id, title, body,
 //   created_by (the user who triggered the event), recipients (user_id[])
-// WhatsApp sends happen synchronously (short 10s-timeout call reused from
-// v2/helpers/whatsapp.php), same precedent as auth/send-otp.php and
-// auth/forgot-password.php — never a hard failure for the caller.
+// BE-TRX-19: di dalam transaksi, notifikasi (termasuk WhatsApp) ditunda sampai commit terluar.
+// Dengan begitu lock baris tidak ditahan selama panggilan HTTP, dan notifikasi tidak terkirim
+// untuk dokumen yang akhirnya di-rollback.
 function notify($conn, array $event) {
+    if (txInProgress($conn)) {
+        txAfterCommit($conn, fn() => notifyNow($conn, $event));
+        return;
+    }
+    notifyNow($conn, $event);
+}
+
+// BE-NTF-02: yang sinkron di request hanya in-app (notification, notification_delivery, WebSocket),
+// baris WhatsApp berstatus 'queued' atau 'skipped', dan baris notification_outbox. Panggilan WAHA
+// dilakukan worker (notification/outbox-worker.php), jadi request tidak menunggu WAHA.
+function notifyNow($conn, array $event) {
     try {
         $company_id         = $event['company_id'];
         $type                = $event['type'];
@@ -240,6 +289,11 @@ function notify($conn, array $event) {
         $title_sql      = mysqli_real_escape_string($conn, $title);
         $body_sql       = mysqli_real_escape_string($conn, $body);
         $username_sql   = mysqli_real_escape_string($conn, $username);
+
+        $is_actionable = in_array($type, NOTIFICATION_ACTIONABLE_TYPES, true);
+        $contacts      = $is_actionable ? loadRecipientContacts($conn, $recipients) : [];
+        $prefs         = $is_actionable ? loadWhatsAppPreferences($conn, $recipients) : [];
+        $wa_jobs       = [];
 
         foreach ($recipients as $recipient_user_id) {
             $notification_id  = generateUUID();
@@ -268,45 +322,48 @@ function notify($conn, array $event) {
                 'unread_count' => getUnreadNotificationCount($conn, $company_id, $recipient_user_id),
             ]);
 
-            if (!in_array($type, NOTIFICATION_ACTIONABLE_TYPES, true)) {
+            if (!$is_actionable) {
                 continue;
             }
 
-            if (!isWhatsAppEnabledForUser($conn, $recipient_user_id)) {
-                $wa_delivery_id = generateUUID();
+            $wa_delivery_id = generateUUID();
+            if (!isWhatsAppEnabledFromPreferences($prefs, $recipient_user_id)) {
                 mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".notification_delivery
                         (id, notification_id, company_id, channel, recipient_user_id, status, error_message, created_by, created_at)
                         VALUES ('$wa_delivery_id', '$notification_id', '$company_id_sql', 'whatsapp', '$recipient_sql', 'skipped', 'Disabled by user', '$username_sql', '$now')");
                 continue;
             }
 
-            $wa_delivery_id = generateUUID();
-            $phone          = getUserPhone($conn, $recipient_user_id);
-
-            if (!$phone) {
+            $contact = $contacts[strtolower($recipient_user_id)] ?? ['name' => null, 'phone' => null];
+            if (!$contact['phone']) {
                 mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".notification_delivery
                         (id, notification_id, company_id, channel, recipient_user_id, status, error_message, created_by, created_at)
                         VALUES ('$wa_delivery_id', '$notification_id', '$company_id_sql', 'whatsapp', '$recipient_sql', 'skipped', 'No phone number on file', '$username_sql', '$now')");
                 continue;
             }
 
-            $recipient_name = resolveDisplayName($conn, $recipient_user_id);
-            $greeting       = 'Halo Bapak/Ibu' . ($recipient_name ? " $recipient_name" : '') . ",\n\n";
-            $wa_text        = $greeting . $body;
-            if ($type === 'approval_pending') {
-                $token = generateApprovalToken($conn, $company_id, $notification_id, $source_module, $source_document_id, $recipient_user_id, $username);
-                $wa_text .= "\n\n" . rtrim(APPROVAL_BASE_URL, '/') . '/approve/' . $token;
-            }
-
-            $wa_result   = sendWhatsAppText(buildWhatsAppChatId($phone), $wa_text);
-            $wa_status   = !empty($wa_result['success']) ? 'sent' : 'failed';
-            $sent_at_sql = $wa_status === 'sent' ? "'$now'" : 'NULL';
-            $error_sql   = $wa_status === 'failed' ? "'" . mysqli_real_escape_string($conn, substr(json_encode($wa_result), 0, 1000)) . "'" : 'NULL';
-            $phone_sql   = mysqli_real_escape_string($conn, $phone);
-
+            $phone_sql = mysqli_real_escape_string($conn, $contact['phone']);
             mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".notification_delivery
-                    (id, notification_id, company_id, channel, recipient_user_id, recipient_phone, status, error_message, sent_at, created_by, created_at)
-                    VALUES ('$wa_delivery_id', '$notification_id', '$company_id_sql', 'whatsapp', '$recipient_sql', '$phone_sql', '$wa_status', $error_sql, $sent_at_sql, '$username_sql', '$now')");
+                    (id, notification_id, company_id, channel, recipient_user_id, recipient_phone, status, created_by, created_at)
+                    VALUES ('$wa_delivery_id', '$notification_id', '$company_id_sql', 'whatsapp', '$recipient_sql', '$phone_sql', 'queued', '$username_sql', '$now')");
+
+            $wa_jobs[] = [
+                'delivery_id'        => $wa_delivery_id,
+                'notification_id'    => $notification_id,
+                'company_id'         => $company_id,
+                'type'               => $type,
+                'source_module'      => $source_module,
+                'source_document_id' => $source_document_id,
+                'recipient_user_id'  => $recipient_user_id,
+                'recipient_name'     => $contact['name'],
+                'phone'              => $contact['phone'],
+                'body'               => $body,
+                'username'           => $username,
+            ];
+        }
+
+        if (!empty($wa_jobs)) {
+            enqueueWhatsAppOutbox($conn, $wa_jobs);
         }
     } catch (Throwable $e) {
         error_log('notify() failed: ' . $e->getMessage());
@@ -329,8 +386,11 @@ function checkReorderPointAndNotify($conn, $company_id, $product_id, $location_i
         $reorder_point = $rp_result ? mysqli_fetch_assoc($rp_result) : null;
         if (!$reorder_point) return;
 
+        // BE-TRX-30: hanya lot milik perusahaan ini dan yang sudah lolos QC. Lot 'hold'/'pending'
+        // belum bisa dikeluarkan, jadi tidak dihitung sebagai stok tersedia.
         $stock_result = mysqli_query($conn, "SELECT COALESCE(SUM(end_balance), 0) AS current_stock FROM " . APP_SCHEMA . ".warehouse_lot
-                WHERE product_id = '$product_id_sql' AND location_id = '$location_id_sql' AND deleted_at IS NULL");
+                WHERE company_id = '$company_id_sql' AND product_id = '$product_id_sql' AND location_id = '$location_id_sql'
+                  AND qc_status = 'passed' AND deleted_at IS NULL");
         $current_stock = (float)mysqli_fetch_assoc($stock_result)['current_stock'];
         $min_stock     = (float)$reorder_point['min_stock'];
         $now           = date('Y-m-d H:i:s');

@@ -1,7 +1,9 @@
 <?php
 
+require_once __DIR__ . '/../helpers/finance_payment.php';
+require_once __DIR__ . '/../helpers/fx_rate.php'; // v77: omset dalam IDR
 function buildOverviewSummary($conn, $company_id, $ytd_from, $ytd_to) {
-    $revenue_result = mysqli_query($conn, "SELECT COALESCE(SUM(sii.quantity * sii.unit_price), 0) AS revenue
+    $revenue_result = mysqli_query($conn, "SELECT COALESCE(SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . "), 0) AS revenue
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
         WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
@@ -25,24 +27,24 @@ function buildOverviewSummary($conn, $company_id, $ytd_from, $ytd_to) {
     // cash_position/ar_ap_summary widgets and the ar-ap-report endpoint.
     $cash_result = mysqli_query($conn, "SELECT COALESCE(SUM(ft.amount), 0) AS total
         FROM " . APP_SCHEMA . ".bank_account ba
-        LEFT JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.bank_account_id = ba.id AND ft.deleted_at IS NULL
+        LEFT JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.bank_account_id = ba.id AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
         WHERE ba.company_id = '$company_id' AND ba.deleted_at IS NULL");
     $cash_position = bcadd(mysqli_fetch_assoc($cash_result)['total'], '0', 2);
 
     $ar_result = mysqli_query($conn, "SELECT COALESCE(SUM(outstanding), 0) AS total FROM (
-            SELECT MAX(fp.due_amount) - SUM(COALESCE(fp.paid_amount, 0)) AS outstanding
+            SELECT " . fxSqlReceivableOutstandingIdr() . " AS outstanding
             FROM " . APP_SCHEMA . ".finance_payment fp
             WHERE fp.company_id = '$company_id' AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
-            GROUP BY fp.invoice_number
+            GROUP BY fp.invoice_number, fp.company_id
             HAVING outstanding > 0
         ) t");
     $total_ar = bcadd(mysqli_fetch_assoc($ar_result)['total'], '0', 2);
 
     $ap_result = mysqli_query($conn, "SELECT COALESCE(SUM(outstanding), 0) AS total FROM (
-            SELECT MAX(fp.due_amount) - SUM(COALESCE(fp.paid_amount, 0)) AS outstanding
+            SELECT " . fxSqlPayableOutstandingIdr() . " AS outstanding
             FROM " . APP_SCHEMA . ".finance_payment fp
             WHERE fp.company_id = '$company_id' AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
-            GROUP BY fp.invoice_number
+            GROUP BY fp.invoice_number, fp.company_id
             HAVING outstanding > 0
         ) t");
     $total_ap = bcadd(mysqli_fetch_assoc($ap_result)['total'], '0', 2);
@@ -63,7 +65,7 @@ function buildOverviewMonthly($conn, $company_id, $monthly_from, $monthly_to) {
     }
 
     $revenue_result = mysqli_query($conn, "SELECT DATE_FORMAT(si.invoice_date, '%Y-%m') AS ym,
-            SUM(sii.quantity * sii.unit_price) AS total
+            SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . ") AS total
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
         WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL

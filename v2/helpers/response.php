@@ -1,0 +1,54 @@
+<?php
+// Single JSON response writer (BE-CORE-26).
+//
+// Every endpoint answers with this shape:
+//   status_code     int
+//   status_message  string
+//   data            mixed (array by convention)
+//   error_code      string   only when the request failed (>= 400) or a code was given explicitly
+//   error_id        string   only when the request failed (>= 400); equals the X-Request-ID header
+//   ...$extra       e.g. `error` / `debug` from errorResponse() (development details, see error_handler.php)
+//
+// jsonResponse(), authResponse() and errorResponse() are thin wrappers over respond().
+// Loaded by error_handler.php, so it is available wherever a response helper is.
+
+/**
+ * @param int         $code       HTTP status code.
+ * @param string      $message    Human-readable status message.
+ * @param mixed       $data       Payload for `data`.
+ * @param string|null $error_code Explicit error code. When null and $code >= 400, falls back to the
+ *                                request's outcome code (if set), then to defaultErrorCode($code).
+ * @param array       $extra      Extra top-level keys merged into the body.
+ */
+function respond(int $code, string $message, $data = [], ?string $error_code = null, array $extra = []): void {
+    if ($error_code === null && $code >= 400) {
+        $error_code = $GLOBALS['_request_error_code'] ?? defaultErrorCode($code);
+    }
+    setRequestOutcome($code, $error_code, $code >= 400 ? $message : null);
+
+    if (!headers_sent()) {
+        http_response_code($code);
+        header('X-Request-ID: ' . requestId());
+    }
+
+    $data = $data ?? [];
+    $body = [
+        'status_code'    => $code,
+        'status_message' => $message,
+        'data'           => $data,
+    ];
+
+    if ($error_code !== null) {
+        $body['error_code'] = $error_code;
+    }
+
+    if ($code >= 400) {
+        $body['error_id'] = requestId();
+    }
+
+    $body = array_merge($body, $extra);
+
+    completeIdempotentRequest($code, $message, is_array($data) ? $data : []);
+    echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}

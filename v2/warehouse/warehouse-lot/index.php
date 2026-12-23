@@ -6,9 +6,10 @@ require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllWarehouseLots($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     $where = "wl.company_id = '$company_id' AND wl.deleted_at IS NULL";
     if (isset($params['product_id']) && trim($params['product_id']) !== '') {
@@ -63,8 +64,14 @@ function getAllWarehouseLots($conn, $company_id, $params) {
     }
 }
 
+// Saldo lot hanya berubah lewat transaksi stok (BE-TRX-09). Lot baru selalu dibuka dengan saldo 0,
+// dan saldo awal dicatat sebagai transaksi adjustment yang berjejak. Input saldo yang bukan 0 ditolak.
+function warehouseLotBalanceProvided($input, string $field): bool {
+    return isset($input[$field]) && $input[$field] !== '' && bccomp(sqlDecimal($input[$field], $field), '0', QTY_SCALE) !== 0;
+}
+
 function createWarehouseLot($conn, $input, $username, $company_id) {
-    $required = ['product_id', 'lot_date', 'beginning_balance', 'end_balance'];
+    $required = ['product_id', 'lot_date'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
             jsonResponse(400, "$field is required");
@@ -72,10 +79,20 @@ function createWarehouseLot($conn, $input, $username, $company_id) {
         }
     }
 
+    if (warehouseLotBalanceProvided($input, 'beginning_balance') || warehouseLotBalanceProvided($input, 'end_balance')) {
+        jsonResponse(400, 'Lot balance cannot be set directly. Record the opening stock as an adjustment transaction.');
+        return;
+    }
+
+    // BE-TRX-15: produk harus milik company ini.
+    if (!isTenantRefValid($conn, 'product', $input['product_id'], $company_id)) {
+        jsonResponse(404, 'Product not found');
+        return;
+    }
     $product_id        = mysqli_real_escape_string($conn, $input['product_id']);
     $lot_date          = mysqli_real_escape_string($conn, $input['lot_date']);
-    $beginning_balance = mysqli_real_escape_string($conn, (string)$input['beginning_balance']);
-    $end_balance       = mysqli_real_escape_string($conn, (string)$input['end_balance']);
+    $beginning_balance = '0';
+    $end_balance       = '0';
 
     $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($product_check) === 0) {
@@ -101,11 +118,9 @@ function createWarehouseLot($conn, $input, $username, $company_id) {
             (id, company_id, location_id, product_id, lot_date, beginning_balance, end_balance, created_by, created_at)
             VALUES ('$warehouse_lot_id', '$company_id', $location_id_sql, '$product_id', '$lot_date', $beginning_balance, $end_balance, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Warehouse lot created successfully', ['warehouse_lot_id' => $warehouse_lot_id]);
-    } else {
-        jsonResponse(500, 'Failed to create warehouse lot', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    insertAuditLog($conn, $company_id, 'warehouse_lot', $warehouse_lot_id, 'created', $username);
+    jsonResponse(201, 'Warehouse lot created successfully', ['warehouse_lot_id' => $warehouse_lot_id]);
 }
 
 function getDetailWarehouseLot($conn, $warehouse_lot_id, $company_id) {
@@ -129,14 +144,30 @@ function getDetailWarehouseLot($conn, $warehouse_lot_id, $company_id) {
 function updateWarehouseLot($conn, $warehouse_lot_id, $input, $username, $company_id) {
     $warehouse_lot_id = mysqli_real_escape_string($conn, $warehouse_lot_id);
 
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".warehouse_lot WHERE id = '$warehouse_lot_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
+    $check = mysqli_query($conn, "SELECT beginning_balance, end_balance FROM " . APP_SCHEMA . ".warehouse_lot WHERE id = '$warehouse_lot_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+    $current = $check ? mysqli_fetch_assoc($check) : null;
+    if (!$current) {
         jsonResponse(404, 'Warehouse lot not found');
         return;
     }
 
+    // Saldo tidak bisa diedit langsung (BE-TRX-09). Nilai yang sama dengan saldo sekarang diabaikan
+    // supaya form yang mengirim seluruh objek tidak gagal.
+    foreach (['beginning_balance', 'end_balance'] as $balance_field) {
+        if (isset($input[$balance_field]) && $input[$balance_field] !== ''
+            && bccomp(sqlDecimal($input[$balance_field], $balance_field), (string)$current[$balance_field], QTY_SCALE) !== 0) {
+            jsonResponse(400, "$balance_field cannot be changed directly. Use a stock transaction (adjustment) instead.");
+            return;
+        }
+    }
+
     $updates = [];
 
+    // BE-TRX-15: lokasi baru harus milik company ini.
+    if (isset($input['location_id']) && !isTenantRefValid($conn, 'warehouse_location', $input['location_id'], $company_id)) {
+        jsonResponse(404, 'Warehouse location not found');
+        return;
+    }
     if (isset($input['location_id'])) {
         $val = trim(mysqli_real_escape_string($conn, $input['location_id']));
         $updates[] = "location_id = " . ($val === '' ? 'NULL' : "'$val'");
@@ -145,47 +176,51 @@ function updateWarehouseLot($conn, $warehouse_lot_id, $input, $username, $compan
     if (isset($input['lot_date'])) {
         $updates[] = "lot_date = '" . mysqli_real_escape_string($conn, $input['lot_date']) . "'";
     }
-    if (isset($input['beginning_balance']) && $input['beginning_balance'] !== '') {
-        $val = mysqli_real_escape_string($conn, (string)$input['beginning_balance']);
-        $updates[] = "beginning_balance = $val";
-    }
-    if (isset($input['end_balance']) && $input['end_balance'] !== '') {
-        $val = mysqli_real_escape_string($conn, (string)$input['end_balance']);
-        $updates[] = "end_balance = $val";
-    }
-
     if (empty($updates)) {
         jsonResponse(400, 'No fields provided for update');
         return;
     }
 
     $now = date('Y-m-d H:i:s');
-    $updates[] = "updated_by = '$username'";
+    $updates[] = "updated_by = '" . mysqli_real_escape_string($conn, $username) . "'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot SET " . implode(', ', $updates) . " WHERE id = '$warehouse_lot_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Warehouse lot updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update warehouse lot', safeDbError($conn));
-    }
+    // BE-TRX-20: perubahan lokasi/tanggal lot dicatat before/after di audit log.
+    $audit_fields = ['location_id', 'lot_date'];
+    $before       = readAuditFields($conn, 'warehouse_lot', $warehouse_lot_id, $company_id, $audit_fields);
+
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot SET " . implode(', ', $updates) . " WHERE id = '$warehouse_lot_id' AND company_id = '$company_id'");
+    $after = readAuditFields($conn, 'warehouse_lot', $warehouse_lot_id, $company_id, $audit_fields);
+    insertAuditLog($conn, $company_id, 'warehouse_lot', $warehouse_lot_id, 'updated', $username, null, auditFieldDiff($before, $after));
+    jsonResponse(200, 'Warehouse lot updated successfully');
 }
 
 function deleteWarehouseLot($conn, $warehouse_lot_id, $username, $company_id) {
     $warehouse_lot_id = mysqli_real_escape_string($conn, $warehouse_lot_id);
 
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".warehouse_lot WHERE id = '$warehouse_lot_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
+    $check = mysqli_query($conn, "SELECT end_balance FROM " . APP_SCHEMA . ".warehouse_lot WHERE id = '$warehouse_lot_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+    $lot   = $check ? mysqli_fetch_assoc($check) : null;
+    if (!$lot) {
         jsonResponse(404, 'Warehouse lot not found');
+        return;
+    }
+    // Lot yang masih bersaldo, atau yang sudah punya histori transaksi, tidak boleh dihapus:
+    // laporan stok menghitung saldo mundur dari lot aktif (BE-TRX-09).
+    if (bccomp((string)$lot['end_balance'], '0', QTY_SCALE) !== 0) {
+        jsonResponse(409, 'Warehouse lot still has stock and cannot be deleted');
+        return;
+    }
+    $used = dbOne($conn, "SELECT 1 FROM " . APP_SCHEMA . ".warehouse_transaction_item WHERE warehouse_lot_id = ? AND deleted_at IS NULL LIMIT 1", [$warehouse_lot_id]);
+    if ($used) {
+        jsonResponse(409, 'Warehouse lot has transaction history and cannot be deleted');
         return;
     }
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$warehouse_lot_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Warehouse lot deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete warehouse lot', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$warehouse_lot_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'warehouse_lot', $warehouse_lot_id, 'deleted', $username);
+    jsonResponse(200, 'Warehouse lot deleted successfully');
 }
 
 // Releases a lot held for QC (qc_status 'pending'/'hold') so FIFO stock-out
@@ -205,12 +240,9 @@ function releaseWarehouseLotQc($conn, $warehouse_lot_id, $username, $company_id)
     }
 
     $now = date('Y-m-d H:i:s');
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot SET qc_status = 'passed', updated_by = '$username', updated_at = '$now' WHERE id = '$warehouse_lot_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'warehouse_lot', $warehouse_lot_id, 'qc_released', $username);
-        jsonResponse(200, 'Warehouse lot QC released successfully');
-    } else {
-        jsonResponse(500, 'Failed to release warehouse lot QC', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot SET qc_status = 'passed', updated_by = '$username', updated_at = '$now' WHERE id = '$warehouse_lot_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'warehouse_lot', $warehouse_lot_id, 'qc_released', $username);
+    jsonResponse(200, 'Warehouse lot QC released successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -218,7 +250,8 @@ function releaseWarehouseLotQc($conn, $warehouse_lot_id, $username, $company_id)
 $authUser    = requireAuth();
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
+requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'warehouse_lot', $method);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -226,8 +259,8 @@ if (!$company_id) {
     exit;
 }
 
-$warehouse_lot_id = !empty($action) ? $action : null;
-$sub_action        = $parts[4] ?? '';
+$warehouse_lot_id = !empty(route_action()) ? route_action() : null;
+$sub_action        = route_param(4);
 
 try {
     $conn = getConn();

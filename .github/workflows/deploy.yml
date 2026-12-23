@@ -4,61 +4,174 @@ on:
   push:
     branches: [main, "dev/release/v*"]
 
+# One deploy per branch at a time. Never cancel a running deploy: a cancelled
+# run can leave the server half-updated.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PROD_DIR: /home/ubuntu/apps/erpAPI-v.1.0
+  DEV_DIR: /home/ubuntu/apps/erpAPI-dev
+  REQUIRED_PHP_EXTENSIONS: xml zip gd mbstring intl bcmath
+
 jobs:
+  # Runs on a GitHub-hosted runner, so pushed code never executes on the
+  # self-hosted server before it has passed these checks.
+  quality:
+    name: Lint, test, audit
+    runs-on: ubuntu-latest
+    # MySQL for the DB-backed security tests (tests/security). Runs only on the GitHub runner.
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: test-root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -ptest-root"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: xml, zip, gd, mbstring, intl, bcmath
+          tools: composer:v2
+          coverage: none
+
+      - name: Validate composer.json
+        run: composer validate --no-check-publish
+
+      - name: Install dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: PHP syntax check
+        run: find . -path ./vendor -prune -o -name '*.php' -print0 | xargs -0 -n1 php -l
+
+      - name: Unit tests (CLI scripts, exit 0 = pass)
+        run: |
+          for f in tests/*_test.php v2/tests/*_test.php; do
+            echo "== $f"
+            php "$f"
+          done
+
+      # Fails (does not skip) when MySQL is unreachable: REQUIRE_DB_TESTS=1.
+      - name: Security tests (PHPUnit, MySQL-backed)
+        env:
+          REQUIRE_DB_TESTS: "1"
+          TEST_DB_HOST: 127.0.0.1
+          TEST_DB_PORT: "3306"
+          TEST_DB_USER: root
+          TEST_DB_PASS: test-root
+        run: vendor/bin/phpunit
+
+      - name: Dependency audit
+        run: composer audit --no-dev
+
   deploy-prod:
+    name: Deploy production
+    needs: quality
     if: github.ref == 'refs/heads/main'
     runs-on: self-hosted
+    environment: production
+    timeout-minutes: 20
     steps:
       - name: Pull latest code
         run: |
-          sudo chown -R $USER:$USER /home/ubuntu/apps/erpAPI-v.1.0
-          git config --global --add safe.directory /home/ubuntu/apps/erpAPI-v.1.0
-          cd /home/ubuntu/apps/erpAPI-v.1.0
+          sudo chown -R $USER:$USER "$PROD_DIR"
+          git config --global --add safe.directory "$PROD_DIR"
+          cd "$PROD_DIR"
           git fetch origin main
           git reset --hard origin/main
           git clean -fd
 
-      - name: Install PHP extensions
+      - name: Ensure PHP extensions (apt only when one is missing)
         run: |
-          sudo apt-get install -y php8.3-xml php8.3-zip php8.3-gd php8.3-mbstring php8.3-intl php8.3-bcmath
+          missing=""
+          for ext in $REQUIRED_PHP_EXTENSIONS; do
+            php -m | grep -qix "$ext" || missing="$missing php8.3-$ext"
+          done
+          if [ -n "$missing" ]; then
+            sudo apt-get install -y $missing
+          fi
 
       - name: Install dependencies
         run: |
-          cd /home/ubuntu/apps/erpAPI-v.1.0
-          composer install --no-dev --optimize-autoloader
+          cd "$PROD_DIR"
+          composer install --no-dev --optimize-autoloader --no-interaction
 
       - name: Fix permissions
         run: |
-          sudo chown -R www-data:www-data /home/ubuntu/apps/erpAPI-v.1.0
-          sudo chmod -R 755 /home/ubuntu/apps/erpAPI-v.1.0
+          sudo chown -R www-data:www-data "$PROD_DIR"
+          sudo find "$PROD_DIR" -type d -exec chmod 755 {} +
+          sudo find "$PROD_DIR" -type f -perm -u+x -exec chmod 755 {} +
+          sudo find "$PROD_DIR" -type f ! -perm -u+x -exec chmod 644 {} +
+          # .env holds secrets: readable by PHP-FPM (www-data) only.
+          sudo find "$PROD_DIR" -name .env -type f -exec chown root:www-data {} \; -exec chmod 640 {} \;
+
+      - name: Reload PHP-FPM (flush opcache)
+        run: sudo systemctl reload php8.3-fpm
+
+      - name: Restart WebSocket daemon (loads ws-server.php code)
+        run: |
+          sudo systemctl restart notification-ws
+          sudo systemctl is-active --quiet notification-ws
+
+      # DB migrations are not run automatically. Apply v2/migrations/ and the
+      # checklists in v2/docs/migrations/ by hand before pushing to main.
 
   deploy-dev:
+    name: Deploy development
+    needs: quality
     if: startsWith(github.ref, 'refs/heads/dev/release/v')
     runs-on: self-hosted
+    environment: development
+    timeout-minutes: 20
+    env:
+      REPO_SLUG: ${{ github.repository }}
     steps:
       - name: Pull latest code
         run: |
-          sudo mkdir -p /home/ubuntu/apps/erpAPI-dev
-          sudo chown -R $USER:$USER /home/ubuntu/apps/erpAPI-dev
-          git config --global --add safe.directory /home/ubuntu/apps/erpAPI-dev
-          cd /home/ubuntu/apps/erpAPI-dev
+          sudo mkdir -p "$DEV_DIR"
+          sudo chown -R $USER:$USER "$DEV_DIR"
+          git config --global --add safe.directory "$DEV_DIR"
+          cd "$DEV_DIR"
           if [ ! -d .git ]; then
-            git clone https://github.com/kevinngabriell/erpAPI-v.1.0.git .
+            git clone "https://github.com/${REPO_SLUG}.git" .
           fi
           git fetch origin "${GITHUB_REF#refs/heads/}"
           git reset --hard "origin/${GITHUB_REF#refs/heads/}"
           git clean -fd
 
-      - name: Install PHP extensions
+      - name: Ensure PHP extensions (apt only when one is missing)
         run: |
-          sudo apt-get install -y php8.3-xml php8.3-zip php8.3-gd php8.3-mbstring php8.3-intl php8.3-bcmath
+          missing=""
+          for ext in $REQUIRED_PHP_EXTENSIONS; do
+            php -m | grep -qix "$ext" || missing="$missing php8.3-$ext"
+          done
+          if [ -n "$missing" ]; then
+            sudo apt-get install -y $missing
+          fi
 
       - name: Install dependencies
         run: |
-          cd /home/ubuntu/apps/erpAPI-dev
-          composer install --no-dev --optimize-autoloader
+          cd "$DEV_DIR"
+          composer install --no-dev --optimize-autoloader --no-interaction
 
       - name: Fix permissions
         run: |
-          sudo chown -R www-data:www-data /home/ubuntu/apps/erpAPI-dev
-          sudo chmod -R 755 /home/ubuntu/apps/erpAPI-dev
+          sudo chown -R www-data:www-data "$DEV_DIR"
+          sudo find "$DEV_DIR" -type d -exec chmod 755 {} +
+          sudo find "$DEV_DIR" -type f -perm -u+x -exec chmod 755 {} +
+          sudo find "$DEV_DIR" -type f ! -perm -u+x -exec chmod 644 {} +
+          # .env holds secrets: readable by PHP-FPM (www-data) only.
+          sudo find "$DEV_DIR" -name .env -type f -exec chown root:www-data {} \; -exec chmod 640 {} \;
+
+      - name: Reload PHP-FPM (flush opcache)
+        run: sudo systemctl reload php8.3-fpm

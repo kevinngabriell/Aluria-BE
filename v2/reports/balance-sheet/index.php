@@ -2,6 +2,8 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/db.php';
+require_once __DIR__ . '/../../helpers/posted_ledger.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 
@@ -9,41 +11,88 @@ use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 
-function fetchBalanceSheetAccounts($conn, $company_id, $account_type, $as_of_date) {
-    $result = mysqli_query($conn, "SELECT ac.id AS account_code_id, ac.account_code, ac.account_code_name,
-            COALESCE(SUM(combined.amount), 0) AS total
-        FROM " . APP_SCHEMA . ".account_code ac
-        LEFT JOIN (
-            SELECT ftd.account_code_id, ftd.amount, ft.transaction_date
-            FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
-            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL
-            WHERE ftd.deleted_at IS NULL
-            UNION ALL
-            SELECT gjd.account_code_id, gjd.amount, gj.transaction_date
-            FROM " . APP_SCHEMA . ".general_journal_detail gjd
-            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL
-            WHERE gjd.deleted_at IS NULL
-        ) combined ON combined.account_code_id = ac.id AND combined.transaction_date <= '$as_of_date'
-        WHERE ac.company_id = '$company_id' AND ac.deleted_at IS NULL AND ac.account_type = '$account_type'
-        GROUP BY ac.id, ac.account_code, ac.account_code_name
-        HAVING total != 0
-        ORDER BY ac.account_code ASC
-        LIMIT 500");
-
-    $rows = mysqli_fetch_all($result, MYSQLI_ASSOC);
-    foreach ($rows as &$row) $row['total'] = bcadd($row['total'], '0', 2);
-    return $rows;
+// Sumber ledger neraca dan laba berjalan: postedLedgerSubquery() dari helpers/posted_ledger.php,
+// sama dengan laba rugi dan buku besar. Sisi bank voucher sudah ada di jurnal (v77).
+// Akun dan rekening yang sudah dihapus tetap dihitung. Saldonya tidak boleh hilang diam-diam.
+// $company_id harus sudah di-escape oleh pemanggil, sama seperti report lain.
+// Ledger sampai as_of_date. Batas tanggal ada di dalam subquery (BE-RPT-06), bukan di join luar.
+function balanceSheetLedgerSql(string $company_id, string $as_of_date): string {
+    return "SELECT pl.account_code_id, pl.amount, pl.transaction_date FROM " . postedLedgerSubquery($company_id, null, $as_of_date) . " pl";
 }
 
-function getBalanceSheetReport($conn, $company_id, $params) {
-    $as_of_date = isset($params['as_of_date']) && trim($params['as_of_date']) !== ''
-        ? $params['as_of_date']
-        : date('Y-m-d');
-    $as_of_date = mysqli_real_escape_string($conn, $as_of_date);
+// BE-RPT-06: satu query untuk semua akun neraca dan akun laba rugi. Sebelumnya ada tiga query akun
+// (aset, liabilitas, ekuitas) dan satu query laba, masing-masing memindai ledger yang sama.
+// Akun dihapus tetap ikut, supaya saldonya tidak hilang diam-diam.
+function fetchBalanceSheetTotals($conn, $company_id, $as_of_date): array {
+    return dbAll($conn, "SELECT ac.id AS account_code_id, ac.account_code, ac.account_code_name, ac.account_type,
+            (ac.deleted_at IS NOT NULL) AS is_deleted,
+            COALESCE(SUM(l.amount), 0) AS total
+        FROM " . APP_SCHEMA . ".account_code ac
+        LEFT JOIN (" . balanceSheetLedgerSql($company_id, $as_of_date) . ") l ON l.account_code_id = ac.id
+        WHERE ac.company_id = ? AND ac.account_type IN ('asset', 'liability', 'equity', 'revenue', 'expense')
+        GROUP BY ac.id, ac.account_code, ac.account_code_name, ac.account_type, ac.deleted_at
+        ORDER BY ac.account_code ASC",
+        [$company_id]);
+}
 
-    $asset_by_account     = fetchBalanceSheetAccounts($conn, $company_id, 'asset', $as_of_date);
-    $liability_by_account = fetchBalanceSheetAccounts($conn, $company_id, 'liability', $as_of_date);
-    $equity_by_account    = fetchBalanceSheetAccounts($conn, $company_id, 'equity', $as_of_date);
+// Memisahkan hasil fetchBalanceSheetTotals() per tipe. Akun aset/liabilitas/ekuitas dengan saldo nol
+// tidak ditampilkan (HAVING total != 0 seperti sebelumnya). Tanpa LIMIT (BE-RPT-02 poin 4).
+// Laba (rugi) berjalan = pendapatan - beban, kumulatif sampai as_of_date. Tidak ada jurnal penutup,
+// jadi ini juga menjadi laba ditahan. Kalau nanti ada jurnal penutup tahunan, rumus ini harus diubah.
+function splitBalanceSheetTotals(array $rows): array {
+    $by_type  = ['asset' => [], 'liability' => [], 'equity' => []];
+    $earnings = '0.00';
+
+    foreach ($rows as $row) {
+        $total = bcadd((string)$row['total'], '0', 2);
+        if ($row['account_type'] === 'revenue') {
+            $earnings = bcadd($earnings, $total, 2);
+            continue;
+        }
+        if ($row['account_type'] === 'expense') {
+            $earnings = bcsub($earnings, $total, 2);
+            continue;
+        }
+        if (bccomp($total, '0', 2) === 0) continue;
+
+        $by_type[$row['account_type']][] = [
+            'account_code_id'   => $row['account_code_id'],
+            'account_code'      => $row['account_code'],
+            'account_code_name' => $row['account_code_name'],
+            'total'             => $total,
+            'is_deleted'        => (bool)$row['is_deleted'],
+            'is_virtual'        => false,
+        ];
+    }
+
+    return ['by_type' => $by_type, 'earnings' => $earnings];
+}
+
+// Satu-satunya tempat neraca dihitung. Layar dan export memakai hasil yang sama.
+function buildBalanceSheetData($conn, $company_id, $params): array {
+    $as_of_date = isset($params['as_of_date']) && trim($params['as_of_date']) !== ''
+        ? trim($params['as_of_date'])
+        : date('Y-m-d');
+    $parsed = DateTime::createFromFormat('Y-m-d', $as_of_date);
+    if (!$parsed || $parsed->format('Y-m-d') !== $as_of_date) {
+        throw new InvalidArgumentException('as_of_date harus berformat YYYY-MM-DD');
+    }
+
+    $split = splitBalanceSheetTotals(fetchBalanceSheetTotals($conn, $company_id, $as_of_date));
+    $asset_by_account     = $split['by_type']['asset'];
+    $liability_by_account = $split['by_type']['liability'];
+    $equity_by_account    = $split['by_type']['equity'];
+
+    // Baris virtual di ekuitas (BE-RPT-02 poin 2). Selalu tampil, walau nolnya.
+    $earnings = $split['earnings'];
+    $equity_by_account[] = [
+        'account_code_id'   => null,
+        'account_code'      => '',
+        'account_code_name' => 'Laba (Rugi) Tahun Berjalan',
+        'total'             => $earnings,
+        'is_deleted'        => false,
+        'is_virtual'        => true,
+    ];
 
     $asset_total     = '0.00';
     foreach ($asset_by_account as $account) $asset_total     = bcadd($asset_total, $account['total'], 2);
@@ -52,12 +101,24 @@ function getBalanceSheetReport($conn, $company_id, $params) {
     $equity_total    = '0.00';
     foreach ($equity_by_account as $account) $equity_total    = bcadd($equity_total, $account['total'], 2);
 
-    jsonResponse(200, 'Balance sheet report found', [
-        'as_of_date' => $as_of_date,
-        'asset'      => ['total' => $asset_total, 'by_account' => $asset_by_account],
-        'liability'  => ['total' => $liability_total, 'by_account' => $liability_by_account],
-        'equity'     => ['total' => $equity_total, 'by_account' => $equity_by_account],
-    ]);
+    // BE-RPT-02 poin 3: cek keseimbangan eksplisit, bukan asumsi.
+    $liabilities_and_equity = bcadd($liability_total, $equity_total, 2);
+    $difference             = bcsub($asset_total, $liabilities_and_equity, 2);
+
+    return [
+        'as_of_date'              => $as_of_date,
+        'asset'                   => ['total' => $asset_total, 'by_account' => $asset_by_account],
+        'liability'               => ['total' => $liability_total, 'by_account' => $liability_by_account],
+        'equity'                  => ['total' => $equity_total, 'by_account' => $equity_by_account],
+        'liabilities_and_equity'  => $liabilities_and_equity,
+        'is_balanced'             => bccomp($difference, '0', 2) === 0,
+        'difference'              => $difference,
+    ];
+}
+
+function getBalanceSheetReport($conn, $company_id, $params) {
+    $data = buildBalanceSheetData($conn, $company_id, $params);
+    jsonResponse(200, 'Balance sheet report found', $data);
 }
 
 function writeBalanceSheetSection($sheet, $row, $title, $accounts, $total) {
@@ -72,8 +133,9 @@ function writeBalanceSheetSection($sheet, $row, $title, $accounts, $total) {
     $row++;
 
     foreach ($accounts as $account) {
-        $sheet->setCellValue("A$row", $account['account_code']);
-        $sheet->setCellValue("B$row", $account['account_code_name']);
+        $name = $account['account_code_name'] . ($account['is_deleted'] ? ' (dihapus)' : '');
+        $sheet->setCellValue("A$row", $account['account_code'] ?? '');
+        $sheet->setCellValue("B$row", $name);
         $sheet->setCellValue("C$row", number_format($account['total'], 2));
         $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
         $row++;
@@ -90,21 +152,7 @@ function writeBalanceSheetSection($sheet, $row, $title, $accounts, $total) {
 
 function exportBalanceSheetReport($conn, $company_id, $params) {
     // Export returns binary .xlsx content — bypasses jsonResponse()
-    $as_of_date = isset($params['as_of_date']) && trim($params['as_of_date']) !== ''
-        ? $params['as_of_date']
-        : date('Y-m-d');
-    $as_of_date = mysqli_real_escape_string($conn, $as_of_date);
-
-    $asset_by_account     = fetchBalanceSheetAccounts($conn, $company_id, 'asset', $as_of_date);
-    $liability_by_account = fetchBalanceSheetAccounts($conn, $company_id, 'liability', $as_of_date);
-    $equity_by_account    = fetchBalanceSheetAccounts($conn, $company_id, 'equity', $as_of_date);
-
-    $asset_total     = '0.00';
-    foreach ($asset_by_account as $account) $asset_total     = bcadd($asset_total, $account['total'], 2);
-    $liability_total = '0.00';
-    foreach ($liability_by_account as $account) $liability_total = bcadd($liability_total, $account['total'], 2);
-    $equity_total    = '0.00';
-    foreach ($equity_by_account as $account) $equity_total    = bcadd($equity_total, $account['total'], 2);
+    $data = buildBalanceSheetData($conn, $company_id, $params);
 
     $spreadsheet = new Spreadsheet();
     $sheet       = $spreadsheet->getActiveSheet();
@@ -113,27 +161,33 @@ function exportBalanceSheetReport($conn, $company_id, $params) {
     $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
     $sheet->mergeCells('A1:C1');
 
-    $sheet->setCellValue('A2', 'Per Tanggal: ' . formatIndonesianDate($as_of_date));
+    $sheet->setCellValue('A2', 'Per Tanggal: ' . formatIndonesianDate($data['as_of_date']));
     $sheet->mergeCells('A2:C2');
 
     $row = 4;
-    $row = writeBalanceSheetSection($sheet, $row, 'ASET', $asset_by_account, $asset_total);
+    $row = writeBalanceSheetSection($sheet, $row, 'ASET', $data['asset']['by_account'], $data['asset']['total']);
     $row++;
-    $row = writeBalanceSheetSection($sheet, $row, 'LIABILITAS', $liability_by_account, $liability_total);
+    $row = writeBalanceSheetSection($sheet, $row, 'LIABILITAS', $data['liability']['by_account'], $data['liability']['total']);
     $row++;
-    $row = writeBalanceSheetSection($sheet, $row, 'EKUITAS', $equity_by_account, $equity_total);
+    $row = writeBalanceSheetSection($sheet, $row, 'EKUITAS', $data['equity']['by_account'], $data['equity']['total']);
     $row++;
 
     $sheet->setCellValue("B$row", 'TOTAL LIABILITAS + EKUITAS');
-    $sheet->setCellValue("C$row", number_format(bcadd($liability_total, $equity_total, 2), 2));
+    $sheet->setCellValue("C$row", number_format($data['liabilities_and_equity'], 2));
     $sheet->getStyle("B$row:C$row")->getFont()->setBold(true);
     $sheet->getStyle("B$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
+    $row++;
+
+    $sheet->setCellValue("B$row", 'SELISIH (ASET - (L + E))');
+    $sheet->setCellValue("C$row", number_format($data['difference'], 2));
+    $sheet->setCellValue("A$row", $data['is_balanced'] ? 'SEIMBANG' : 'TIDAK SEIMBANG');
+    $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
     $sheet->getColumnDimension('A')->setWidth(15);
     $sheet->getColumnDimension('B')->setWidth(40);
     $sheet->getColumnDimension('C')->setWidth(20);
 
-    streamXlsx($spreadsheet, 'neraca_' . sanitizeFilename($as_of_date) . '.xlsx');
+    streamXlsx($spreadsheet, 'neraca_' . sanitizeFilename($data['as_of_date']) . '.xlsx');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -161,11 +215,13 @@ try {
         return;
     }
 
-    if ($action === 'export') {
+    if (route_action() === 'export') {
         exportBalanceSheetReport($conn, $company_id, $_GET);
     } else {
         getBalanceSheetReport($conn, $company_id, $_GET);
     }
+} catch (InvalidArgumentException $e) {
+    jsonResponse(400, $e->getMessage());
 } catch (Exception $e) {
     handleModuleException($e);
 }

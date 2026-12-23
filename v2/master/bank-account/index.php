@@ -3,11 +3,13 @@
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/db.php'; // dbOne (BE-MST-02)
 
 function getAllBankAccounts($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -35,6 +37,7 @@ function getAllBankAccounts($conn, $company_id, $params) {
         $data = mysqli_fetch_all($result, MYSQLI_ASSOC);
         foreach ($data as &$bank_account) {
             $bank_account['is_primary'] = (bool)(int)$bank_account['is_primary'];
+            $bank_account['is_active']  = (bool)(int)$bank_account['is_active'];
         }
     } else {
         $data = [];
@@ -104,11 +107,8 @@ function createBankAccount($conn, $input, $username, $company_id) {
             (id, company_id, bank_number, bank_name, bank_branch, currency_id, account_code_id, is_primary, created_by, created_at)
             VALUES ('$bank_account_id', '$company_id', '$bank_number', '$bank_name', $bank_branch_sql, '$currency_id', $account_code_id_sql, $is_primary, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Bank account created successfully', ['bank_account_id' => $bank_account_id]);
-    } else {
-        jsonResponse(500, 'Failed to create bank account', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Bank account created successfully', ['bank_account_id' => $bank_account_id]);
 }
 
 function getDetailBankAccount($conn, $bank_account_id, $company_id) {
@@ -128,6 +128,7 @@ function getDetailBankAccount($conn, $bank_account_id, $company_id) {
 
     $bank_account = mysqli_fetch_assoc($result);
     $bank_account['is_primary'] = (bool)(int)$bank_account['is_primary'];
+    $bank_account['is_active']  = (bool)(int)$bank_account['is_active'];
 
     jsonResponse(200, 'Bank account found', $bank_account);
 }
@@ -182,6 +183,17 @@ function updateBankAccount($conn, $bank_account_id, $input, $username, $company_
         $updates[] = "is_primary = $is_primary";
     }
 
+    // BE-MST-02: arsip rekening (nonaktif) sebagai pengganti hapus kalau rekening sudah punya transaksi.
+    // Rekening nonaktif tetap tampil di laporan kas dan saldo, tapi tidak dipakai untuk voucher/pelunasan baru.
+    if (array_key_exists('is_active', $input)) {
+        $is_active = filter_var($input['is_active'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+        if ($is_active === null) {
+            jsonResponse(400, 'is_active must be a boolean');
+            return;
+        }
+        $updates[] = 'is_active = ' . ($is_active ? 1 : 0);
+    }
+
     if (array_key_exists('account_code_id', $input)) {
         if ($input['account_code_id'] === null || trim((string)$input['account_code_id']) === '') {
             $updates[] = "account_code_id = NULL";
@@ -209,14 +221,12 @@ function updateBankAccount($conn, $bank_account_id, $input, $username, $company_
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".bank_account SET " . implode(', ', $updates) . " WHERE id = '$bank_account_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Bank account updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update bank account', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".bank_account SET " . implode(', ', $updates) . " WHERE id = '$bank_account_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Bank account updated successfully');
 }
 
 function deleteBankAccount($conn, $bank_account_id, $username, $company_id) {
+    $raw_bank_account_id = (string)$bank_account_id; // parameter query memakai nilai mentah, bukan hasil escape
     $bank_account_id = mysqli_real_escape_string($conn, $bank_account_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".bank_account WHERE id = '$bank_account_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
@@ -225,21 +235,35 @@ function deleteBankAccount($conn, $bank_account_id, $username, $company_id) {
         return;
     }
 
+    // BE-MST-02: rekening yang sudah punya transaksi tidak boleh dihapus. Transaksi di buku kas
+    // dan pelunasan akan kehilangan rekening induknya dan keluar dari laporan kas.
+    $usage = [];
+    $voucher_count = dbOne($conn, "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".finance_transaction
+        WHERE bank_account_id = ? AND deleted_at IS NULL", [$raw_bank_account_id]);
+    if ((int)($voucher_count['n'] ?? 0) > 0) $usage[] = 'voucher kas/bank (' . (int)$voucher_count['n'] . ')';
+    $payment_count = dbOne($conn, "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".finance_payment
+        WHERE bank_account_id = ? AND deleted_at IS NULL", [$raw_bank_account_id]);
+    if ((int)($payment_count['n'] ?? 0) > 0) $usage[] = 'pelunasan (' . (int)$payment_count['n'] . ')';
+    if ($usage) {
+        jsonResponse(409, 'Rekening bank tidak bisa dihapus karena sudah dipakai: ' . implode(', ', $usage)
+            . '. Rekening dengan transaksi tidak bisa dihapus. Nonaktifkan rekening (is_active = false) sebagai gantinya.',
+            ['usage' => $usage, 'suggestion' => 'set is_active = false']);
+        return;
+    }
+
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".bank_account SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$bank_account_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Bank account deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete bank account', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".bank_account SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$bank_account_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Bank account deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.bank_account.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -247,7 +271,7 @@ if (!$company_id) {
     exit;
 }
 
-$bank_account_id = !empty($action) ? $action : null;
+$bank_account_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();

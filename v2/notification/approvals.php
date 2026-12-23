@@ -135,16 +135,40 @@ function viewApproval($conn, $token, $company_id, $username) {
     ]);
 }
 
+// BE-NTF-03: klaim token secara atomik SEBELUM endpoint approval dipanggil. Hanya satu request yang
+// bisa mengklaim (UPDATE ... WHERE used_at IS NULL, lalu cek affected_rows). Dua klik cepat atau dua
+// tab tidak bisa sama-sama mengeksekusi approval. Klaim dilepas lagi kalau approval gagal.
+function claimApprovalToken($conn, $token, $company_id, $username): bool {
+    $token_sql = mysqli_real_escape_string($conn, $token);
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".approval_action_token SET used_at = NOW()
+            WHERE id = '$token_sql' AND company_id = '$company_id' AND target_user_id = '$username'
+              AND used_at IS NULL AND deleted_at IS NULL AND expires_at > NOW()");
+    return mysqli_affected_rows($conn) === 1;
+}
+
+function releaseApprovalToken($conn, $token): void {
+    $token_sql = mysqli_real_escape_string($conn, $token);
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".approval_action_token SET used_at = NULL
+            WHERE id = '$token_sql'");
+}
+
 // Approve/reject re-uses the exact same endpoint the normal UI calls
 // (Aluria-Notification-Module-Spec.md §4.4 point 6) via an internal HTTP
 // call carrying the caller's own bearer token — so audit trail/history stays
 // identical to approving through the form, with zero duplicated logic.
+// Catatan BE-NTF-03: panggilan HTTP ke diri sendiri masih ada, jadi satu worker FPM menunggu worker lain.
+// Itu dibiarkan dulu. Perbaikannya adalah memindahkan logika approve ke helper yang dipanggil langsung.
 function executeApproval($conn, $token, $sub_action, $input, $company_id, $username) {
     $token_row = getApprovalToken($conn, $token, $company_id, $username);
 
     $endpoint_segment = APPROVAL_MODULE_ENDPOINTS[$token_row['source_module']] ?? null;
     if (!$endpoint_segment) {
         jsonResponse(500, 'Unsupported source_module on this token');
+        return;
+    }
+
+    if (!claimApprovalToken($conn, $token, $company_id, $username)) {
+        jsonResponse(409, 'This approval link has already been used');
         return;
     }
 
@@ -158,7 +182,11 @@ function executeApproval($conn, $token, $sub_action, $input, $company_id, $usern
             'Content-Type: application/json',
             'Authorization: ' . ($_SERVER['HTTP_AUTHORIZATION'] ?? ''),
         ],
-        CURLOPT_POSTFIELDS => json_encode(['notes' => $input['notes'] ?? $input['reason'] ?? null]),
+        // approval_otp is forwarded so the MFA step-up (helpers/approval_step_up.php) can be completed from the link.
+        CURLOPT_POSTFIELDS => json_encode([
+            'notes'        => $input['notes'] ?? $input['reason'] ?? null,
+            'approval_otp' => $input['approval_otp'] ?? null,
+        ]),
         CURLOPT_TIMEOUT    => 15,
     ]);
     $response  = curl_exec($ch);
@@ -168,10 +196,11 @@ function executeApproval($conn, $token, $sub_action, $input, $company_id, $usern
     $decoded = json_decode($response, true);
 
     if ($http_code >= 200 && $http_code < 300) {
-        $now = date('Y-m-d H:i:s');
-        mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".approval_action_token SET used_at = '$now'
-                WHERE id = '" . mysqli_real_escape_string($conn, $token) . "'");
+        // Token sudah terklaim di atas. Token lain untuk dokumen yang sama ikut ditutup.
         invalidateApprovalTokens($conn, $token_row['source_module'], $token_row['source_document_id'], $token);
+    } else {
+        // Approval tidak terjadi, jadi klaim dilepas. Pengguna bisa mencoba lagi dengan link yang sama.
+        releaseApprovalToken($conn, $token);
     }
 
     jsonResponse($http_code ?: 500, $decoded['status_message'] ?? 'Failed to reach approval endpoint', $decoded['data'] ?? []);
@@ -182,15 +211,15 @@ function executeApproval($conn, $token, $sub_action, $input, $company_id, $usern
 $authUser   = requireAuth();
 $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
-$username   = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username   = currentActorId($authUser);
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
     exit;
 }
 
-$token      = !empty($action) ? $action : null;
-$sub_action = $parts[4] ?? '';
+$token      = !empty(route_action()) ? route_action() : null;
+$sub_action = route_param(4);
 
 if (!$token) {
     jsonResponse(404, 'Route not found');

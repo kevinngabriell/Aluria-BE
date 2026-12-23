@@ -1,14 +1,21 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/pagination.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/notification.php';
+require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/general_journal.php';
 require_once __DIR__ . '/../../helpers/warehouse_stock.php';
+require_once __DIR__ . '/../../helpers/invoice_void.php';
 
 function getAllWarehouseTransactions($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    // BE-TRX-28: paging seragam lewat resolveListPaging (maks 15 per halaman; limit=all dibatasi LIST_ALL_MAX_ROWS).
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     $where = "wt.company_id = '$company_id' AND wt.deleted_at IS NULL";
     if (isset($params['transaction_type']) && in_array($params['transaction_type'], WAREHOUSE_TRANSACTION_TYPES, true)) {
@@ -54,7 +61,11 @@ function getAllWarehouseTransactions($conn, $company_id, $params) {
     }
 }
 
-function createWarehouseTransaction($conn, $input, $username, $company_id) {
+// Input manual dipost lewat createWarehouseStockMovement(), jalur yang sama dengan Purchase Receive
+// dan Sales Delivery (BE-TRX-09). Aturan item (arah qty, transfer seimbang, produk cocok, lot ada)
+// dicek di helper. Di sini hanya ditambah aturan khusus input manual: adjustment butuh izin dan
+// alasan, dan stock_out hanya boleh dari lot yang sudah lolos QC.
+function createWarehouseTransaction($conn, $input, $username, $company_id, $app_role_id) {
     $required = ['transaction_date', 'transaction_type', 'items'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
@@ -83,73 +94,67 @@ function createWarehouseTransaction($conn, $input, $username, $company_id) {
         }
     }
 
-    $transaction_date = mysqli_real_escape_string($conn, $input['transaction_date']);
-    $transaction_type = mysqli_real_escape_string($conn, $input['transaction_type']);
+    $transaction_type = $input['transaction_type'];
+    $notes            = isset($input['notes']) && trim($input['notes']) !== '' ? $input['notes'] : null;
 
-    $customer_id_sql = 'NULL';
+    if ($transaction_type === 'adjustment') {
+        if (!userHasPermission($conn, $app_role_id, 'warehouse.stock.adjust')) {
+            jsonResponse(403, 'You do not have permission to post stock adjustments');
+            return;
+        }
+        if ($notes === null) {
+            jsonResponse(400, 'notes (alasan koreksi) is required for an adjustment');
+            return;
+        }
+    }
+
+    $customer_id = null;
     if (isset($input['customer_id']) && trim($input['customer_id']) !== '') {
-        $customer_id = mysqli_real_escape_string($conn, $input['customer_id']);
-        $customer_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".customer WHERE id = '$customer_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+        $customer_id_escaped = mysqli_real_escape_string($conn, $input['customer_id']);
+        $customer_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".customer WHERE id = '$customer_id_escaped' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
         if (mysqli_num_rows($customer_check) === 0) {
             jsonResponse(404, 'Customer not found');
             return;
         }
-        $customer_id_sql = "'$customer_id'";
+        $customer_id = $customer_id_escaped;
     }
 
-    $notes_sql = isset($input['notes']) && trim($input['notes']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['notes']) . "'" : 'NULL';
+    $items = [];
+    foreach ($input['items'] as $item) {
+        $items[] = [
+            'warehouse_lot_id'  => $item['warehouse_lot_id'],
+            'product_id'        => $item['product_id'],
+            'quantity'          => $item['quantity'],
+            'uom_id'            => $item['uom_id'] ?? null,
+            'conversion_factor' => $item['conversion_factor'] ?? null,
+            'expired_at'        => $item['expired_at'] ?? null,
+            'notes'             => $item['notes'] ?? null,
+        ];
+    }
 
-    $warehouse_transaction_id = generateUUID();
-    $now                     = date('Y-m-d H:i:s');
-
-    $conn->begin_transaction();
+    txBegin($conn);
     try {
-        $sql = "INSERT INTO " . APP_SCHEMA . ".warehouse_transaction
-                (id, company_id, transaction_date, transaction_type, customer_id, notes, created_by, created_at)
-                VALUES ('$warehouse_transaction_id', '$company_id', '$transaction_date', '$transaction_type', $customer_id_sql, $notes_sql, '$username', '$now')";
-
-        if (!mysqli_query($conn, $sql)) {
-            throw new Exception(mysqli_error($conn));
+        if ($transaction_type === 'stock_out') {
+            assertWarehouseLotsQcPassed($conn, $company_id, $items);
         }
 
-        $touched_lot_pairs = [];
+        $warehouse_transaction_id = createWarehouseStockMovement($conn, $company_id, $username, $input['transaction_date'], $transaction_type,
+            $items, null, null, $notes, $customer_id);
 
-        foreach ($input['items'] as $item) {
-            $item_id           = generateUUID();
-            $warehouse_lot_id  = mysqli_real_escape_string($conn, $item['warehouse_lot_id']);
-            $product_id        = mysqli_real_escape_string($conn, $item['product_id']);
-            $quantity          = mysqli_real_escape_string($conn, (string)$item['quantity']);
-            $uom_id_sql        = isset($item['uom_id']) && trim($item['uom_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['uom_id']) . "'" : 'NULL';
-            $conversion_factor_sql = isset($item['conversion_factor']) && $item['conversion_factor'] !== '' ? mysqli_real_escape_string($conn, (string)$item['conversion_factor']) : 'NULL';
-            $expired_at_sql    = isset($item['expired_at']) && trim($item['expired_at']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['expired_at']) . "'" : 'NULL';
-            $item_notes_sql    = isset($item['notes']) && trim($item['notes']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['notes']) . "'" : 'NULL';
-
-            $item_sql = "INSERT INTO " . APP_SCHEMA . ".warehouse_transaction_item
-                         (id, warehouse_transaction_id, warehouse_lot_id, product_id, quantity, uom_id, conversion_factor, expired_at, notes, created_by, created_at)
-                         VALUES ('$item_id', '$warehouse_transaction_id', '$warehouse_lot_id', '$product_id', $quantity, $uom_id_sql, $conversion_factor_sql, $expired_at_sql, $item_notes_sql, '$username', '$now')";
-
-            if (!mysqli_query($conn, $item_sql)) {
-                throw new Exception(mysqli_error($conn));
-            }
-
-            $delta = warehouseLotDelta($transaction_type, $quantity);
-            $lot   = applyWarehouseLotDelta($conn, $warehouse_lot_id, $delta, $username, $company_id);
-            if ($lot) {
-                $touched_lot_pairs[$lot['product_id'] . '|' . $lot['location_id']] = $lot;
-            }
-        }
-
-        $conn->commit();
-
-        foreach ($touched_lot_pairs as $lot) {
-            checkReorderPointAndNotify($conn, $company_id, $lot['product_id'], $lot['location_id'], $username);
-        }
-
-        jsonResponse(201, 'Warehouse transaction created successfully', ['warehouse_transaction_id' => $warehouse_transaction_id]);
-    } catch (Exception $e) {
-        $conn->rollback();
+        insertAuditLog($conn, $company_id, 'warehouse_transaction', $warehouse_transaction_id, 'created', $username, $notes);
+        txCommit($conn);
+    } catch (WarehouseStockException $e) {
+        txRollback($conn);
+        jsonResponse($e->getCode(), $e->getMessage());
+        return;
+    } catch (Throwable $e) {
+        txRollback($conn);
+        error_log('Warehouse transaction create failed: ' . $e->getMessage());
         jsonResponse(500, 'Failed to create warehouse transaction', safeErrorResponse($e));
+        return;
     }
+
+    jsonResponse(201, 'Warehouse transaction created successfully', ['warehouse_transaction_id' => $warehouse_transaction_id]);
 }
 
 function getDetailWarehouseTransaction($conn, $warehouse_transaction_id, $company_id) {
@@ -181,28 +186,28 @@ function getDetailWarehouseTransaction($conn, $warehouse_transaction_id, $compan
     jsonResponse(200, 'Warehouse transaction found', $warehouse_transaction);
 }
 
+// Transaksi stok bersifat immutable (BE-TRX-09). Yang boleh diubah hanya catatan dan tag pelanggan,
+// karena keduanya tidak mengubah saldo. Tanggal dan jenis tidak bisa diubah: koreksi dilakukan
+// dengan membatalkan transaksi (DELETE, menghasilkan pembalikan) lalu membuat transaksi baru.
 function updateWarehouseTransaction($conn, $warehouse_transaction_id, $input, $username, $company_id) {
-    $warehouse_transaction_id = mysqli_real_escape_string($conn, $warehouse_transaction_id);
-
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".warehouse_transaction WHERE id = '$warehouse_transaction_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
+    $current = dbOne($conn, "SELECT transaction_date, transaction_type FROM " . APP_SCHEMA . ".warehouse_transaction
+        WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$warehouse_transaction_id, $company_id]);
+    if (!$current) {
         jsonResponse(404, 'Warehouse transaction not found');
         return;
     }
 
+    if (isset($input['transaction_type']) && (string)$input['transaction_type'] !== (string)$current['transaction_type']) {
+        jsonResponse(400, 'transaction_type cannot be changed. Cancel this transaction (DELETE) and create a new one.');
+        return;
+    }
+    if (isset($input['transaction_date']) && substr((string)$input['transaction_date'], 0, 10) !== substr((string)$current['transaction_date'], 0, 10)) {
+        jsonResponse(400, 'transaction_date cannot be changed. Cancel this transaction (DELETE) and create a new one.');
+        return;
+    }
+
+    $warehouse_transaction_id_sql = mysqli_real_escape_string($conn, $warehouse_transaction_id);
     $updates = [];
-
-    if (isset($input['transaction_date'])) {
-        $updates[] = "transaction_date = '" . mysqli_real_escape_string($conn, $input['transaction_date']) . "'";
-    }
-
-    if (isset($input['transaction_type'])) {
-        if (!in_array($input['transaction_type'], WAREHOUSE_TRANSACTION_TYPES, true)) {
-            jsonResponse(400, 'transaction_type must be one of ' . implode(', ', WAREHOUSE_TRANSACTION_TYPES));
-            return;
-        }
-        $updates[] = "transaction_type = '" . mysqli_real_escape_string($conn, $input['transaction_type']) . "'";
-    }
 
     if (isset($input['customer_id'])) {
         $val = trim(mysqli_real_escape_string($conn, $input['customer_id']));
@@ -223,29 +228,32 @@ function updateWarehouseTransaction($conn, $warehouse_transaction_id, $input, $u
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_transaction SET " . implode(', ', $updates) . " WHERE id = '$warehouse_transaction_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Warehouse transaction updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update warehouse transaction', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_transaction SET " . implode(', ', $updates) . " WHERE id = '$warehouse_transaction_id_sql' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'warehouse_transaction', $warehouse_transaction_id, 'updated', $username);
+    jsonResponse(200, 'Warehouse transaction updated successfully');
 }
 
+// Membatalkan transaksi dengan pembalikan, bukan menghapus baris (BE-TRX-09). Lihat reverseWarehouseTransaction().
 function deleteWarehouseTransaction($conn, $warehouse_transaction_id, $username, $company_id) {
-    $warehouse_transaction_id = mysqli_real_escape_string($conn, $warehouse_transaction_id);
-
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".warehouse_transaction WHERE id = '$warehouse_transaction_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Warehouse transaction not found');
+    txBegin($conn);
+    try {
+        $reversal_id = reverseWarehouseTransaction($conn, $company_id, $username, $warehouse_transaction_id);
+        // Jurnal manual (model persediaan) dibalik juga, supaya nilai stok di buku ikut dibatalkan.
+        reverseJournalForDocument($conn, $company_id, 'warehouse_transaction', $warehouse_transaction_id, $username);
+        insertAuditLog($conn, $company_id, 'warehouse_transaction', $warehouse_transaction_id, 'reversed', $username, "reversal: $reversal_id");
+        txCommit($conn);
+    } catch (WarehouseStockException $e) {
+        txRollback($conn);
+        jsonResponse($e->getCode(), $e->getMessage());
+        return;
+    } catch (Throwable $e) {
+        txRollback($conn);
+        error_log('Warehouse transaction reversal failed: ' . $e->getMessage());
+        jsonResponse(500, 'Failed to cancel warehouse transaction', safeErrorResponse($e));
         return;
     }
 
-    $now = date('Y-m-d H:i:s');
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_transaction SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$warehouse_transaction_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Warehouse transaction deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete warehouse transaction', safeDbError($conn));
-    }
+    jsonResponse(200, 'Warehouse transaction cancelled with a reversal', ['reversal_transaction_id' => $reversal_id]);
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -253,14 +261,16 @@ function deleteWarehouseTransaction($conn, $warehouse_transaction_id, $username,
 $authUser   = requireAuth();
 $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
-$username   = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username   = currentActorId($authUser);
+requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'warehouse_transaction', $method);
+$app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
     exit;
 }
 
-$warehouse_transaction_id = !empty($action) ? $action : null;
+$warehouse_transaction_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -289,7 +299,7 @@ try {
                 break;
             case 'POST':
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
-                createWarehouseTransaction($conn, $input, $username, $company_id);
+                createWarehouseTransaction($conn, $input, $username, $company_id, $app_role_id);
                 break;
             default:
                 methodNotAllowed(['GET', 'POST']);

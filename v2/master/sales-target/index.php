@@ -5,9 +5,10 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllSalesTargets($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     $where = "st.company_id = '$company_id' AND st.deleted_at IS NULL";
     if (isset($params['target_year']) && trim($params['target_year']) !== '') {
@@ -72,11 +73,8 @@ function createSalesTarget($conn, $input, $username, $company_id) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".sales_target (id, company_id, target_year, target_value, created_by, created_at)
             VALUES ('$sales_target_id', '$company_id', $target_year, $target_value, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Sales target created successfully', ['sales_target_id' => $sales_target_id]);
-    } else {
-        jsonResponse(500, 'Failed to create sales target', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Sales target created successfully', ['sales_target_id' => $sales_target_id]);
 }
 
 function getDetailSalesTarget($conn, $sales_target_id, $company_id) {
@@ -136,11 +134,8 @@ function updateSalesTarget($conn, $sales_target_id, $input, $username, $company_
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_target SET " . implode(', ', $updates) . " WHERE id = '$sales_target_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Sales target updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update sales target', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_target SET " . implode(', ', $updates) . " WHERE id = '$sales_target_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Sales target updated successfully');
 }
 
 function deleteSalesTarget($conn, $sales_target_id, $username, $company_id) {
@@ -154,19 +149,17 @@ function deleteSalesTarget($conn, $sales_target_id, $username, $company_id) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_target SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$sales_target_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Sales target deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete sales target', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_target SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$sales_target_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Sales target deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.sales_target.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -174,7 +167,7 @@ if (!$company_id) {
     exit;
 }
 
-$sales_target_id = !empty($action) ? $action : null;
+$sales_target_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();

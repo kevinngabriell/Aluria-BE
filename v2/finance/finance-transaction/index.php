@@ -1,21 +1,27 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/pagination.php';
+require_once __DIR__ . '/../../helpers/document_state.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/dual_approval.php';
 require_once __DIR__ . '/../../helpers/notification.php';
+require_once __DIR__ . '/../../helpers/approval_step_up.php';
+require_once __DIR__ . '/../../helpers/finance_transaction_journal.php';
 
 function getAllFinanceTransactions($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    // BE-TRX-28: paging seragam lewat resolveListPaging (maks 15 per halaman; limit=all dibatasi LIST_ALL_MAX_ROWS).
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
     $where = "ft.company_id = '$company_id' AND ft.deleted_at IS NULL";
     if ($search !== '') {
-        $where .= " AND (ft.voucher_number LIKE '%$search%' OR ft.payee LIKE '%$search%')";
+        $where .= " AND (ft.voucher_number LIKE '$search%' OR ft.payee LIKE '%$search%')";
     }
     if (isset($params['bank_account_id']) && trim($params['bank_account_id']) !== '') {
         $bank_account_id = mysqli_real_escape_string($conn, $params['bank_account_id']);
@@ -120,12 +126,12 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
                 return;
             }
         }
-        $detail_sum = bcadd($detail_sum, mysqli_real_escape_string($conn, (string)$detail['amount']), 2);
+        $detail_sum = bcadd($detail_sum, sqlPositiveDecimal($detail['amount'], 'amount'), 2);
     }
 
     $bank_account_id     = mysqli_real_escape_string($conn, $input['bank_account_id']);
-    $transaction_date    = mysqli_real_escape_string($conn, $input['transaction_date']);
-    $amount              = mysqli_real_escape_string($conn, (string)$input['amount']);
+    $transaction_date    = mysqli_real_escape_string($conn, sqlDate($input['transaction_date'], 'transaction_date'));
+    $amount              = sqlPositiveDecimal($input['amount'], 'amount');
     $finance_category_id = mysqli_real_escape_string($conn, $input['finance_category_id']);
 
     if (bccomp($detail_sum, $amount, 2) !== 0) {
@@ -133,9 +139,22 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
         return;
     }
 
-    $bank_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".bank_account WHERE id = '$bank_account_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($bank_check) === 0) {
+    // D: nilai voucher dalam mata uang rekening. Rekening valas wajib punya kurs ke IDR.
+    $bank_info = dbOne($conn, "SELECT ba.is_active, cur.currency_code FROM " . APP_SCHEMA . ".bank_account ba
+            LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
+            WHERE ba.id = ? AND ba.company_id = ? AND ba.deleted_at IS NULL LIMIT 1", [(string)$input['bank_account_id'], (string)$company_id]);
+    if (!$bank_info) {
         jsonResponse(404, 'Bank account not found');
+        return;
+    }
+    // B: rekening yang diarsipkan tidak boleh dipakai untuk voucher baru.
+    if ((int)$bank_info['is_active'] !== 1) {
+        jsonResponse(409, 'Rekening bank nonaktif (diarsipkan) tidak bisa dipakai untuk voucher baru');
+        return;
+    }
+    $exchange_rate_sql = financeTransactionRateSql($bank_info['currency_code'], $input['exchange_rate'] ?? null);
+    if ($exchange_rate_sql === null) {
+        jsonResponse(400, 'exchange_rate wajib diisi untuk voucher rekening valas dan harus lebih besar dari 0');
         return;
     }
 
@@ -159,9 +178,9 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
     $conn->begin_transaction();
     try {
         $sql = "INSERT INTO " . APP_SCHEMA . ".finance_transaction
-                (id, company_id, voucher_number, bank_account_id, transaction_date, memo, amount, finance_category_id,
+                (id, company_id, voucher_number, bank_account_id, transaction_date, memo, amount, exchange_rate, finance_category_id,
                  created_by, created_at)
-                VALUES ('$finance_transaction_id', '$company_id', $voucher_number_sql, '$bank_account_id', '$transaction_date', $memo_sql, $amount, '$finance_category_id',
+                VALUES ('$finance_transaction_id', '$company_id', $voucher_number_sql, '$bank_account_id', '$transaction_date', $memo_sql, $amount, '$exchange_rate_sql', '$finance_category_id',
                         '$username', '$now')";
 
         if (!mysqli_query($conn, $sql)) {
@@ -171,7 +190,7 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
         foreach ($input['details'] as $detail) {
             $detail_id       = generateUUID();
             $account_code_id = mysqli_real_escape_string($conn, $detail['account_code_id']);
-            $detail_amount   = mysqli_real_escape_string($conn, (string)$detail['amount']);
+            $detail_amount   = sqlPositiveDecimal($detail['amount'], 'amount');
             $detail_memo_sql = isset($detail['memo']) && trim($detail['memo']) !== '' ? "'" . mysqli_real_escape_string($conn, $detail['memo']) . "'" : 'NULL';
 
             $detail_sql = "INSERT INTO " . APP_SCHEMA . ".finance_transaction_detail
@@ -242,14 +261,6 @@ function getDetailFinanceTransaction($conn, $finance_transaction_id, $company_id
 }
 
 function updateFinanceTransaction($conn, $finance_transaction_id, $input, $username, $company_id) {
-    $finance_transaction_id = mysqli_real_escape_string($conn, $finance_transaction_id);
-
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".finance_transaction WHERE id = '$finance_transaction_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Finance transaction not found');
-        return;
-    }
-
     $updates = [];
 
     $string_fields = ['voucher_number', 'memo', 'cheque_number', 'payee'];
@@ -257,6 +268,40 @@ function updateFinanceTransaction($conn, $finance_transaction_id, $input, $usern
         if (isset($input[$field])) {
             $val = trim(mysqli_real_escape_string($conn, $input[$field]));
             $updates[] = "$field = " . ($val === '' ? 'NULL' : "'$val'");
+        }
+    }
+
+    // BE-TRX-15: rekening bank baru harus milik company ini.
+    if (isset($input['bank_account_id']) && !isTenantRefValid($conn, 'bank_account', $input['bank_account_id'], $company_id)) {
+        jsonResponse(404, 'Bank account not found');
+        return;
+    }
+
+    // D/B: kurs mengikuti mata uang rekening. Rekening yang diarsipkan tidak boleh dipasang lagi.
+    if (isset($input['bank_account_id']) || isset($input['exchange_rate'])) {
+        $current_voucher = dbOne($conn, "SELECT bank_account_id FROM " . APP_SCHEMA . ".finance_transaction WHERE id = ? AND company_id = ? LIMIT 1", [$finance_transaction_id, $company_id]);
+        $bank_id = isset($input['bank_account_id'])
+            ? (string)$input['bank_account_id']
+            : (string)($current_voucher['bank_account_id'] ?? '');
+        $bank_info = dbOne($conn, "SELECT ba.is_active, cur.currency_code FROM " . APP_SCHEMA . ".bank_account ba
+                LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
+                WHERE ba.id = ? AND ba.company_id = ? AND ba.deleted_at IS NULL LIMIT 1", [$bank_id, (string)$company_id]);
+        if (!$bank_info) {
+            jsonResponse(404, 'Bank account not found');
+            return;
+        }
+        if (isset($input['bank_account_id']) && (int)$bank_info['is_active'] !== 1) {
+            jsonResponse(409, 'Rekening bank nonaktif (diarsipkan) tidak bisa dipakai untuk voucher');
+            return;
+        }
+        if (isset($input['exchange_rate']) || isset($input['bank_account_id'])) {
+            $rate_input = $input['exchange_rate'] ?? null;
+            $rate_sql = financeTransactionRateSql($bank_info['currency_code'], $rate_input);
+            if ($rate_sql === null) {
+                jsonResponse(400, 'exchange_rate wajib diisi untuk voucher rekening valas dan harus lebih besar dari 0');
+                return;
+            }
+            $updates[] = "exchange_rate = '$rate_sql'";
         }
     }
 
@@ -270,10 +315,10 @@ function updateFinanceTransaction($conn, $finance_transaction_id, $input, $usern
     }
 
     if (isset($input['transaction_date'])) {
-        $updates[] = "transaction_date = '" . mysqli_real_escape_string($conn, $input['transaction_date']) . "'";
+        $updates[] = "transaction_date = '" . mysqli_real_escape_string($conn, sqlDate($input['transaction_date'], 'transaction_date')) . "'";
     }
     if (isset($input['amount']) && $input['amount'] !== '') {
-        $val = mysqli_real_escape_string($conn, (string)$input['amount']);
+        $val = sqlPositiveDecimal($input['amount'], 'amount');
         $updates[] = "amount = $val";
     }
 
@@ -283,36 +328,59 @@ function updateFinanceTransaction($conn, $finance_transaction_id, $input, $usern
     }
 
     $now = date('Y-m-d H:i:s');
-    $updates[] = "updated_by = '$username'";
+    $updates[] = "updated_by = '" . mysqli_real_escape_string($conn, $username) . "'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_transaction SET " . implode(', ', $updates) . " WHERE id = '$finance_transaction_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, 'updated', $username);
-        jsonResponse(200, 'Finance transaction updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update finance transaction', safeDbError($conn));
-    }
+    // Dokumen yang sudah posted tidak boleh diubah (BE-TRX-04). Dokumen partially_approved
+    // boleh diubah, tapi tanda tangan approval-nya direset supaya approver menandatangani isi terbaru.
+    withDocumentLock($conn, APP_SCHEMA . '.finance_transaction', null, $finance_transaction_id, $company_id, ['draft', 'partially_approved'], 'Finance transaction', 'update',
+        function ($status) use ($conn, $finance_transaction_id, $company_id, $username, $updates, $now) {
+            $id_sql = mysqli_real_escape_string($conn, $finance_transaction_id);
+            $cid_sql = mysqli_real_escape_string($conn, $company_id);
+
+            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_transaction SET " . implode(', ', $updates) . " WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                throw new Exception(mysqli_error($conn));
+            }
+
+            $was_partially_approved = $status === 'partially_approved';
+            if ($was_partially_approved) {
+                resetFinanceApprovalSignatures($conn, APP_SCHEMA . '.finance_transaction', $finance_transaction_id, $company_id, $username, $now);
+            }
+
+            insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, $was_partially_approved ? 'updated_approval_reset' : 'updated', $username);
+
+            return [
+                'code'    => 200,
+                'message' => $was_partially_approved
+                    ? 'Finance transaction updated; existing approvals were reset and it must be approved again'
+                    : 'Finance transaction updated successfully',
+                'after_commit' => function () use ($conn, $finance_transaction_id, $was_partially_approved) {
+                    if ($was_partially_approved) {
+                        invalidateApprovalTokens($conn, 'finance_transaction', $finance_transaction_id);
+                    }
+                },
+            ];
+        });
 }
 
 function deleteFinanceTransaction($conn, $finance_transaction_id, $username, $company_id) {
-    $finance_transaction_id = mysqli_real_escape_string($conn, $finance_transaction_id);
+    // Hanya draft atau rejected yang boleh dihapus; dokumen dengan tanda tangan parsial tidak (BE-TRX-04).
+    withDocumentLock($conn, APP_SCHEMA . '.finance_transaction', null, $finance_transaction_id, $company_id, ['draft', 'rejected'], 'Finance transaction', 'delete',
+        function () use ($conn, $finance_transaction_id, $company_id, $username) {
+            $id_sql   = mysqli_real_escape_string($conn, $finance_transaction_id);
+            $cid_sql  = mysqli_real_escape_string($conn, $company_id);
+            $user_sql = mysqli_real_escape_string($conn, $username);
+            $now      = date('Y-m-d H:i:s');
 
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".finance_transaction WHERE id = '$finance_transaction_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Finance transaction not found');
-        return;
-    }
+            mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_transaction_detail SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now' WHERE finance_transaction_id = '$id_sql' AND deleted_at IS NULL");
 
-    $now = date('Y-m-d H:i:s');
+            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_transaction SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now' WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                throw new Exception(mysqli_error($conn));
+            }
 
-    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_transaction_detail SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE finance_transaction_id = '$finance_transaction_id' AND deleted_at IS NULL");
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_transaction SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$finance_transaction_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, 'deleted', $username);
-        jsonResponse(200, 'Finance transaction deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete finance transaction', safeDbError($conn));
-    }
+            insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, 'deleted', $username);
+            return ['code' => 200, 'message' => 'Finance transaction deleted successfully'];
+        });
 }
 
 function approveFinanceTransaction($conn, $finance_transaction_id, $input, $username, $app_role_id, $company_id) {
@@ -322,6 +390,13 @@ function approveFinanceTransaction($conn, $finance_transaction_id, $input, $user
     $doc       = $doc_check ? mysqli_fetch_assoc($doc_check) : null;
     $voucher_display = ($doc && $doc['voucher_number']) ? $doc['voucher_number'] : $finance_transaction_id;
 
+    // MFA step-up (BE-CORE-24): the approver confirms with a one-time code before anything is signed.
+    $gate = requireApprovalStepUp($conn, $username, $app_role_id, APP_SCHEMA . '.finance_transaction', $finance_transaction_id, $input, getUserIP());
+    if ($gate !== null) {
+        jsonResponse($gate['code'], $gate['message'], ['error' => $gate['error'], 'channel' => $gate['channel'] ?? null]);
+        return;
+    }
+
     $conn->begin_transaction();
     try {
         $result = applyDualApproval($conn, APP_SCHEMA . '.finance_transaction', $finance_transaction_id, $company_id, $username, $app_role_id);
@@ -330,6 +405,33 @@ function approveFinanceTransaction($conn, $finance_transaction_id, $input, $user
             $conn->rollback();
             jsonResponse($result['code'], $result['message'], isset($result['error']) ? ['error' => $result['error']] : []);
             return;
+        }
+
+        // Total detail harus sama dengan amount sebelum dokumen ditandatangani/diposting.
+        // Create memvalidasi ini, tapi edit detail dan amount dilakukan bertahap di draft,
+        // jadi dicek ulang di sini (BE-TRX-04). Rollback membatalkan tanda tangan yang baru.
+        $sum_row = mysqli_fetch_assoc(mysqli_query($conn, "SELECT ft.amount,
+                COALESCE((SELECT SUM(ftd.amount) FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
+                          WHERE ftd.finance_transaction_id = ft.id AND ftd.deleted_at IS NULL), 0) AS detail_total
+                FROM " . APP_SCHEMA . ".finance_transaction ft
+                WHERE ft.id = '$finance_transaction_id' LIMIT 1"));
+        if (!$sum_row || bccomp((string)$sum_row['detail_total'], (string)$sum_row['amount'], 2) !== 0) {
+            $conn->rollback();
+            jsonResponse(400, 'Sum of details.amount must equal amount before approval');
+            return;
+        }
+
+        // D/C: voucher yang sudah posted membentuk jurnal GL dalam IDR, di transaksi yang sama.
+        // Gagal posting = approval dibatalkan, supaya voucher tidak posted tanpa efek ke laporan.
+        if ($result['transaction_status'] === 'posted') {
+            try {
+                postFinanceTransactionJournal($conn, $company_id, $finance_transaction_id, $username);
+            } catch (Exception $e) {
+                // Pesan dari helper jurnal (periode tertutup, akun tidak ada, tidak seimbang, kurs kosong).
+                $conn->rollback();
+                jsonResponse(422, 'Voucher tidak bisa diposting: ' . $e->getMessage());
+                return;
+            }
         }
 
         $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
@@ -432,7 +534,8 @@ function rejectFinanceTransaction($conn, $finance_transaction_id, $input, $usern
 $authUser    = requireAuth();
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
+requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'finance_transaction', $method);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -440,8 +543,8 @@ if (!$company_id) {
     exit;
 }
 
-$finance_transaction_id = !empty($action) ? $action : null;
-$sub_action             = $parts[4] ?? '';
+$finance_transaction_id = !empty(route_action()) ? route_action() : null;
+$sub_action             = route_param(4);
 
 try {
     $conn = getConn();

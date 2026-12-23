@@ -5,10 +5,29 @@ require_once __DIR__ . '/../helpers/rate_limit.php';
 require_once __DIR__ . '/../helpers/whatsapp.php';
 require_once __DIR__ . '/../helpers/otp.php';
 require_once __DIR__ . '/../helpers/auth_log.php';
+require_once __DIR__ . '/../helpers/mailer.php';
 
-header('X-Content-Type-Options: nosniff');
-header('X-Frame-Options: DENY');
-header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+
+// Same answer whether or not the email already has an account (BE-CORE-22).
+const GENERIC_OTP_SENT_MESSAGE = 'A WhatsApp message with your registration code has been sent to the phone number provided.';
+
+// Tells the existing account owner that someone asked for a registration code for their email.
+// Sent by email, so it reaches the owner without giving the requester any hint. Failure is logged only.
+function sendExistingAccountNotice(string $email, string $language): void {
+    if ($language === 'en') {
+        $subject = 'Aluria: registration attempt for your email';
+        $body    = "Someone asked to register a new Aluria account with this email address, but an account already exists for it.<br><br>"
+                 . "If this was you, sign in or use Forgot password. If it was not you, you can ignore this email.";
+    } else {
+        $subject = 'Aluria: percobaan registrasi dengan email Anda';
+        $body    = "Ada yang mencoba mendaftar akun Aluria baru dengan alamat email ini, padahal akun untuk email ini sudah ada.<br><br>"
+                 . "Jika ini Anda, silakan masuk atau gunakan Lupa Password. Jika bukan Anda, abaikan email ini.";
+    }
+    $result = sendEmail($email, $subject, $body);
+    if (!($result['success'] ?? false)) {
+        error_log('Existing-account notice send failed for ' . $email . ': ' . ($result['error'] ?? 'unknown'));
+    }
+}
 
 function requestRegisterOtp($conn, $input): void {
     // 1. Required field validation
@@ -22,11 +41,11 @@ function requestRegisterOtp($conn, $input): void {
     $email        = strtolower(strip_tags(trim($input['email'])));
     $phone_number = strip_tags(trim($input['phone_number']));
 
-    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 50) {
+    if (!validateEmailAddress($email)) {
         authResponse(400, 'The email field must be a valid email address (max 50 characters).');
         return;
     }
-    if (!preg_match('/^(\+62|08)[0-9]{8,13}$/', $phone_number)) {
+    if (!validateIndonesianPhone($phone_number)) {
         authResponse(400, 'The phone_number field must be a valid Indonesian number starting with 08 or +62.');
         return;
     }
@@ -44,9 +63,29 @@ function requestRegisterOtp($conn, $input): void {
         return;
     }
 
-    // 4. Reject if this email is already a registered account
+    // BE-CORE-06: the OTP is bound to the phone it is sent to, so register can only succeed
+    // with that same number. Per-phone limit: 3 codes per hour, so one number cannot be spammed
+    // no matter how many emails or IPs are used.
+    $phone_normalized = normalizeIndonesianPhone($phone_number);
     $stmt = $conn->prepare(
-        "SELECT user_id FROM " . CORE_SCHEMA . ".app_user
+        "SELECT COUNT(*) AS cnt FROM " . CORE_SCHEMA . ".otp_codes
+         WHERE channel_target = ? AND purpose = 'register'
+           AND created_at > DATE_SUB(NOW(), INTERVAL 60 MINUTE)"
+    );
+    $stmt->bind_param('s', $phone_normalized);
+    $stmt->execute();
+    $phone_count = (int)($stmt->get_result()->fetch_assoc()['cnt'] ?? 0);
+    $stmt->close();
+    if ($phone_count >= 3) {
+        authResponse(429, 'Too many requests. Please try again later.', 'RATE_003');
+        return;
+    }
+
+    // 4. Email already has an account: send no code, and answer exactly like a successful send, so
+    // the endpoint cannot be used to list registered emails (BE-CORE-22). The owner of the account
+    // is told by email instead.
+    $stmt = $conn->prepare(
+        "SELECT user_id, language FROM " . CORE_SCHEMA . ".app_user
          WHERE email = ? AND app_id = '" . APP_ID . "'
          LIMIT 1"
     );
@@ -57,7 +96,10 @@ function requestRegisterOtp($conn, $input): void {
 
     if ($dup) {
         writeAuthLog($conn, 'send_otp_failed', null, $email);
-        authResponse(409, 'An account with this email already exists.', 'REG_003');
+        if (devDefaultOtp() === null) {
+            sendExistingAccountNotice($email, $dup['language'] ?? 'id');
+        }
+        authResponse(200, GENERIC_OTP_SENT_MESSAGE);
         return;
     }
 
@@ -73,23 +115,23 @@ function requestRegisterOtp($conn, $input): void {
     $stmt->close();
 
     // 6. Generate and store a new OTP
-    $otp_id    = 'otp_' . uniqid();
+    $otp_id    = 'otp_' . bin2hex(random_bytes(10));
     $otp_code  = generateOtpCode();
     $otp_hash  = hash_hmac('sha256', $otp_code, OTP_PEPPER);
     $expire_at = date('Y-m-d H:i:s', strtotime('+10 minutes'));
 
     $stmt = $conn->prepare(
-        "INSERT INTO " . CORE_SCHEMA . ".otp_codes (otp_id, identifier, otp_hash, purpose, expire_at, ip_address, created_at)
-         VALUES (?, ?, ?, 'register', ?, ?, ?)"
+        "INSERT INTO " . CORE_SCHEMA . ".otp_codes (otp_id, identifier, channel_target, otp_hash, purpose, expire_at, ip_address, created_at)
+         VALUES (?, ?, ?, ?, 'register', ?, ?, ?)"
     );
-    $stmt->bind_param('ssssss', $otp_id, $email, $otp_hash, $expire_at, $ip, $now);
+    $stmt->bind_param('sssssss', $otp_id, $email, $phone_normalized, $otp_hash, $expire_at, $ip, $now);
     $stmt->execute();
     $stmt->close();
 
     // 7. Send the OTP via WhatsApp — delivery failure never fails the request
     // Dev default OTP (see helpers/otp.php): nothing to deliver.
     if (devDefaultOtp() === null) {
-        $chat_id   = buildWhatsAppChatId($phone_number);
+        $chat_id   = buildWhatsAppChatId($phone_normalized);
         $wa_result = sendWhatsAppText(
             $chat_id,
             "Your Aluria registration code is: {$otp_code}\n\nThis code expires in 10 minutes. If you didn't request this, you can ignore this message."
@@ -102,7 +144,7 @@ function requestRegisterOtp($conn, $input): void {
     // 8. Audit log
     writeAuthLog($conn, 'send_otp_requested', null, $email);
 
-    authResponse(200, 'A WhatsApp message with your registration code has been sent to the phone number provided.');
+    authResponse(200, GENERIC_OTP_SENT_MESSAGE);
 }
 
 try {

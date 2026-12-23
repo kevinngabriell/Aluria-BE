@@ -3,11 +3,23 @@
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/sql_numeric.php';
+
+// BE-MST-01: tarif PPN dipakai oleh semua transaksi pajak. Harus desimal 0–100, tanpa minus,
+// dan hasilnya string tervalidasi (aman disisipkan ke SQL tanpa kutip).
+function validatedPpnPercentage($value): string {
+    $str = sqlDecimal($value, 'ppn_percentage', false);
+    if (bccomp($str, '100', 2) > 0) {
+        jsonResponse(400, 'ppn_percentage must be between 0 and 100');
+    }
+    return $str;
+}
 
 function getAllPpnTypes($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -56,7 +68,7 @@ function createPpnType($conn, $input, $username) {
     $ppn_name = trim(mysqli_real_escape_string($conn, $input['ppn_name']));
 
     $ppn_percentage_sql = isset($input['ppn_percentage']) && $input['ppn_percentage'] !== ''
-        ? (float)$input['ppn_percentage']
+        ? validatedPpnPercentage($input['ppn_percentage'])
         : 'NULL';
 
     $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".ppn_type WHERE ppn_name = '$ppn_name' AND deleted_at IS NULL LIMIT 1");
@@ -71,11 +83,8 @@ function createPpnType($conn, $input, $username) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".ppn_type (id, ppn_name, ppn_percentage, created_by, created_at)
             VALUES ('$ppn_type_id', '$ppn_name', $ppn_percentage_sql, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Ppn type created successfully', ['ppn_type_id' => $ppn_type_id]);
-    } else {
-        jsonResponse(500, 'Failed to create ppn type', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Ppn type created successfully', ['ppn_type_id' => $ppn_type_id]);
 }
 
 function getDetailPpnType($conn, $ppn_type_id) {
@@ -114,7 +123,7 @@ function updatePpnType($conn, $ppn_type_id, $input, $username) {
     }
 
     if (isset($input['ppn_percentage'])) {
-        $ppn_percentage_sql = $input['ppn_percentage'] !== '' ? (float)$input['ppn_percentage'] : 'NULL';
+        $ppn_percentage_sql = $input['ppn_percentage'] !== '' ? validatedPpnPercentage($input['ppn_percentage']) : 'NULL';
         $updates[] = "ppn_percentage = $ppn_percentage_sql";
     }
 
@@ -127,11 +136,8 @@ function updatePpnType($conn, $ppn_type_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".ppn_type SET " . implode(', ', $updates) . " WHERE id = '$ppn_type_id'")) {
-        jsonResponse(200, 'Ppn type updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update ppn type', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".ppn_type SET " . implode(', ', $updates) . " WHERE id = '$ppn_type_id'");
+    jsonResponse(200, 'Ppn type updated successfully');
 }
 
 function deletePpnType($conn, $ppn_type_id, $username) {
@@ -145,19 +151,17 @@ function deletePpnType($conn, $ppn_type_id, $username) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".ppn_type SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$ppn_type_id'")) {
-        jsonResponse(200, 'Ppn type deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete ppn type', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".ppn_type SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$ppn_type_id'");
+    jsonResponse(200, 'Ppn type deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.ppn_type.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -165,7 +169,7 @@ if (!$company_id) {
     exit;
 }
 
-$ppn_type_id = !empty($action) ? $action : null;
+$ppn_type_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -178,14 +182,14 @@ try {
                 getDetailPpnType($conn, $ppn_type_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.ppn_type.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updatePpnType($conn, $ppn_type_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.ppn_type.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deletePpnType($conn, $ppn_type_id, $username);
@@ -199,7 +203,7 @@ try {
                 getAllPpnTypes($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.ppn_type.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

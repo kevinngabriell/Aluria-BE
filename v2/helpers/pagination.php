@@ -1,13 +1,18 @@
 <?php
 
-// Resolves page/limit/offset for list endpoints. `limit=all` returns every matching row
-// (used by FE list exports, which still pass their own filters); otherwise the page size
-// is clamped to 1..$default_max (15 by default).
+// BE-CORE-21: `limit=all` used to load every matching row into memory, so one request could exhaust
+// memory_limit. It now returns at most LIST_ALL_MAX_ROWS rows. When the match count is larger, the
+// response sets pagination.truncated = true, so a client that needs the full set can use filters
+// or the export job instead of silently getting a partial list.
+const LIST_ALL_MAX_ROWS = 5000;
+
+// Resolves page/limit/offset for list endpoints. `limit=all` returns the first LIST_ALL_MAX_ROWS
+// matching rows (page 1); otherwise the page size is clamped to 1..$default_max (15 by default).
 function resolveListPaging(array $params, int $default_max = 15): array {
     $page = max(1, (int)($params['page'] ?? 1));
 
     if (isset($params['limit']) && strtolower(trim((string)$params['limit'])) === 'all') {
-        return ['page' => 1, 'limit' => null, 'offset' => 0, 'all' => true];
+        return ['page' => 1, 'limit' => LIST_ALL_MAX_ROWS, 'offset' => 0, 'all' => true];
     }
 
     $limit = min($default_max, max(1, (int)($params['limit'] ?? $default_max)));
@@ -15,12 +20,18 @@ function resolveListPaging(array $params, int $default_max = 15): array {
 }
 
 function sqlLimitClause(array $paging): string {
-    return $paging['all'] ? '' : " LIMIT {$paging['limit']} OFFSET {$paging['offset']}";
+    return " LIMIT {$paging['limit']} OFFSET {$paging['offset']}";
 }
 
 function buildPagination(array $paging, int $total): array {
     if ($paging['all']) {
-        return ['total' => $total, 'page' => 1, 'limit' => $total, 'total_pages' => 1];
+        return [
+            'total'       => $total,
+            'page'        => 1,
+            'limit'       => LIST_ALL_MAX_ROWS,
+            'total_pages' => 1,
+            'truncated'   => $total > LIST_ALL_MAX_ROWS,
+        ];
     }
     return [
         'total'       => $total,

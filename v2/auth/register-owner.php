@@ -2,13 +2,13 @@
 require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../helpers/auth_response.php';
 require_once __DIR__ . '/../helpers/rate_limit.php';
+require_once __DIR__ . '/../helpers/otp_guard.php';
 require_once __DIR__ . '/../helpers/password_policy.php';
 require_once __DIR__ . '/../helpers/auth_log.php';
 require_once __DIR__ . '/../helpers/subscription.php';
+require_once __DIR__ . '/../helpers/email_verification.php';
+require_once __DIR__ . '/../helpers/otp.php';
 
-header('X-Content-Type-Options: nosniff');
-header('X-Frame-Options: DENY');
-header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
 // Owner self-sign-up, pay first:
 //   1. verify OTP (same /account/send-otp flow as employee registration)
@@ -56,26 +56,27 @@ function registerOwner($conn, $input): void {
         authResponse(400, 'The business_name field must be 2-100 characters.');
         return;
     }
-    if (!preg_match('/^[a-zA-Z\s\-]{2,100}$/', $first_name)) {
+    if (!validatePersonName($first_name)) {
         authResponse(400, 'The first_name field must be 2-100 characters and contain letters, spaces, or hyphens only.');
         return;
     }
-    if (!preg_match('/^[a-zA-Z\s\-]{2,100}$/', $last_name)) {
+    if (!validatePersonName($last_name)) {
         authResponse(400, 'The last_name field must be 2-100 characters and contain letters, spaces, or hyphens only.');
         return;
     }
-    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 50) {
+    if (!validateEmailAddress($email)) {
         authResponse(400, 'The email field must be a valid email address (max 50 characters).');
         return;
     }
-    if (!preg_match('/^(\+62|08)[0-9]{8,13}$/', $phone_number)) {
+    if (!validateIndonesianPhone($phone_number)) {
         authResponse(400, 'The phone_number field must be a valid Indonesian number starting with 08 or +62.');
         return;
     }
-    if (!preg_match('/^[0-9]{6}$/', $otp_code)) {
+    if (!validateOtpCode($otp_code)) {
         authResponse(400, 'The otp_code field must be a 6-digit numeric code.');
         return;
     }
+    $phone_number = normalizeIndonesianPhone($phone_number);
 
     $policy_error = validatePasswordPolicy($password, $first_name, $last_name, $email);
     if ($policy_error !== null) {
@@ -87,8 +88,11 @@ function registerOwner($conn, $input): void {
         return;
     }
 
-    $ip = getUserIP();
-    if (checkRateLimitByIP($conn, $ip, 'register', 10, 60) || checkRateLimitByEmail($conn, $email, 'register', 3, 60)) {
+    // Counted before any work so parallel bursts cannot pass the limit (BE-CORE-08).
+    $ip            = getUserIP();
+    $ip_limited    = consumeRateLimit($conn, 'register:ip:' . $ip, 10, 60);
+    $email_limited = consumeRateLimit($conn, 'register:email:' . $email, 3, 60);
+    if ($ip_limited || $email_limited) {
         writeAuthLog($conn, 'register_failed', null, $email);
         authResponse(429, 'Too many registration attempts. Please try again later.', 'RATE_003');
         return;
@@ -107,43 +111,25 @@ function registerOwner($conn, $input): void {
     $stmt->execute();
     $dup = $stmt->get_result()->fetch_assoc();
     $stmt->close();
+    // Answer exactly like a wrong OTP, so this endpoint cannot list registered emails (BE-CORE-22).
     if ($dup) {
-        writeAuthLog($conn, 'register_failed', null, $email);
-        authResponse(409, 'An account with this email already exists.', 'REG_003');
-        return;
-    }
-
-    // OTP
-    $stmt = $conn->prepare(
-        "SELECT otp_id, otp_hash, attempt_count FROM " . CORE_SCHEMA . ".otp_codes
-         WHERE identifier = ? AND purpose = 'register' AND used_at IS NULL AND expire_at > NOW() LIMIT 1"
-    );
-    $stmt->bind_param('s', $email);
-    $stmt->execute();
-    $otp_row = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-
-    if (!$otp_row) {
         writeAuthLog($conn, 'register_failed', null, $email);
         authResponse(400, 'Invalid or expired OTP code.', 'REG_004');
         return;
     }
-    if ((int)$otp_row['attempt_count'] >= 5) {
+
+    // Shared OTP check (helpers/otp.php, BE-CORE-28).
+    $otp = verifyAndConsumeOtp($conn, $email, 'register', $otp_code, $phone_number);
+    if ($otp->status === OtpResult::INVALID) {
+        writeAuthLog($conn, 'register_failed', null, $email);
+        authResponse(400, 'Invalid or expired OTP code.', 'REG_004');
+        return;
+    }
+    if ($otp->status === OtpResult::RATE_LIMITED) {
         authResponse(429, 'Too many OTP attempts. Request a new code.', 'REG_005');
         return;
     }
-    if ($otp_row['otp_hash'] !== hash_hmac('sha256', $otp_code, OTP_PEPPER)) {
-        $stmt = $conn->prepare("UPDATE " . CORE_SCHEMA . ".otp_codes SET attempt_count = attempt_count + 1 WHERE otp_id = ?");
-        if ($stmt) {
-            $stmt->bind_param('s', $otp_row['otp_id']);
-            $stmt->execute();
-            $stmt->close();
-        }
-        writeAuthLog($conn, 'register_failed', null, $email);
-        authResponse(400, 'Invalid or expired OTP code.', 'REG_004');
-        return;
-    }
-    $otp_id = $otp_row['otp_id'];
+    $otp_id = $otp->otp_id;
 
     $stmt = $conn->prepare(
         "SELECT app_role_id FROM " . CORE_SCHEMA . ".app_role WHERE app_id = '" . APP_ID . "' AND role_name = 'Business Owner' LIMIT 1"
@@ -160,7 +146,7 @@ function registerOwner($conn, $input): void {
     $password_hash = password_hash($password, PASSWORD_BCRYPT, ['cost' => 12]);
     $now           = date('Y-m-d H:i:s');
     $company_id    = generateUUID();
-    $user_id       = 'usr_' . uniqid();
+    $user_id       = 'usr_' . bin2hex(random_bytes(10));
 
     $conn->begin_transaction();
     try {
@@ -174,26 +160,43 @@ function registerOwner($conn, $input): void {
         $stmt->execute();
         $stmt->close();
 
+        // signup_service_id: the package chosen now, used by /account/verify-email to start the trial or payment.
         $stmt = $conn->prepare(
             "INSERT INTO " . CORE_SCHEMA . ".app_user
              (user_id, username, password, account_status, app_id, app_role_id, company_id,
-              first_name, last_name, phone_number, language, email, created_at)
-             VALUES (?, ?, ?, 'waiting_payment', '" . APP_ID . "', ?, ?, ?, ?, ?, ?, ?, ?)"
+              first_name, last_name, phone_number, language, email, created_at, signup_service_id)
+             VALUES (?, ?, ?, 'waiting_payment', '" . APP_ID . "', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         );
         $stmt->bind_param(
-            'sssssssssss',
+            'ssssssssssss',
             $user_id, $email, $password_hash, $owner_role['app_role_id'], $company_id,
-            $first_name, $last_name, $phone_number, $language, $email, $now
+            $first_name, $last_name, $phone_number, $language, $email, $now, $package['service_id']
         );
         $stmt->execute();
         $stmt->close();
 
-        $stmt = $conn->prepare("UPDATE " . CORE_SCHEMA . ".otp_codes SET used_at = ? WHERE otp_id = ?");
-        $stmt->bind_param('ss', $now, $otp_id);
-        $stmt->execute();
-        $stmt->close();
+        // Single-use: if a parallel registration already consumed this OTP, roll everything back.
+        if (!markOtpUsed($conn, $otp_id, $now)) {
+            throw new OtpUnavailableException('OTP already used');
+        }
 
         $conn->commit();
+    } catch (OtpUnavailableException $e) {
+        $conn->rollback();
+        writeAuthLog($conn, 'register_failed', null, $email);
+        authResponse(400, 'Invalid or expired OTP code.', 'REG_004');
+        return;
+    } catch (mysqli_sql_exception $e) {
+        $conn->rollback();
+        error_log('register-owner failed: ' . $e->getMessage());
+        writeAuthLog($conn, 'register_failed', null, $email);
+        // 1062 = duplicate key on app_user: a parallel registration with the same email won the unique index.
+        if ($e->getCode() === 1062 && str_contains($e->getMessage(), 'app_user')) {
+            authResponse(409, 'An account with this email already exists.', 'REG_003');
+            return;
+        }
+        authResponse(500, 'An unexpected error occurred. Please try again.');
+        return;
     } catch (Exception $e) {
         $conn->rollback();
         error_log('register-owner failed: ' . $e->getMessage());
@@ -204,52 +207,20 @@ function registerOwner($conn, $input): void {
 
     writeAuthLog($conn, 'register_success', $user_id, $email);
 
-    // Free trial configured by Movira for this package: open the account right away, ask to pay when it ends.
-    $trial_days = (int)($package['trial_days'] ?? 0);
-    if ($trial_days > 0) {
-        $conn->begin_transaction();
-        try {
-            activateTrialSubscription($conn, $company_id, $package, $trial_days, $now);
-            $conn->commit();
-        } catch (Exception $e) {
-            $conn->rollback();
-            error_log('register-owner trial activation failed: ' . $e->getMessage());
-            authResponse(500, 'Your account was created but the free trial could not be started. Please contact support.');
-            return;
-        }
-        authResponse(201, 'Registration successful. Your free trial has started.', null, [
-            'user_id'        => $user_id,
-            'email'          => $email,
-            'company_name'   => $business_name,
-            'company_code'   => $company_code,
-            'account_status' => 'verified',
-            'package'        => ['service_id' => $package['service_id'], 'service_name' => $package['service_name'], 'amount' => $package['service_price']],
-            'trial'          => ['days' => $trial_days, 'ends_on' => date('Y-m-d', strtotime("+{$trial_days} days"))],
-            'payment'        => null,
-        ]);
-        return;
-    }
+    // BE-CORE-06: the free trial and the payment link are NOT started here. They start only after
+    // the email is verified (POST /account/verify-email), so a fake or stolen email cannot claim a trial.
+    $email_sent = issueEmailVerificationCode($conn, $email, $language, $ip);
 
-    // Payment is created after the account commits: if the gateway is down the owner keeps the
-    // account and retries from the login screen (POST /subscription/owner-checkout).
-    $payment = null;
-    try {
-        $result = startSubscriptionPayment($conn, $company_id, $package, $email);
-        if ($result['code'] === 201) $payment = $result['data'];
-    } catch (Exception $e) {
-        error_log('register-owner payment start failed: ' . $e->getMessage());
-    }
-
-    authResponse(201, $payment
-        ? 'Registration successful. Complete the payment to activate your account.'
-        : 'Registration successful, but the payment link could not be created. Sign in to retry the payment.', null, [
-        'user_id'        => $user_id,
-        'email'          => $email,
-        'company_name'   => $business_name,
-        'company_code'   => $company_code,
-        'account_status' => 'waiting_payment',
-        'package'        => ['service_id' => $package['service_id'], 'service_name' => $package['service_name'], 'amount' => $package['service_price']],
-        'payment'        => $payment,
+    authResponse(201, 'Registration successful. Verify your email with the code we sent to start your free trial or payment.', null, [
+        'user_id'                     => $user_id,
+        'email'                       => $email,
+        'company_name'                => $business_name,
+        'company_code'                => $company_code,
+        'account_status'              => 'waiting_payment',
+        'package'                     => ['service_id' => $package['service_id'], 'service_name' => $package['service_name'], 'amount' => $package['service_price']],
+        'email_verification_required' => true,
+        'email_sent'                  => $email_sent,
+        'payment'                     => null,
     ]);
 }
 

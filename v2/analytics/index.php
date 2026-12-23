@@ -31,7 +31,7 @@ if ($method !== 'GET') {
     methodNotAllowed(['GET']);
     exit;
 }
-if (!in_array($action, ANALYTICS_ACTIONS, true)) {
+if (!in_array(route_action(), ANALYTICS_ACTIONS, true)) {
     jsonResponse(404, 'Route not found');
     exit;
 }
@@ -42,12 +42,12 @@ try {
 
     validateAnalyticsWindowParams($_GET) or jsonResponse(400, 'from/to must be YYYY-MM-DD format');
 
-    if (!userHasPermission($conn, $app_role_id, "analytics.$action.view")) {
+    if (!userHasPermission($conn, $app_role_id, 'analytics.' . route_action() . '.view')) {
         jsonResponse(403, 'You do not have permission to view this analytics module');
         exit;
     }
 
-    switch ($action) {
+    switch (route_action()) {
         case 'overview':
             getOverviewAnalytics($conn, $company_id, $_GET);
             break;

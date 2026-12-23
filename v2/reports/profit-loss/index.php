@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/posted_ledger.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
@@ -14,22 +15,13 @@ function fetchAccountBreakdown($conn, $company_id, $account_type, $date_from, $d
     $result = mysqli_query($conn, "SELECT ac.id AS account_code_id, ac.account_code, ac.account_code_name,
             COALESCE(SUM(combined.amount), 0) AS total
         FROM " . APP_SCHEMA . ".account_code ac
-        LEFT JOIN (
-            SELECT ftd.account_code_id, ftd.amount, ft.transaction_date
-            FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
-            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL
-            WHERE ftd.deleted_at IS NULL
-            UNION ALL
-            SELECT gjd.account_code_id, gjd.amount, gj.transaction_date
-            FROM " . APP_SCHEMA . ".general_journal_detail gjd
-            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL
-            WHERE gjd.deleted_at IS NULL
-        ) combined ON combined.account_code_id = ac.id AND combined.transaction_date BETWEEN '$date_from' AND '$date_to'
-        WHERE ac.company_id = '$company_id' AND ac.deleted_at IS NULL AND ac.account_type = '$account_type'
-        GROUP BY ac.id, ac.account_code, ac.account_code_name
+        LEFT JOIN " . postedLedgerSubquery($company_id, $date_from, $date_to) . " combined ON combined.account_code_id = ac.id
+        WHERE ac.company_id = '$company_id' AND ac.account_type = '$account_type'
+        GROUP BY ac.id, ac.account_code, ac.account_code_name, ac.deleted_at
         HAVING total != 0
-        ORDER BY ac.account_code ASC
-        LIMIT 500");
+        ORDER BY ac.account_code ASC");
+    // BE-MST-02: akun yang sudah dihapus tetap dihitung kalau punya saldo periode ini, supaya laba rugi
+    // sama dengan laba berjalan di neraca. Tanpa LIMIT, supaya akun tidak terpotong diam-diam (sama seperti BE-RPT-02).
 
     $rows = mysqli_fetch_all($result, MYSQLI_ASSOC);
     foreach ($rows as &$row) $row['total'] = bcadd($row['total'], '0', 2);
@@ -89,6 +81,7 @@ function writeAccountBreakdownSection($sheet, $row, $title, $accounts, $total) {
 function exportProfitLossReport($conn, $company_id, $params) {
     // Export returns binary .xlsx content — bypasses jsonResponse()
     [$date_from, $date_to] = resolveReportDateRange($params);
+    enforceExportDateRange($date_from, $date_to);
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
@@ -154,7 +147,7 @@ try {
         return;
     }
 
-    if ($action === 'export') {
+    if (route_action() === 'export') {
         exportProfitLossReport($conn, $company_id, $_GET);
     } else {
         getProfitLossReport($conn, $company_id, $_GET);

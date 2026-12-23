@@ -98,6 +98,51 @@ Until a role holds these, submitted sales/purchase orders write their notificati
 
 ---
 
+## Transaction write keys (`<module>.create|update|delete`, `<module>.approve`)
+
+Added by `migrations/v67_transaction_write_permissions.md` (BE-TRX-03). Enforced by `requireModuleWrite()` (`helpers/permission.php`) for POST/PUT/DELETE, and by explicit checks for approve/reject/revise.
+
+| Module | Keys |
+|---|---|
+| Purchase | `purchase_order`, `purchase_receive`, `purchase_invoice`: `.create`, `.update`, `.delete`, plus `.approve` (approve/reject/revise) |
+| Sales | `sales_order`, `sales_sppb`, `sales_delivery`, `sales_invoice`, `sales_profit`: `.create`, `.update`, `.delete` (`.approve` already existed) |
+| Finance | `finance_transaction`, `finance_payment`: `.create`, `.update`, `.delete`; `general_journal.view` |
+| Warehouse | `warehouse_transaction`, `warehouse_lot`, `reorder_point`: `.create`, `.update`, `.delete` |
+
+Only Business Owner holds these by default. Role grants for the other roles are still undecided.
+
+## HR and audit view keys
+
+Added by `migrations/v68_hr_audit_view_permissions.md` (BE-HR-02).
+
+| Key | Gates |
+|---|---|
+| `hr.employee.view` | `GET /employee`, `GET /employee/{id}` |
+| `audit.log.view` | `GET /audit-log` (full list and detail; per-document history stays open) |
+| `hr_salary_transaction.view` / `.create` / `.update` / `.delete` | `hr/salary-transaction` |
+
+Business Owner holds all of them. `hr.employee.view` and `audit.log.view` also go to roles holding `settings.users.set_status`. `hr_salary_transaction.*` also goes to the Finance role. An HR role does not exist yet.
+
+## Transaction view keys (`<module>.view`)
+
+Added by `migrations/v80_transaction_view_permissions.md` (BE-SRC-01). Dipakai global search untuk menentukan grup yang tampil. GET list dan detail modul transaksi belum di-gate dengan key ini.
+
+| permission_key | Modul |
+|---|---|
+| `sales_order.view`, `sales_invoice.view`, `sales_delivery.view`, `sales_sppb.view` | Sales |
+| `purchase_order.view`, `purchase_receive.view`, `purchase_invoice.view` | Purchase |
+| `finance_transaction.view`, `finance_payment.view` | Finance |
+
+Diberikan ke Business Owner dan ke setiap role yang sudah punya key create/update/delete/approve modul itu.
+
+## Master view keys (`master.<entity>.view`)
+
+Added by `migrations/v69_master_view_permissions.md` (BE-HR-02). Gates `GET` list and detail of each master (`region`, `origin`, `unit_of_measure`, `currency`, `ppn_type`, `purchase_status`, `purchase_type`, `sales_status`, `ship_via`, `payment_method`, `payment_term`, `finance_category`, `shipment_period`, `account_code`, `bank_account`, `customer`, `supplier`, `product`, `warehouse_location`, `document_center`, `document_signature`, `document_watermark`, `salary_category`, `sales_target`). Writes keep their own keys.
+
+Transaction screens do not need these keys. They read dropdown and label data through **`GET /v2/lookup/{entity}`** and **`GET /v2/lookup/{entity}/{id}`** (`lookup/index.php`), which return the same row shape and need only a logged-in user. The frontend uses `main/services/v2/referenceService.js` for this.
+
+Grant rule in v69: Business Owner, plus every role that holds any `master.%` or `settings.%` key.
+
 ## All roles seen in code/docs
 
 | Role name | Where it appears |

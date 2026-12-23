@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/fx_rate.php'; // v77: omset dalam IDR (kurs sales invoice)
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
@@ -12,10 +13,11 @@ use PhpOffice\PhpSpreadsheet\Style\Border;
 
 function fetchSalesReportData($conn, $company_id, $date_from, $date_to) {
     $summary_result = mysqli_query($conn, "SELECT
-            COALESCE(SUM(sii.quantity * sii.unit_price), 0) AS total_omset,
+            COALESCE(SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . "), 0) AS total_omset,
             COUNT(DISTINCT si.id) AS total_invoices
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
+        JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id AND ss.status_code = 'APPROVED'
         WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
           AND si.invoice_date BETWEEN '$date_from' AND '$date_to'");
     $summary = mysqli_fetch_assoc($summary_result);
@@ -23,9 +25,10 @@ function fetchSalesReportData($conn, $company_id, $date_from, $date_to) {
     $summary['total_invoices'] = (int)$summary['total_invoices'];
 
     $trend_result = mysqli_query($conn, "SELECT DATE_FORMAT(si.invoice_date, '%Y-%m') AS ym,
-            SUM(sii.quantity * sii.unit_price) AS revenue
+            SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . ") AS revenue
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
+        JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id AND ss.status_code = 'APPROVED'
         WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
           AND si.invoice_date BETWEEN '$date_from' AND '$date_to'
         GROUP BY ym ORDER BY ym ASC LIMIT 100");
@@ -33,9 +36,10 @@ function fetchSalesReportData($conn, $company_id, $date_from, $date_to) {
     foreach ($monthly_trend as &$row) $row['revenue'] = bcadd($row['revenue'], '0', 2);
 
     $top_products_result = mysqli_query($conn, "SELECT sii.product_name,
-            SUM(sii.quantity) AS quantity, SUM(sii.quantity * sii.unit_price) AS revenue
+            SUM(sii.quantity) AS quantity, SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . ") AS revenue
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
+        JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id AND ss.status_code = 'APPROVED'
         WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
           AND si.invoice_date BETWEEN '$date_from' AND '$date_to'
         GROUP BY sii.product_name ORDER BY revenue DESC LIMIT 10");
@@ -46,9 +50,10 @@ function fetchSalesReportData($conn, $company_id, $date_from, $date_to) {
     }
 
     $top_customers_result = mysqli_query($conn, "SELECT c.id AS customer_id, c.customer_name,
-            SUM(sii.quantity * sii.unit_price) AS total
+            SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . ") AS total
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
+        JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id AND ss.status_code = 'APPROVED'
         JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id
         WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
           AND si.invoice_date BETWEEN '$date_from' AND '$date_to'
@@ -80,6 +85,7 @@ function getSalesReport($conn, $company_id, $params) {
 function exportSalesReport($conn, $company_id, $params) {
     // Export returns binary .xlsx content — bypasses jsonResponse()
     [$date_from, $date_to] = resolveReportDateRange($params);
+    enforceExportDateRange($date_from, $date_to);
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
@@ -181,7 +187,7 @@ try {
         return;
     }
 
-    if ($action === 'export') {
+    if (route_action() === 'export') {
         exportSalesReport($conn, $company_id, $_GET);
     } else {
         getSalesReport($conn, $company_id, $_GET);

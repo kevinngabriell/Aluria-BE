@@ -28,6 +28,7 @@ require_once __DIR__ . '/../../vendor/autoload.php';
 require_once __DIR__ . '/../config.php';
 require_once __DIR__ . '/../connection/db.php';
 require_once __DIR__ . '/../helpers/jwt.php';
+require_once __DIR__ . '/../helpers/auth_state.php';
 
 use Workerman\Connection\TcpConnection;
 use Workerman\Timer;
@@ -39,11 +40,19 @@ if (php_sapi_name() !== 'cli') {
     exit;
 }
 
+const WS_AUTH_TIMEOUT_SECONDS = 15;       // socket without a valid auth message is closed after this (BE-NTF-04)
+const WS_PENDING_MAX          = 500;      // cap on unauthenticated sockets held at once
+const WS_PUBLISH_MAX_BYTES    = 1048576;  // largest publish payload accepted on the internal socket
+
 class ConnectionRegistry {
     /** @var array<string, array<int, TcpConnection>> user_id => [connection_id => TcpConnection] */
     public static array $byUser = [];
 
+    /** @var array<int, TcpConnection> connection_id => TcpConnection, connected but not yet authenticated */
+    public static array $pending = [];
+
     public static function add(string $userId, TcpConnection $connection): void {
+        unset(self::$pending[$connection->id]);
         if (isset(self::$byUser[$userId]) && count(self::$byUser[$userId]) >= 5) {
             $connection->send(json_encode(['event' => 'auth:error', 'payload' => ['message' => 'Too many concurrent connections']]));
             $connection->close();
@@ -53,6 +62,7 @@ class ConnectionRegistry {
     }
 
     public static function remove(TcpConnection $connection): void {
+        unset(self::$pending[$connection->id]);
         $userId = $connection->authUserId ?? null;
         if ($userId !== null) {
             unset(self::$byUser[$userId][$connection->id]);
@@ -69,6 +79,17 @@ class ConnectionRegistry {
     }
 }
 
+// Reads the account state from the daemon's MySQL handle. That handle lives as long as the process, so
+// after MySQL's wait_timeout every query fails with "server has gone away". Retry once on a new handle;
+// if that also fails the caller treats the auth service as unavailable (BE-NTF-04).
+function wsAuthState(string $userId): ?array {
+    try {
+        return fetchAuthState(getConn(), $userId);
+    } catch (Exception $e) {
+        return fetchAuthState(getConn(true), $userId);
+    }
+}
+
 // pid/log files must live outside the repo — the repo dir's owner flips
 // between deploys (`chown -R www-data`) and `git clean -fd` on every deploy
 // would delete them anyway.
@@ -78,6 +99,15 @@ Worker::$logFile = '/var/log/erp-notification-ws/ws-server.log';
 $wsWorker        = new Worker('websocket://127.0.0.1:' . WS_PORT);
 $wsWorker->count = 1;
 $wsWorker->name  = 'notification-ws';
+
+$wsWorker->onConnect = function (TcpConnection $connection) {
+    if (count(ConnectionRegistry::$pending) >= WS_PENDING_MAX) {
+        $connection->close();
+        return;
+    }
+    $connection->connectedAt = time();
+    ConnectionRegistry::$pending[$connection->id] = $connection;
+};
 
 $wsWorker->onMessage = function (TcpConnection $connection, $data) {
     $message = json_decode($data, true);
@@ -108,17 +138,23 @@ $wsWorker->onMessage = function (TcpConnection $connection, $data) {
             return;
         }
 
-        $db = getConn();
-        $user_check = mysqli_query($db, "SELECT account_status FROM " . CORE_SCHEMA . ".app_user WHERE user_id = '" . mysqli_real_escape_string($db, $userId) . "' LIMIT 1");
-        $user_row = $user_check ? mysqli_fetch_assoc($user_check) : null;
-        if (!$user_row || $user_row['account_status'] !== 'verified') {
-            $connection->send(json_encode(['event' => 'auth:error', 'payload' => ['message' => 'Account is not active']]));
+        // Same session rules as requireAuth(): account status, company status, token_version.
+        try {
+            $state = wsAuthState((string)$userId);
+        } catch (Exception $e) {
+            $connection->send(json_encode(['event' => 'auth:error', 'payload' => ['message' => 'Authentication service unavailable']]));
+            $connection->close();
+            return;
+        }
+        if (!isAuthStateValid($state, $claims)) {
+            $connection->send(json_encode(['event' => 'auth:error', 'payload' => ['message' => 'Session is no longer valid. Please log in again.']]));
             $connection->close();
             return;
         }
 
         $connection->authUserId = $userId;
         $connection->tokenExp   = $claims['exp'] ?? null;
+        $connection->tokenTv    = (int)($claims['tv'] ?? 0);
         $connection->lastPing   = time();
         ConnectionRegistry::add($userId, $connection);
         $connection->send(json_encode(['event' => 'auth:ok', 'payload' => ['user_id' => $userId]]));
@@ -133,10 +169,37 @@ $wsWorker->onClose = function (TcpConnection $connection) {
 };
 
 $wsWorker->onWorkerStart = function () {
-    Timer::add(30, function() {
+    // Sockets that never authenticated are closed after WS_AUTH_TIMEOUT_SECONDS (checked every 5s).
+    Timer::add(5, function () {
+        $now = time();
+        foreach (ConnectionRegistry::$pending as $conn) {
+            if ($now - $conn->connectedAt >= WS_AUTH_TIMEOUT_SECONDS) {
+                $conn->send(json_encode(['event' => 'auth:error', 'payload' => ['message' => 'Authentication timeout']]));
+                $conn->close();
+            }
+        }
+    });
+
+    // Authenticated sockets: account re-check, token expiry, heartbeat (every 30s).
+    Timer::add(30, function () {
         $now = time();
         foreach (ConnectionRegistry::$byUser as $user_id => $connections) {
+            // One DB read per user per tick, not one per socket. A DB error keeps the sockets; the next tick retries.
+            $state   = null;
+            $dbOk    = true;
+            try {
+                $state = wsAuthState((string)$user_id);
+            } catch (Exception $e) {
+                $dbOk = false;
+            }
+
             foreach ($connections as $conn) {
+                // Suspended user, inactive company or revoked token: drop the socket (BE-NTF-04).
+                if ($dbOk && !isAuthStateValid($state, ['tv' => $conn->tokenTv ?? 0])) {
+                    $conn->send(json_encode(['event' => 'auth:error', 'payload' => ['message' => 'Session is no longer valid. Please log in again.']]));
+                    $conn->close();
+                    continue;
+                }
                 if (isset($conn->tokenExp) && $now > $conn->tokenExp) {
                     $conn->close();
                     continue;
@@ -162,25 +225,35 @@ $wsWorker->onWorkerStart = function () {
         if (!$client) return;
         stream_set_blocking($client, false);
 
-        Worker::$globalEvent->onReadable($client, function ($client) {
-            $data = @fread($client, 65536);
-            if ($data === '' || $data === false) {
-                Worker::$globalEvent->offReadable($client);
-                @fclose($client);
-                return;
+        // The publisher (pushWebSocketEvent) writes newline-terminated JSON lines and closes. Collect bytes
+        // until EOF so a payload longer than one read is not cut off (BE-NTF-04).
+        $buffer = '';
+        Worker::$globalEvent->onReadable($client, function ($client) use (&$buffer) {
+            if ($buffer === null) return; // already handled and closed
+            $chunk = @fread($client, 8192);
+            if ($chunk !== false && $chunk !== '') {
+                $buffer .= $chunk;
+            }
+            if (!feof($client) && strlen($buffer) <= WS_PUBLISH_MAX_BYTES) {
+                return; // wait for more bytes or EOF
             }
 
-            foreach (explode("\n", trim($data)) as $line) {
-                if ($line === '') continue;
-                $message = json_decode($line, true);
-                if (is_array($message) && isset($message['user_id'], $message['event'])) {
-                    ConnectionRegistry::send((string)$message['user_id'], [
-                        'event'   => $message['event'],
-                        'payload' => $message['payload'] ?? null,
-                    ]);
+            if (strlen($buffer) > WS_PUBLISH_MAX_BYTES) {
+                Worker::log('Publish payload over ' . WS_PUBLISH_MAX_BYTES . ' bytes dropped');
+            } else {
+                foreach (explode("\n", trim($buffer)) as $line) {
+                    if ($line === '') continue;
+                    $message = json_decode($line, true);
+                    if (is_array($message) && isset($message['user_id'], $message['event'])) {
+                        ConnectionRegistry::send((string)$message['user_id'], [
+                            'event'   => $message['event'],
+                            'payload' => $message['payload'] ?? null,
+                        ]);
+                    }
                 }
             }
 
+            $buffer = null;
             Worker::$globalEvent->offReadable($client);
             @fclose($client);
         });

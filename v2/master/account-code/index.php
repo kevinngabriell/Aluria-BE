@@ -3,11 +3,13 @@
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/general_journal.php'; // DEFAULT_ACCOUNT_FLAG_COLUMNS, dbOne (BE-MST-02)
 
 function getAllAccountCodes($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -129,16 +131,13 @@ function createAccountCode($conn, $input, $username, $company_id) {
             (id, company_id, account_code, account_code_name, account_code_name_alias, account_type, parent_account_code_id, is_active, $flag_columns, created_by, created_at)
             VALUES ('$account_code_id', '$company_id', '$account_code', '$account_code_name', $account_code_name_alias_sql, '$account_type', $parent_account_code_id_sql, $is_active, $flag_values, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        foreach (DEFAULT_ACCOUNT_FLAGS as $flag) {
-            if ($default_flag_values[$flag] === 1) {
-                setSingleDefaultAccountFlag($conn, $company_id, $flag, $account_code_id);
-            }
+    mysqli_query($conn, $sql);
+    foreach (DEFAULT_ACCOUNT_FLAGS as $flag) {
+        if ($default_flag_values[$flag] === 1) {
+            setSingleDefaultAccountFlag($conn, $company_id, $flag, $account_code_id);
         }
-        jsonResponse(201, 'Account code created successfully', ['account_code_id' => $account_code_id]);
-    } else {
-        jsonResponse(500, 'Failed to create account code', safeDbError($conn));
     }
+    jsonResponse(201, 'Account code created successfully', ['account_code_id' => $account_code_id]);
 }
 
 function getDetailAccountCode($conn, $account_code_id, $company_id) {
@@ -254,17 +253,49 @@ function updateAccountCode($conn, $account_code_id, $input, $username, $company_
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".account_code SET " . implode(', ', $updates) . " WHERE id = '$account_code_id' AND company_id = '$company_id'")) {
-        foreach ($flags_to_set_exclusive as $flag) {
-            setSingleDefaultAccountFlag($conn, $company_id, $flag, $account_code_id);
-        }
-        jsonResponse(200, 'Account code updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update account code', safeDbError($conn));
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".account_code SET " . implode(', ', $updates) . " WHERE id = '$account_code_id' AND company_id = '$company_id'");
+    foreach ($flags_to_set_exclusive as $flag) {
+        setSingleDefaultAccountFlag($conn, $company_id, $flag, $account_code_id);
     }
+    jsonResponse(200, 'Account code updated successfully');
+}
+
+// BE-MST-02: alasan kenapa akun tidak boleh dihapus. Kosong berarti aman dihapus.
+// Hapus lunak akan membuat saldonya hilang dari neraca, laba rugi, dan buku besar tanpa jejak.
+// Akun yang sudah dipakai cukup dinonaktifkan (is_active = 0). Akun nonaktif tetap tampil di laporan.
+function accountCodeDeleteBlockers($conn, $company_id, string $account_code_id): array {
+    $blockers = [];
+    $counts = [
+        'transaksi kas/bank'  => "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
+            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id
+            WHERE ftd.account_code_id = ? AND ftd.deleted_at IS NULL AND ft.deleted_at IS NULL",
+        'jurnal umum'         => "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".general_journal_detail gjd
+            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id
+            WHERE gjd.account_code_id = ? AND gjd.deleted_at IS NULL AND gj.deleted_at IS NULL",
+        'sub-akun'            => "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".account_code
+            WHERE parent_account_code_id = ? AND deleted_at IS NULL",
+        'rekening bank'       => "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".bank_account
+            WHERE account_code_id = ? AND deleted_at IS NULL",
+        // Sisi bank voucher dihitung dari rekening, termasuk rekening yang sudah dihapus (reports/balance-sheet).
+        'voucher lewat rekening bank' => "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".finance_transaction ft
+            JOIN " . APP_SCHEMA . ".bank_account ba ON ba.id = ft.bank_account_id
+            WHERE ba.account_code_id = ? AND ft.deleted_at IS NULL",
+    ];
+    foreach ($counts as $label => $sql) {
+        $n = (int)(dbOne($conn, $sql, [$account_code_id])['n'] ?? 0);
+        if ($n > 0) $blockers[] = "$label ($n)";
+    }
+
+    $flag_row = dbOne($conn, "SELECT " . implode(', ', DEFAULT_ACCOUNT_FLAG_COLUMNS) . "
+        FROM " . APP_SCHEMA . ".account_code WHERE id = ? AND company_id = ? LIMIT 1", [$account_code_id, $company_id]);
+    foreach (DEFAULT_ACCOUNT_FLAG_COLUMNS as $flag) {
+        if ($flag_row && (int)$flag_row[$flag] === 1) $blockers[] = "akun default ($flag)";
+    }
+    return $blockers;
 }
 
 function deleteAccountCode($conn, $account_code_id, $username, $company_id) {
+    $raw_account_code_id = (string)$account_code_id; // parameter query memakai nilai mentah, bukan hasil escape
     $account_code_id = mysqli_real_escape_string($conn, $account_code_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".account_code WHERE id = '$account_code_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
@@ -273,21 +304,26 @@ function deleteAccountCode($conn, $account_code_id, $username, $company_id) {
         return;
     }
 
+    $blockers = accountCodeDeleteBlockers($conn, $company_id, $raw_account_code_id);
+    if ($blockers) {
+        jsonResponse(409, 'Akun tidak bisa dihapus karena sudah dipakai: ' . implode(', ', $blockers)
+            . '. Nonaktifkan akun (is_active = 0) sebagai gantinya.', ['blockers' => $blockers]);
+        return;
+    }
+
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".account_code SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$account_code_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Account code deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete account code', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".account_code SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$account_code_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Account code deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.account_code.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -295,7 +331,7 @@ if (!$company_id) {
     exit;
 }
 
-$account_code_id = !empty($action) ? $action : null;
+$account_code_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();

@@ -1,7 +1,10 @@
 <?php
 
+require_once __DIR__ . '/../helpers/fx_rate.php';
+
+// BE-RPT-04: unit_price pembelian dalam mata uang invoice. Dikali kurs supaya total lintas invoice dalam IDR.
 function buildPurchaseSummary($conn, $company_id, $ytd_from, $ytd_to, $default_from, $default_to) {
-    $ytd_result = mysqli_query($conn, "SELECT COALESCE(SUM(pii.quantity * pii.unit_price), 0) AS total
+    $ytd_result = mysqli_query($conn, "SELECT COALESCE(SUM(pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . "), 0) AS total
         FROM " . APP_SCHEMA . ".purchase_invoice pi
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
@@ -22,8 +25,8 @@ function buildPurchaseSummary($conn, $company_id, $ytd_from, $ytd_to, $default_f
     $avg_cycle_time_days   = $avg_days !== null ? round((float)$avg_days, 1) : 0;
 
     $import_result = mysqli_query($conn, "SELECT
-            COALESCE(SUM(CASE WHEN LOWER(pty.type_name) LIKE '%import%' THEN pii.quantity * pii.unit_price ELSE 0 END), 0) AS import_total,
-            COALESCE(SUM(pii.quantity * pii.unit_price), 0) AS grand_total
+            COALESCE(SUM(CASE WHEN LOWER(pty.type_name) LIKE '%import%' THEN pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . " ELSE 0 END), 0) AS import_total,
+            COALESCE(SUM(pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . "), 0) AS grand_total
         FROM " . APP_SCHEMA . ".purchase_invoice pi
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id
@@ -49,8 +52,8 @@ function buildPurchaseMonthly($conn, $company_id, $monthly_from, $monthly_to) {
     }
 
     $result = mysqli_query($conn, "SELECT DATE_FORMAT(pi.invoice_date, '%Y-%m') AS ym,
-            SUM(CASE WHEN LOWER(pty.type_name) LIKE '%import%' THEN pii.quantity * pii.unit_price ELSE 0 END) AS total_import,
-            SUM(CASE WHEN LOWER(pty.type_name) LIKE '%local%' THEN pii.quantity * pii.unit_price ELSE 0 END) AS total_local
+            SUM(CASE WHEN LOWER(pty.type_name) LIKE '%import%' THEN pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . " ELSE 0 END) AS total_import,
+            SUM(CASE WHEN LOWER(pty.type_name) LIKE '%local%' THEN pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . " ELSE 0 END) AS total_local
         FROM " . APP_SCHEMA . ".purchase_invoice pi
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id
@@ -70,7 +73,7 @@ function buildPurchaseMonthly($conn, $company_id, $monthly_from, $monthly_to) {
 
 function buildPurchaseSupplierOrigin($conn, $company_id, $default_from, $default_to) {
     $result = mysqli_query($conn, "SELECT o.origin_name AS country,
-            SUM(pii.quantity * pii.unit_price) AS total
+            SUM(pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . ") AS total
         FROM " . APP_SCHEMA . ".purchase_invoice pi
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pi.supplier_id
@@ -87,7 +90,7 @@ function buildPurchaseSupplierOrigin($conn, $company_id, $default_from, $default
 
 function buildPurchaseTopProducts($conn, $company_id, $default_from, $default_to) {
     $result = mysqli_query($conn, "SELECT pii.product_name,
-            SUM(pii.quantity * pii.unit_price) AS total_purchase
+            SUM(pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . ") AS total_purchase
         FROM " . APP_SCHEMA . ".purchase_invoice pi
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
@@ -102,7 +105,7 @@ function buildPurchaseTopProducts($conn, $company_id, $default_from, $default_to
 
 function buildPurchaseTopSuppliers($conn, $company_id, $default_from, $default_to) {
     $result = mysqli_query($conn, "SELECT s.supplier_name,
-            SUM(pii.quantity * pii.unit_price) AS total
+            SUM(pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . ") AS total
         FROM " . APP_SCHEMA . ".purchase_invoice pi
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pi.supplier_id

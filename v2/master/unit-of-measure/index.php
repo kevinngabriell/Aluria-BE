@@ -5,9 +5,10 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllUnitOfMeasures($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -71,11 +72,8 @@ function createUnitOfMeasure($conn, $input, $username) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".unit_of_measure (id, uom_name, conversion_factor, created_by, created_at)
             VALUES ('$unit_of_measure_id', '$uom_name', $conversion_factor_sql, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Unit of measure created successfully', ['unit_of_measure_id' => $unit_of_measure_id]);
-    } else {
-        jsonResponse(500, 'Failed to create unit of measure', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Unit of measure created successfully', ['unit_of_measure_id' => $unit_of_measure_id]);
 }
 
 function getDetailUnitOfMeasure($conn, $unit_of_measure_id) {
@@ -127,11 +125,8 @@ function updateUnitOfMeasure($conn, $unit_of_measure_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".unit_of_measure SET " . implode(', ', $updates) . " WHERE id = '$unit_of_measure_id'")) {
-        jsonResponse(200, 'Unit of measure updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update unit of measure', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".unit_of_measure SET " . implode(', ', $updates) . " WHERE id = '$unit_of_measure_id'");
+    jsonResponse(200, 'Unit of measure updated successfully');
 }
 
 function deleteUnitOfMeasure($conn, $unit_of_measure_id, $username) {
@@ -145,19 +140,17 @@ function deleteUnitOfMeasure($conn, $unit_of_measure_id, $username) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".unit_of_measure SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$unit_of_measure_id'")) {
-        jsonResponse(200, 'Unit of measure deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete unit of measure', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".unit_of_measure SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$unit_of_measure_id'");
+    jsonResponse(200, 'Unit of measure deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.unit_of_measure.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -165,7 +158,7 @@ if (!$company_id) {
     exit;
 }
 
-$unit_of_measure_id = !empty($action) ? $action : null;
+$unit_of_measure_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -178,14 +171,14 @@ try {
                 getDetailUnitOfMeasure($conn, $unit_of_measure_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.unit_of_measure.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updateUnitOfMeasure($conn, $unit_of_measure_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.unit_of_measure.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deleteUnitOfMeasure($conn, $unit_of_measure_id, $username);
@@ -199,7 +192,7 @@ try {
                 getAllUnitOfMeasures($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.unit_of_measure.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

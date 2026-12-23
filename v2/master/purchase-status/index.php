@@ -5,9 +5,10 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllPurchaseStatuses($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -67,11 +68,8 @@ function createPurchaseStatus($conn, $input, $username) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".purchase_status (id, status_name, created_by, created_at)
             VALUES ('$purchase_status_id', '$status_name', '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Purchase status created successfully', ['purchase_status_id' => $purchase_status_id]);
-    } else {
-        jsonResponse(500, 'Failed to create purchase status', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Purchase status created successfully', ['purchase_status_id' => $purchase_status_id]);
 }
 
 function getDetailPurchaseStatus($conn, $purchase_status_id) {
@@ -118,11 +116,8 @@ function updatePurchaseStatus($conn, $purchase_status_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_status SET " . implode(', ', $updates) . " WHERE id = '$purchase_status_id'")) {
-        jsonResponse(200, 'Purchase status updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update purchase status', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_status SET " . implode(', ', $updates) . " WHERE id = '$purchase_status_id'");
+    jsonResponse(200, 'Purchase status updated successfully');
 }
 
 function deletePurchaseStatus($conn, $purchase_status_id, $username) {
@@ -136,19 +131,17 @@ function deletePurchaseStatus($conn, $purchase_status_id, $username) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_status SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$purchase_status_id'")) {
-        jsonResponse(200, 'Purchase status deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete purchase status', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_status SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$purchase_status_id'");
+    jsonResponse(200, 'Purchase status deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.purchase_status.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -156,7 +149,7 @@ if (!$company_id) {
     exit;
 }
 
-$purchase_status_id = !empty($action) ? $action : null;
+$purchase_status_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -169,14 +162,14 @@ try {
                 getDetailPurchaseStatus($conn, $purchase_status_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.purchase_status.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updatePurchaseStatus($conn, $purchase_status_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.purchase_status.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deletePurchaseStatus($conn, $purchase_status_id, $username);
@@ -190,7 +183,7 @@ try {
                 getAllPurchaseStatuses($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.purchase_status.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

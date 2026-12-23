@@ -1,16 +1,60 @@
 <?php
 
 require_once __DIR__ . '/../config.php';
+require_once __DIR__ . '/idempotency.php';
 
+/**
+ * Atomic fixed-window counter (BE-CORE-08).
+ *
+ * Increments the counter for $scope in the current window and returns TRUE when this request
+ * is over $max, i.e. the caller must reject it. The request is counted before any work is done.
+ * The upsert takes a row lock, so N parallel requests are serialized and at most $max of them
+ * pass per window, however many arrive at once.
+ *
+ * Requires CORE_SCHEMA.rate_limit_counter (see docs/migrations/v63_atomic_otp_rate_limit.md).
+ */
+function consumeRateLimit($conn, string $scope, int $max, int $window_minutes): bool {
+    $window_seconds = $window_minutes * 60;
+    $window_start   = intdiv(time(), $window_seconds) * $window_seconds;
+
+    $stmt = $conn->prepare(
+        "INSERT INTO " . CORE_SCHEMA . ".rate_limit_counter (scope_key, window_start, cnt)
+         VALUES (?, ?, 1)
+         ON DUPLICATE KEY UPDATE cnt = LAST_INSERT_ID(cnt + 1)"
+    );
+    $stmt->bind_param('si', $scope, $window_start);
+    $stmt->execute();
+    $is_new_row = $stmt->affected_rows === 1; // 1 = new row inserted, 2 = existing row incremented
+    $stmt->close();
+
+    // LAST_INSERT_ID(expr) in the upsert returns the post-increment value on this connection.
+    $count = $is_new_row ? 1 : (int)$conn->query('SELECT LAST_INSERT_ID()')->fetch_row()[0];
+
+    // Occasional cleanup of windows older than a day, so the table does not grow forever.
+    if (random_int(1, 100) === 1) {
+        $stmt = $conn->prepare("DELETE FROM " . CORE_SCHEMA . ".rate_limit_counter WHERE window_start < ?");
+        $cutoff = time() - 86400;
+        $stmt->bind_param('i', $cutoff);
+        $stmt->execute();
+        $stmt->close();
+    }
+
+    return $count > $max;
+}
+
+// LEGACY: check-then-act over the audit `log` table. Racy: the row is written only after the request
+// finishes, so parallel requests all pass. New code must use consumeRateLimit(). Still used by
+// login.php, send-otp.php, forgot-password.php and subscription/public.php (see BE-CORE-08 follow-up).
 function checkRateLimitByEmail($conn, string $email, string $action, int $max, int $window_minutes): bool {
     $pattern = $action . '%';
     $stmt    = $conn->prepare(
         "SELECT COUNT(*) AS cnt FROM " . CORE_SCHEMA . ".log
-         WHERE actor_username = ? AND module = 'auth' AND action LIKE ?
+         WHERE actor_username = ? AND module = 'auth' AND action LIKE ? AND app_id = ?
            AND occurred_at > DATE_SUB(NOW(), INTERVAL ? MINUTE)"
     );
     if (!$stmt) return false;
-    $stmt->bind_param('ssi', $email, $pattern, $window_minutes);
+    $app_id = APP_ID;
+    $stmt->bind_param('sssi', $email, $pattern, $app_id, $window_minutes);
     $stmt->execute();
     $row = $stmt->get_result()->fetch_assoc();
     $stmt->close();
@@ -21,47 +65,68 @@ function checkRateLimitByIP($conn, string $ip, string $action_prefix, int $max, 
     $pattern = $action_prefix . '%';
     $stmt    = $conn->prepare(
         "SELECT COUNT(*) AS cnt FROM " . CORE_SCHEMA . ".log
-         WHERE ip_address = ? AND module = 'auth' AND action LIKE ?
+         WHERE ip_address = ? AND module = 'auth' AND action LIKE ? AND app_id = ?
            AND occurred_at > DATE_SUB(NOW(), INTERVAL ? MINUTE)"
     );
     if (!$stmt) return false;
-    $stmt->bind_param('ssi', $ip, $pattern, $window_minutes);
+    $app_id = APP_ID;
+    $stmt->bind_param('sssi', $ip, $pattern, $app_id, $window_minutes);
     $stmt->execute();
     $row = $stmt->get_result()->fetch_assoc();
     $stmt->close();
     return (int)($row['cnt'] ?? 0) >= $max;
 }
 
-function checkRateLimitByUser($conn, string $user_id, string $endpoint, int $max, int $window_seconds): bool {
-    $cache_key = "rate:$user_id:$endpoint";
-    $stmt = $conn->prepare(
-        "SELECT COUNT(*) AS cnt FROM " . APP_SCHEMA . ".api_rate_limit
-         WHERE user_id = ? AND endpoint = ? AND created_at > DATE_SUB(NOW(), INTERVAL ? SECOND)"
-    );
-    if (!$stmt) return false;
-    $stmt->bind_param('ssi', $user_id, $endpoint, $window_seconds);
-    $stmt->execute();
-    $row = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    return (int)($row['cnt'] ?? 0) >= $max;
+// ── Per-user throttle for all authenticated API requests (BE-CORE-16 / BE-HLP-01) ─────────────
+
+const API_RATE_LIMIT_PER_MINUTE       = 300; // every authenticated request, per user
+const API_HEAVY_RATE_LIMIT_PER_MINUTE = 60;  // dashboard, analytics, search, reports, export: per user
+const IDEMPOTENCY_TTL_SECONDS         = 86400;
+
+// Modules whose queries scan a lot of ledger data. Matched on the module segment or an "export" segment.
+const API_HEAVY_MODULES = [
+    'dashboard', 'analytics', 'search',
+    'sales-report', 'ar-ap-report', 'profit-loss', 'balance-sheet',
+    'general-ledger', 'cash-book', 'cogs-report',
+];
+
+function isHeavyApiRoute(string $module, array $parts): bool {
+    return in_array($module, API_HEAVY_MODULES, true) || in_array('export', $parts, true);
 }
 
-function recordApiRequest($conn, string $user_id, string $endpoint): void {
-    $stmt = $conn->prepare(
-        "INSERT INTO " . APP_SCHEMA . ".api_rate_limit (id, user_id, endpoint, created_at)
-         VALUES (UUID(), ?, ?, NOW())"
-    );
-    if (!$stmt) return;
-    $stmt->bind_param('ss', $user_id, $endpoint);
-    $stmt->execute();
-    $stmt->close();
-}
-
-function enforceRateLimit($conn, string $user_id, string $endpoint, int $max, int $window_seconds): void {
-    if (checkRateLimitByUser($conn, $user_id, $endpoint, $max, $window_seconds)) {
-        jsonResponse(429, 'Rate limit exceeded. Please try again later.');
+/**
+ * Counts the request against the user's windows. Fails open on a counter error (logged), so a missing
+ * rate_limit_counter table cannot take the whole API down; the migration must still be applied.
+ */
+function enforceApiRateLimit($conn, string $user_id, bool $heavy): void {
+    $msg = 'Rate limit exceeded. Please try again later.';
+    try {
+        if (consumeRateLimit($conn, 'api:user:' . $user_id, API_RATE_LIMIT_PER_MINUTE, 1)) {
+            jsonResponse(429, $msg);
+        }
+        if ($heavy && consumeRateLimit($conn, 'api-heavy:user:' . $user_id, API_HEAVY_RATE_LIMIT_PER_MINUTE, 1)) {
+            jsonResponse(429, $msg);
+        }
+    } catch (Throwable $e) {
+        error_log('[rate_limit] counter unavailable, request allowed: ' . $e->getMessage());
     }
-    recordApiRequest($conn, $user_id, $endpoint);
+}
+
+/**
+ * Rejects a request whose body is not JSON. Only applies when there is a body, so body-less POST
+ * actions (e.g. logout) still work. $exempt is for routes that take multipart or signed payloads.
+ */
+function enforceJsonRequestBody(bool $exempt): void {
+    if ($exempt) return;
+    if (!in_array($_SERVER['REQUEST_METHOD'] ?? '', ['POST', 'PUT', 'PATCH'], true)) return;
+
+    $body = file_get_contents('php://input');
+    if ($body === false || $body === '') return;
+
+    $content_type = $_SERVER['CONTENT_TYPE'] ?? '';
+    if (!str_contains($content_type, 'application/json')) {
+        jsonResponse(415, 'Content-Type must be application/json');
+    }
 }
 
 function validateJsonContentType(): void {
@@ -74,31 +139,11 @@ function validateJsonContentType(): void {
     }
 }
 
-function checkIdempotencyKey($conn, string $user_id, string $key): ?array {
-    if ($key === '') return null;
-    $key_sql = mysqli_real_escape_string($conn, $key);
-    $result = mysqli_query($conn, "SELECT response_code, response_message, response_data FROM " . APP_SCHEMA . ".idempotency_key
-            WHERE idempotency_key = '$key_sql' AND user_id = '" . mysqli_real_escape_string($conn, $user_id) . "' LIMIT 1");
-    if ($result && mysqli_num_rows($result) > 0) {
-        $row = mysqli_fetch_assoc($result);
-        return [
-            'status_code' => (int)$row['response_code'],
-            'status_message' => $row['response_message'],
-            'data' => json_decode($row['response_data'], true) ?? [],
-        ];
-    }
-    return null;
-}
+function applyAuthedRequestGuards($conn, string $user_id): void {
+    static $applied = false;
+    if ($applied) return; // requireAuth() can run more than once in a request
+    $applied = true;
 
-function storeIdempotencyKey($conn, string $user_id, string $key, int $code, string $message, array $data): void {
-    if ($key === '') return;
-    $key_sql     = mysqli_real_escape_string($conn, $key);
-    $user_sql    = mysqli_real_escape_string($conn, $user_id);
-    $msg_sql     = mysqli_real_escape_string($conn, $message);
-    $data_sql    = mysqli_real_escape_string($conn, json_encode($data, JSON_UNESCAPED_UNICODE));
-    $now         = date('Y-m-d H:i:s');
-
-    mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".idempotency_key
-            (idempotency_key, user_id, response_code, response_message, response_data, created_at)
-            VALUES ('$key_sql', '$user_sql', $code, '$msg_sql', '$data_sql', '$now')");
+    enforceApiRateLimit($conn, $user_id, !empty($GLOBALS['_api_heavy']));
+    beginIdempotentRequest($conn, $user_id);
 }

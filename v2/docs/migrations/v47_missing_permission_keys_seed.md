@@ -56,6 +56,7 @@ INSERT INTO app_role_permission (app_role_id, permission_id)
 SELECT @bo_role, p.permission_id
 FROM app_permission p
 WHERE p.app_id = @app_id
+  AND p.permission_key NOT LIKE 'platform.%'  -- BE-MST-01: platform.* keys are never granted to tenant roles
   AND NOT EXISTS (SELECT 1 FROM app_role_permission rp WHERE rp.app_role_id = @bo_role AND rp.permission_id = p.permission_id);
 
 DROP TEMPORARY TABLE tmp_new_perm;

@@ -3,11 +3,13 @@
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/finance_payment.php';
 
 function getAllSuppliers($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -21,10 +23,10 @@ function getAllSuppliers($conn, $company_id, $params) {
     }
 
     $outstanding_join = "LEFT JOIN (
-            SELECT supplier_id, SUM(due_amount - COALESCE(paid_amount, 0)) AS outstanding_amount
-            FROM " . APP_SCHEMA . ".finance_payment
-            WHERE company_id = '$company_id' AND supplier_id IS NOT NULL AND deleted_at IS NULL
-            GROUP BY supplier_id
+            SELECT party_id AS supplier_id, SUM(outstanding) AS outstanding_amount
+            FROM (" . financeInvoiceBalanceSql('supplier_id', $company_id) . ") b
+            WHERE b.outstanding > 0
+            GROUP BY party_id
         ) fpo ON fpo.supplier_id = s.id";
 
     $from = APP_SCHEMA . ".supplier s
@@ -139,11 +141,8 @@ function createSupplier($conn, $input, $username, $company_id) {
             (id, company_id, supplier_name, supplier_origin_id, supplier_address, supplier_phone, supplier_pic_name, supplier_pic_contact, supplier_currency_id, supplier_term_id, supplier_bank_information, npwp, tax_invoice_name, tax_invoice_address, created_by, created_at)
             VALUES ('$supplier_id', '$company_id', '$supplier_name', '$supplier_origin_id', $supplier_address_sql, $supplier_phone_sql, $supplier_pic_name_sql, $supplier_pic_contact_sql, $supplier_currency_id_sql, $supplier_term_id_sql, $supplier_bank_information_sql, $npwp_sql, $tax_invoice_name_sql, $tax_invoice_address_sql, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Supplier created successfully', ['supplier_id' => $supplier_id]);
-    } else {
-        jsonResponse(500, 'Failed to create supplier', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Supplier created successfully', ['supplier_id' => $supplier_id]);
 }
 
 function getDetailSupplier($conn, $supplier_id, $company_id) {
@@ -290,11 +289,8 @@ function updateSupplier($conn, $supplier_id, $input, $username, $company_id) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".supplier SET " . implode(', ', $updates) . " WHERE id = '$supplier_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Supplier updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update supplier', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".supplier SET " . implode(', ', $updates) . " WHERE id = '$supplier_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Supplier updated successfully');
 }
 
 function deleteSupplier($conn, $supplier_id, $username, $company_id) {
@@ -308,19 +304,17 @@ function deleteSupplier($conn, $supplier_id, $username, $company_id) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".supplier SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$supplier_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Supplier deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete supplier', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".supplier SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$supplier_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Supplier deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.supplier.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -328,7 +322,7 @@ if (!$company_id) {
     exit;
 }
 
-$supplier_id = !empty($action) ? $action : null;
+$supplier_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();

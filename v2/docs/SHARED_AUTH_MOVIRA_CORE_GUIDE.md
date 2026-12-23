@@ -106,8 +106,9 @@ payload to return.
 ### 4.1 Register — two-step, OTP-gated
 
 **Step A — `POST send-otp`** — `{ email, phone_number }`. Rejects if the
-email already has an `app_user` row for your `app_id` (`409 REG_003`).
-Generates a 6-digit OTP, `purpose = 'register'`, 10-minute expiry, and sends
+email already has an `app_user` row for your `app_id`: it sends no code and
+answers the same `200` as a success (BE-CORE-22), and emails the account owner.
+Otherwise it generates a 6-digit OTP, `purpose = 'register'`, 10-minute expiry, and sends
 it via WhatsApp (see [`WHATSAPP_WAHA_GUIDE.md`](WHATSAPP_WAHA_GUIDE.md)).
 WhatsApp delivery failure is logged but never fails the request — the OTP
 still exists and is still valid. Invalidates any prior unused `register` OTP
@@ -119,7 +120,7 @@ language? }`.
 
 - `company_code` must match an **active** company under your `app_id`
   (case-insensitive) — `404 REG_001` if not found, `422 REG_002` if inactive.
-- Email must not already exist for your `app_id` — `409 REG_003`.
+- Email must not already exist for your `app_id`. If it does, the answer is `400 REG_004`, the same as a wrong OTP (BE-CORE-22).
 - OTP must match, be unused, unexpired, `purpose = 'register'`, and have
   `attempt_count < 5` — wrong code increments `attempt_count` and returns
   `400 REG_004`; 5+ attempts returns `429 REG_005` without checking the code.
@@ -196,7 +197,8 @@ substring.
 
 ### 5.2 IDs
 
-`user_id` = `'usr_' . uniqid()`, `otp_id` = `'otp_' . uniqid()`. Company/role
+`user_id` = `'usr_' . bin2hex(random_bytes(10))`, `otp_id` = `'otp_' . bin2hex(random_bytes(10))`
+(not `uniqid()`: it is predictable and can collide across parallel PHP-FPM workers). Company/role
 IDs follow whatever convention was used when the core schema was seeded —
 don't invent a new prefix scheme for rows in shared tables.
 

@@ -2,15 +2,25 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/sql_numeric.php';
+require_once __DIR__ . '/../../helpers/accounting_period.php';
+require_once __DIR__ . '/../../helpers/general_journal.php';
+require_once __DIR__ . '/../../helpers/manual_journal_rules.php';
 
-// Read-only: entries here are only ever system-generated (sales/purchase invoice
-// approval, finance payment settlement — see v2/helpers/general_journal.php).
-// No create/update/delete/approve — nothing today hand-keys a journal entry.
+// Jurnal yang dihasilkan sistem (approval faktur, pelunasan, pembalikan) tidak bisa diedit di sini.
+// BE-TRX-21: jurnal manual dibuat lewat usulan (general_journal_request). Usulan tidak masuk buku besar
+// sampai di-approve oleh user lain (maker-checker), sehingga laporan tidak melihat draft.
+//   POST  /general-journal/manual                      -> buat usulan (general_journal.request)
+//   GET   /general-journal/requests                    -> daftar usulan (general_journal.view)
+//   GET   /general-journal/requests/{id}               -> detail usulan (general_journal.view)
+//   PATCH /general-journal/requests/{id}/approve       -> approve & posting (general_journal.approve_manual)
+//   PATCH /general-journal/requests/{id}/reject        -> tolak, wajib reason (general_journal.approve_manual)
 
 function getAllGeneralJournalEntries($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     $where = "gj.company_id = '$company_id' AND gj.deleted_at IS NULL";
     if (isset($params['source_module']) && trim($params['source_module']) !== '') {
@@ -76,31 +86,247 @@ function getDetailGeneralJournalEntry($conn, $general_journal_id, $company_id) {
     jsonResponse(200, 'General journal entry found', $general_journal);
 }
 
+// ── Usulan jurnal manual (BE-TRX-21) ─────────────────────────────────────────
+
+/** Map account_code_id => account_type untuk akun milik company yang aktif. */
+function loadAccountTypesForJournal($conn, string $company_id, array $account_ids): array {
+    $account_ids = array_values(array_unique($account_ids));
+    if (empty($account_ids)) {
+        return [];
+    }
+    $placeholders = implode(',', array_fill(0, count($account_ids), '?'));
+    $rows = dbAll($conn, "SELECT id, account_type FROM " . APP_SCHEMA . ".account_code
+        WHERE id IN ($placeholders) AND company_id = ? AND deleted_at IS NULL",
+        [...$account_ids, $company_id]);
+    $map = [];
+    foreach ($rows as $row) {
+        $map[$row['id']] = $row['account_type'];
+    }
+    return $map;
+}
+
+function createManualJournalRequest($conn, $input, string $username, string $company_id): void {
+    $memo = trim((string)($input['memo'] ?? ''));
+    if ($memo === '') {
+        jsonResponse(400, 'memo wajib diisi');
+        return;
+    }
+    if (!isset($input['transaction_date'])) {
+        jsonResponse(400, 'transaction_date wajib diisi');
+        return;
+    }
+    $date = sqlDate($input['transaction_date'], 'transaction_date');
+    // Draft pun tidak boleh dibuat dengan tanggal di periode tertutup.
+    assertAccountingPeriodOpen($conn, $company_id, $date);
+
+    $lines = normalizeManualJournalLines(is_array($input['lines'] ?? null) ? $input['lines'] : []);
+    $types = loadAccountTypesForJournal($conn, $company_id, array_column($lines, 'account_code_id'));
+    buildPostableManualJournalLines($lines, $types); // memastikan semua akun ada
+
+    $id  = generateUUID();
+    $now = date('Y-m-d H:i:s');
+    dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".general_journal_request
+            (id, company_id, transaction_date, memo, lines, status, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, 'submitted', ?, ?)",
+            [$id, $company_id, $date, $memo, json_encode($lines, JSON_UNESCAPED_UNICODE), $username, $now]);
+
+    jsonResponse(201, 'Manual journal request submitted', ['id' => $id, 'status' => 'submitted']);
+}
+
+function getManualJournalRequests($conn, string $company_id, array $params): void {
+    $page   = max(1, (int)($params['page'] ?? 1));
+    $limit  = min(50, max(1, (int)($params['limit'] ?? 15)));
+    $offset = ($page - 1) * $limit;
+
+    $where  = "r.company_id = ? AND r.deleted_at IS NULL";
+    $bind   = [$company_id];
+    if (isset($params['status']) && in_array($params['status'], ['submitted', 'posted', 'rejected'], true)) {
+        $where .= " AND r.status = ?";
+        $bind[] = $params['status'];
+    }
+
+    $total = dbOne($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".general_journal_request r WHERE $where", $bind);
+    $rows  = dbAll($conn, "SELECT r.id, r.transaction_date, r.memo, r.status, r.created_by, r.created_at,
+            r.approved_by, r.approved_at, r.reject_reason, r.general_journal_id
+        FROM " . APP_SCHEMA . ".general_journal_request r WHERE $where
+        ORDER BY r.created_at DESC LIMIT $limit OFFSET $offset", $bind);
+
+    jsonResponse(200, 'Manual journal requests found', [
+        'data'       => $rows,
+        'pagination' => [
+            'total'       => (int)($total['total'] ?? 0),
+            'page'        => $page,
+            'limit'       => $limit,
+            'total_pages' => (int)ceil(((int)($total['total'] ?? 0)) / $limit),
+        ],
+    ]);
+}
+
+function getManualJournalRequest($conn, string $request_id, string $company_id): void {
+    $row = dbOne($conn, "SELECT * FROM " . APP_SCHEMA . ".general_journal_request
+        WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$request_id, $company_id]);
+    if (!$row) {
+        jsonResponse(404, 'Manual journal request not found');
+        return;
+    }
+    $lines = json_decode((string)$row['lines'], true) ?: [];
+    // Tampilkan kode dan nama akun, bukan hanya id (BE-TRX-21).
+    $names = [];
+    foreach (dbAll($conn, "SELECT id, account_code, account_code_name FROM " . APP_SCHEMA . ".account_code
+        WHERE company_id = ? AND deleted_at IS NULL", [$company_id]) as $a) {
+        $names[$a['id']] = $a;
+    }
+    foreach ($lines as &$line) {
+        $a = $names[$line['account_code_id']] ?? null;
+        $line['account_code']      = $a['account_code'] ?? null;
+        $line['account_code_name'] = $a['account_code_name'] ?? null;
+    }
+    unset($line);
+    $row['lines'] = $lines;
+    jsonResponse(200, 'Manual journal request found', $row);
+}
+
+function approveManualJournalRequest($conn, string $request_id, string $username, string $company_id): void {
+    $general_journal_id = null;
+
+    txBegin($conn);
+    try {
+        $req = dbOne($conn, "SELECT * FROM " . APP_SCHEMA . ".general_journal_request
+            WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1 FOR UPDATE", [$request_id, $company_id]);
+        if (!$req) {
+            throw new BusinessRuleException('Manual journal request not found', 404);
+        }
+        if ($req['status'] !== 'submitted') {
+            throw new BusinessRuleException("Usulan jurnal sudah {$req['status']}", 409);
+        }
+        if ((string)$req['created_by'] === $username) {
+            throw new BusinessRuleException('Usulan jurnal tidak boleh di-approve oleh pembuatnya sendiri', 403);
+        }
+
+        $lines      = normalizeManualJournalLines(json_decode((string)$req['lines'], true) ?: []);
+        $types      = loadAccountTypesForJournal($conn, $company_id, array_column($lines, 'account_code_id'));
+        $postable   = buildPostableManualJournalLines($lines, $types);
+
+        $general_journal_id = postGeneralJournalEntry($conn, $company_id, $req['transaction_date'], $req['memo'],
+            'manual_journal', $request_id, $postable, $username);
+
+        $now = date('Y-m-d H:i:s');
+        dbExec($conn, "UPDATE " . APP_SCHEMA . ".general_journal_request
+            SET status = 'posted', general_journal_id = ?, approved_by = ?, approved_at = ?, updated_by = ?, updated_at = ?
+            WHERE id = ? AND company_id = ?",
+            [$general_journal_id, $username, $now, $username, $now, $request_id, $company_id]);
+
+        txCommit($conn);
+    } catch (Throwable $e) {
+        txRollback($conn);
+        throw $e;
+    }
+
+    jsonResponse(200, 'Manual journal approved and posted', ['general_journal_id' => $general_journal_id]);
+}
+
+function rejectManualJournalRequest($conn, string $request_id, array $input, string $username, string $company_id): void {
+    $reason = trim((string)($input['reason'] ?? ''));
+    if ($reason === '') {
+        jsonResponse(400, 'reason wajib diisi untuk menolak usulan jurnal');
+        return;
+    }
+
+    txBegin($conn);
+    try {
+        $req = dbOne($conn, "SELECT status FROM " . APP_SCHEMA . ".general_journal_request
+            WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1 FOR UPDATE", [$request_id, $company_id]);
+        if (!$req) {
+            throw new BusinessRuleException('Manual journal request not found', 404);
+        }
+        if ($req['status'] !== 'submitted') {
+            throw new BusinessRuleException("Usulan jurnal sudah {$req['status']}", 409);
+        }
+
+        $now = date('Y-m-d H:i:s');
+        dbExec($conn, "UPDATE " . APP_SCHEMA . ".general_journal_request
+            SET status = 'rejected', reject_reason = ?, approved_by = ?, approved_at = ?, updated_by = ?, updated_at = ?
+            WHERE id = ? AND company_id = ?",
+            [$reason, $username, $now, $username, $now, $request_id, $company_id]);
+
+        txCommit($conn);
+    } catch (Throwable $e) {
+        txRollback($conn);
+        throw $e;
+    }
+
+    jsonResponse(200, 'Manual journal request rejected', ['id' => $request_id, 'status' => 'rejected']);
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
-$authUser   = requireAuth();
-$method     = $_SERVER['REQUEST_METHOD'];
-$company_id = $authUser['company_id'] ?? null;
+$authUser    = requireAuth();
+$method      = $_SERVER['REQUEST_METHOD'];
+$company_id  = $authUser['company_id'] ?? null;
+$app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
     exit;
 }
-if ($method !== 'GET') {
-    methodNotAllowed(['GET']);
-    exit;
-}
 
-$general_journal_id = !empty($action) ? $action : null;
+$route = route_action();
 
 try {
-    $conn = getConn();
+    $conn       = getConn();
+    $username   = (string)currentActorId($authUser);
     $company_id = mysqli_real_escape_string($conn, $company_id);
 
-    if ($general_journal_id) {
-        getDetailGeneralJournalEntry($conn, $general_journal_id, $company_id);
+    if ($route === 'manual') {
+        if ($method !== 'POST') { methodNotAllowed(['POST']); exit; }
+        if (!userHasPermission($conn, $app_role_id, 'general_journal.request')) {
+            jsonResponse(403, 'You do not have permission to request manual journal entries');
+            exit;
+        }
+        createManualJournalRequest($conn, input(), $username, $company_id);
+
+    } elseif ($route === 'requests') {
+        $request_id = route_param(4);
+        $sub_action = route_param(5);
+
+        if ($method !== 'GET' && !($request_id !== '' && in_array($sub_action, ['approve', 'reject'], true))) {
+            methodNotAllowed(['GET']); exit;
+        }
+        if ($request_id !== '' && in_array($sub_action, ['approve', 'reject'], true)) {
+            if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); exit; }
+            if (!userHasPermission($conn, $app_role_id, 'general_journal.approve_manual')) {
+                jsonResponse(403, 'You do not have permission to approve manual journal entries');
+                exit;
+            }
+            if ($sub_action === 'approve') {
+                approveManualJournalRequest($conn, $request_id, $username, $company_id);
+            } else {
+                rejectManualJournalRequest($conn, $request_id, input(), $username, $company_id);
+            }
+        } else {
+            if (!userHasPermission($conn, $app_role_id, 'general_journal.view')) {
+                jsonResponse(403, 'You do not have permission to view the general journal');
+                exit;
+            }
+            if ($request_id !== '') {
+                getManualJournalRequest($conn, $request_id, $company_id);
+            } else {
+                getManualJournalRequests($conn, $company_id, $_GET);
+            }
+        }
+
     } else {
-        getAllGeneralJournalEntries($conn, $company_id, $_GET);
+        // BE-TRX-03: the General Journal exposes every posting of the company.
+        if ($method !== 'GET') { methodNotAllowed(['GET']); exit; }
+        if (!userHasPermission($conn, $app_role_id, 'general_journal.view')) {
+            jsonResponse(403, 'You do not have permission to view the general journal');
+            exit;
+        }
+        if ($route !== '') {
+            getDetailGeneralJournalEntry($conn, $route, $company_id);
+        } else {
+            getAllGeneralJournalEntries($conn, $company_id, $_GET);
+        }
     }
 } catch (Exception $e) {
     handleModuleException($e);

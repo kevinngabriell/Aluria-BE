@@ -2,9 +2,15 @@
 
 require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../connection/db.php';
+require_once __DIR__ . '/../helpers/rate_limit.php';
+require_once __DIR__ . '/../helpers/auth_log.php';
+require_once __DIR__ . '/../helpers/otp.php';
+require_once __DIR__ . '/../helpers/account_security.php';
+require_once __DIR__ . '/../helpers/whatsapp.php';
+require_once __DIR__ . '/../helpers/db.php';
 
 function getMyProfile($conn, $app_user_id, $company_id) {
-    $result = mysqli_query($conn, "SELECT
+    $row = dbOne($conn, "SELECT
             u.user_id AS app_user_id, u.first_name, u.last_name, u.email, u.phone_number,
             u.position_id, p.position_name, u.account_status,
             ep.id AS employee_profile_id, ep.gender, ep.birth_date, ep.address,
@@ -16,109 +22,150 @@ function getMyProfile($conn, $app_user_id, $company_id) {
         LEFT JOIN " . CORE_SCHEMA . ".app_position p ON p.position_id = u.position_id
         LEFT JOIN " . APP_SCHEMA . ".employee_profile ep ON u.user_id COLLATE utf8mb4_general_ci = ep.app_user_id AND ep.deleted_at IS NULL
         LEFT JOIN " . CORE_SCHEMA . ".app_user su ON su.user_id COLLATE utf8mb4_general_ci = ep.supervisor_id
-        WHERE u.user_id = '$app_user_id' AND u.company_id = '$company_id'
-        LIMIT 1");
+        WHERE u.user_id = ? AND u.company_id = ?
+        LIMIT 1", [$app_user_id, $company_id]);
 
-    if (!$result || mysqli_num_rows($result) === 0) {
+    if (!$row) {
         jsonResponse(404, 'Profile not found');
         return;
     }
 
-    $row = mysqli_fetch_assoc($result);
     $row['is_active']        = $row['account_status'] === 'verified';
     $row['supervisor_name']  = $row['supervisor_id'] ? $row['supervisor_name'] : null;
 
     jsonResponse(200, 'Profile found', $row);
 }
 
+// Nilai disimpan sebagai data mentah (bukan potongan SQL) dan di-bind lewat dbExec().
+// Validasi regex di bawah sudah membatasi karakter, jadi escape tidak diperlukan (BE-CORE-25).
 function updateMyProfile($conn, $app_user_id, $input, $username, $company_id) {
-    $check = mysqli_query($conn, "SELECT 1 FROM " . CORE_SCHEMA . ".app_user WHERE user_id = '$app_user_id' AND company_id = '$company_id' LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
+    $user_row = dbOne($conn, "SELECT email, phone_number, password FROM " . CORE_SCHEMA . ".app_user WHERE user_id = ? AND company_id = ? LIMIT 1", [$app_user_id, $company_id]);
+    if (!$user_row) {
         jsonResponse(404, 'Profile not found');
         return;
     }
 
-    $app_user_updates = [];
+    $app_user_updates = []; // kolom app_user => nilai
 
     if (isset($input['first_name'])) {
-        $val = trim(mysqli_real_escape_string($conn, $input['first_name']));
+        $val = trim((string)$input['first_name']);
         if (!preg_match('/^[a-zA-Z\s\-]{2,100}$/', $val)) {
             jsonResponse(400, 'first_name must be 2-100 characters and contain letters, spaces, or hyphens only');
             return;
         }
-        $app_user_updates[] = "first_name = '$val'";
+        $app_user_updates['first_name'] = $val;
     }
     if (isset($input['last_name'])) {
-        $val = trim(mysqli_real_escape_string($conn, $input['last_name']));
+        $val = trim((string)$input['last_name']);
         if (!preg_match('/^[a-zA-Z\s\-]{2,100}$/', $val)) {
             jsonResponse(400, 'last_name must be 2-100 characters and contain letters, spaces, or hyphens only');
             return;
         }
-        $app_user_updates[] = "last_name = '$val'";
+        $app_user_updates['last_name'] = $val;
     }
+    // phone_number is the only channel for password reset, so changing it is guarded:
+    // the current password and a code sent to the NEW number are required (checked below).
+    $phone_provided = false;
+    $phone_change   = null; // set only when the number really changes
     if (isset($input['phone_number'])) {
-        $val = trim(mysqli_real_escape_string($conn, $input['phone_number']));
+        $phone_provided = true;
+        $val = trim((string)$input['phone_number']);
         if (!preg_match('/^(\+62|08)[0-9]{8,13}$/', $val)) {
             jsonResponse(400, 'phone_number must be a valid Indonesian number starting with 08 or +62');
             return;
         }
-        $app_user_updates[] = "phone_number = '$val'";
+        if (isPhoneChanged($user_row['phone_number'], $val)) {
+            $phone_change                      = ['normalized' => normalizeIndonesianPhone($val)];
+            $app_user_updates['phone_number']  = $val;
+        }
     }
 
-    $profile_fields = [];
+    $profile_fields = []; // kolom employee_profile => nilai (null = NULL di DB)
 
     if (isset($input['gender'])) {
         $val = trim((string)$input['gender']);
         if ($val === '') {
-            $profile_fields['gender'] = 'NULL';
+            $profile_fields['gender'] = null;
         } elseif (!in_array($val, ['male', 'female'], true)) {
             jsonResponse(400, 'gender must be male or female');
             return;
         } else {
-            $profile_fields['gender'] = "'$val'";
+            $profile_fields['gender'] = $val;
         }
     }
     if (isset($input['birth_date'])) {
         $val = trim((string)$input['birth_date']);
         if ($val === '') {
-            $profile_fields['birth_date'] = 'NULL';
+            $profile_fields['birth_date'] = null;
         } elseif (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $val)) {
             jsonResponse(400, 'birth_date must be YYYY-MM-DD format');
             return;
         } else {
-            $profile_fields['birth_date'] = "'$val'";
+            $profile_fields['birth_date'] = $val;
         }
     }
     if (isset($input['address'])) {
-        $val = trim(mysqli_real_escape_string($conn, (string)$input['address']));
-        $profile_fields['address'] = $val !== '' ? "'$val'" : 'NULL';
+        $val = trim((string)$input['address']);
+        $profile_fields['address'] = $val !== '' ? $val : null;
     }
     if (isset($input['emergency_contact_name'])) {
-        $val = trim(mysqli_real_escape_string($conn, (string)$input['emergency_contact_name']));
+        $val = trim((string)$input['emergency_contact_name']);
         if ($val === '') {
-            $profile_fields['emergency_contact_name'] = 'NULL';
+            $profile_fields['emergency_contact_name'] = null;
         } elseif (!preg_match('/^[a-zA-Z\s\-]{2,200}$/', $val)) {
             jsonResponse(400, 'emergency_contact_name must be 2-200 characters and contain letters, spaces, or hyphens only');
             return;
         } else {
-            $profile_fields['emergency_contact_name'] = "'$val'";
+            $profile_fields['emergency_contact_name'] = $val;
         }
     }
     if (isset($input['emergency_contact_phone'])) {
-        $val = trim(mysqli_real_escape_string($conn, (string)$input['emergency_contact_phone']));
+        $val = trim((string)$input['emergency_contact_phone']);
         if ($val === '') {
-            $profile_fields['emergency_contact_phone'] = 'NULL';
+            $profile_fields['emergency_contact_phone'] = null;
         } elseif (!preg_match('/^(\+62|08)[0-9]{8,13}$/', $val)) {
             jsonResponse(400, 'emergency_contact_phone must be a valid Indonesian number starting with 08 or +62');
             return;
         } else {
-            $profile_fields['emergency_contact_phone'] = "'$val'";
+            $profile_fields['emergency_contact_phone'] = $val;
         }
     }
 
-    if (empty($app_user_updates) && empty($profile_fields)) {
+    if (empty($app_user_updates) && empty($profile_fields) && !$phone_provided) {
         jsonResponse(400, 'No fields provided for update');
         return;
+    }
+
+    $phone_otp_id = null;
+    if ($phone_change !== null) {
+        $email = (string)$user_row['email'];
+        if (checkRateLimitByEmail($conn, $email, 'profile_phone_change_failed', 5, 15)) {
+            jsonResponse(429, 'Too many failed attempts. Please try again in 15 minutes.');
+            return;
+        }
+
+        $current_password = is_string($input['current_password'] ?? null) ? $input['current_password'] : '';
+        if ($current_password === '') {
+            jsonResponse(400, 'current_password is required to change phone_number');
+            return;
+        }
+        if (!password_verify($current_password, (string)$user_row['password'])) {
+            writeAuthLog($conn, 'profile_phone_change_failed', $app_user_id, $email);
+            jsonResponse(400, 'Current password is incorrect');
+            return;
+        }
+
+        $phone_otp_code = is_string($input['phone_otp_code'] ?? null) ? trim($input['phone_otp_code']) : '';
+        if (!preg_match('/^[0-9]{6}$/', $phone_otp_code)) {
+            jsonResponse(400, 'phone_otp_code is required to change phone_number (request it via POST /profile/phone-otp)');
+            return;
+        }
+        $phone_otp_id = verifyOtp($conn, $phone_change['normalized'], 'change_phone', $phone_otp_code);
+        if ($phone_otp_id === null) {
+            writeAuthLog($conn, 'profile_phone_change_failed', $app_user_id, $email);
+            jsonResponse(400, 'Invalid or expired verification code.');
+            return;
+        }
     }
 
     $now = date('Y-m-d H:i:s');
@@ -127,28 +174,47 @@ function updateMyProfile($conn, $app_user_id, $input, $username, $company_id) {
 
     try {
         if (!empty($app_user_updates)) {
-            $app_user_updates[] = "updated_by = '$username'";
-            $app_user_updates[] = "updated_at = '$now'";
-            mysqli_query($conn, "UPDATE " . CORE_SCHEMA . ".app_user SET " . implode(', ', $app_user_updates) . " WHERE user_id = '$app_user_id' AND company_id = '$company_id'");
+            // Nama kolom berasal dari kode di atas (bukan input user), nilai lewat bind.
+            $set_parts = [];
+            $params    = [];
+            foreach ($app_user_updates as $col => $val) {
+                $set_parts[] = "$col = ?";
+                $params[]    = $val;
+            }
+            $set_parts[] = "updated_by = ?";
+            $set_parts[] = "updated_at = ?";
+            array_push($params, $username, $now, $app_user_id, $company_id);
+            dbExec($conn, "UPDATE " . CORE_SCHEMA . ".app_user SET " . implode(', ', $set_parts) . " WHERE user_id = ? AND company_id = ?", $params);
+        }
+
+        if ($phone_otp_id !== null) {
+            // markOtpUsed() is the atomic version in helpers/otp_guard.php: FALSE means a parallel
+            // request already used this code, so the whole update rolls back.
+            if (!markOtpUsed($conn, $phone_otp_id, $now)) {
+                throw new OtpUnavailableException('phone verification code already used');
+            }
         }
 
         if (!empty($profile_fields)) {
-            $profile_check = mysqli_query($conn, "SELECT id FROM " . APP_SCHEMA . ".employee_profile WHERE app_user_id = '$app_user_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-            $profile_row   = $profile_check ? mysqli_fetch_assoc($profile_check) : null;
+            $profile_row = dbOne($conn, "SELECT id FROM " . APP_SCHEMA . ".employee_profile WHERE app_user_id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$app_user_id, $company_id]);
 
             if ($profile_row) {
-                $updates = [];
+                $set_parts = [];
+                $params    = [];
                 foreach ($profile_fields as $col => $val) {
-                    $updates[] = "$col = $val";
+                    $set_parts[] = "$col = ?";
+                    $params[]    = $val;
                 }
-                $updates[] = "updated_by = '$username'";
-                $updates[] = "updated_at = '$now'";
-                mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".employee_profile SET " . implode(', ', $updates) . " WHERE id = '" . $profile_row['id'] . "'");
+                $set_parts[] = "updated_by = ?";
+                $set_parts[] = "updated_at = ?";
+                array_push($params, $username, $now, $profile_row['id']);
+                dbExec($conn, "UPDATE " . APP_SCHEMA . ".employee_profile SET " . implode(', ', $set_parts) . " WHERE id = ?", $params);
             } else {
                 $employee_profile_id = generateUUID();
                 $columns = array_merge(['id', 'company_id', 'app_user_id'], array_keys($profile_fields), ['created_by', 'created_at']);
-                $values  = array_merge(["'$employee_profile_id'", "'$company_id'", "'$app_user_id'"], array_values($profile_fields), ["'$username'", "'$now'"]);
-                mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".employee_profile (" . implode(', ', $columns) . ") VALUES (" . implode(', ', $values) . ")");
+                $params  = array_merge([$employee_profile_id, $company_id, $app_user_id], array_values($profile_fields), [$username, $now]);
+                $placeholders = implode(', ', array_fill(0, count($columns), '?'));
+                dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".employee_profile (" . implode(', ', $columns) . ") VALUES ($placeholders)", $params);
             }
         }
 
@@ -159,7 +225,77 @@ function updateMyProfile($conn, $app_user_id, $input, $username, $company_id) {
         return;
     }
 
+    if ($phone_change !== null) {
+        // Notify the old number so the real owner notices an unexpected change.
+        sendSecurityNotice(
+            $user_row['phone_number'] ?? null,
+            "The phone number on your Aluria account was changed. If this wasn't you, contact your company administrator immediately."
+        );
+        writeAuthLog($conn, 'profile_phone_changed', $app_user_id, (string)$user_row['email']);
+    }
+
     jsonResponse(200, 'Profile updated successfully');
+}
+
+// POST /profile/phone-otp — step 1 of a phone change. Proves the caller knows the password
+// and that the new number is reachable (the code goes to the NEW number only).
+function requestPhoneChangeOtp($conn, $app_user_id, $input, $company_id) {
+    $user_row = dbOne($conn, "SELECT email, phone_number, password FROM " . CORE_SCHEMA . ".app_user WHERE user_id = ? AND company_id = ? LIMIT 1", [$app_user_id, $company_id]);
+    if (!$user_row) {
+        jsonResponse(404, 'Profile not found');
+        return;
+    }
+
+    $email = (string)$user_row['email'];
+    if (checkRateLimitByEmail($conn, $email, 'profile_phone_otp_requested', 5, 60)) {
+        jsonResponse(429, 'Too many verification codes requested. Please try again later.');
+        return;
+    }
+    if (checkRateLimitByEmail($conn, $email, 'profile_phone_change_failed', 5, 15)) {
+        jsonResponse(429, 'Too many failed attempts. Please try again in 15 minutes.');
+        return;
+    }
+
+    $raw_phone = is_string($input['phone_number'] ?? null) ? trim($input['phone_number']) : '';
+    if (!preg_match('/^(\+62|08)[0-9]{8,13}$/', $raw_phone)) {
+        jsonResponse(400, 'phone_number must be a valid Indonesian number starting with 08 or +62');
+        return;
+    }
+    if (!isPhoneChanged($user_row['phone_number'], $raw_phone)) {
+        jsonResponse(400, 'phone_number is already the number on this account');
+        return;
+    }
+
+    $current_password = is_string($input['current_password'] ?? null) ? $input['current_password'] : '';
+    if ($current_password === '') {
+        jsonResponse(400, 'current_password is required to change phone_number');
+        return;
+    }
+    if (!password_verify($current_password, (string)$user_row['password'])) {
+        writeAuthLog($conn, 'profile_phone_change_failed', $app_user_id, $email);
+        jsonResponse(400, 'Current password is incorrect');
+        return;
+    }
+
+    $normalized = normalizeIndonesianPhone($raw_phone);
+    $otp_code   = issueOtp($conn, $normalized, 'change_phone', getUserIP());
+
+    // Dev default OTP (see helpers/otp.php): nothing to deliver.
+    if (devDefaultOtp() === null) {
+        $wa_result = sendWhatsAppText(
+            buildWhatsAppChatId($normalized),
+            "Your Aluria phone number change code is: {$otp_code}\n\nThis code expires in 10 minutes. If you didn't request this, you can ignore this message."
+        );
+        if (!($wa_result['success'] ?? false)) {
+            error_log('Phone-change OTP WhatsApp send failed for user ' . $app_user_id . ': ' . json_encode($wa_result));
+            jsonResponse(502, 'Could not send the verification code to the new phone number. Please try again.');
+            return;
+        }
+    }
+
+    writeAuthLog($conn, 'profile_phone_otp_requested', $app_user_id, (string)$user_row['email']);
+
+    jsonResponse(200, 'Verification code sent to the new phone number.');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -168,7 +304,7 @@ $authUser    = requireAuth();
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
 $app_user_id = $authUser['user_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = (string)(currentActorId($authUser));
 
 if (!$company_id || !$app_user_id) {
     jsonResponse(400, 'company_id is required');
@@ -177,8 +313,7 @@ if (!$company_id || !$app_user_id) {
 
 try {
     $conn = getConn();
-    $company_id = mysqli_real_escape_string($conn, $company_id);
-    $username = mysqli_real_escape_string($conn, $username);
+    // company_id dan username tidak di-escape di sini: keduanya dikirim sebagai parameter bind (BE-CORE-25).
 
     switch ($method) {
         case 'GET':
@@ -189,8 +324,15 @@ try {
             $input = json_decode(file_get_contents('php://input'), true) ?? [];
             updateMyProfile($conn, $app_user_id, $input, $username, $company_id);
             break;
+        case 'POST':
+            if (route_action() !== 'phone-otp') {
+                methodNotAllowed(['GET', 'PUT', 'PATCH']);
+            }
+            $input = json_decode(file_get_contents('php://input'), true) ?? [];
+            requestPhoneChangeOtp($conn, $app_user_id, $input, $company_id);
+            break;
         default:
-            methodNotAllowed(['GET', 'PUT', 'PATCH']);
+            methodNotAllowed(['GET', 'PUT', 'PATCH', 'POST']);
     }
 
 } catch (Exception $e) {

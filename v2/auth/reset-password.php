@@ -2,12 +2,12 @@
 require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../helpers/auth_response.php';
 require_once __DIR__ . '/../helpers/rate_limit.php';
+require_once __DIR__ . '/../helpers/otp_guard.php';
 require_once __DIR__ . '/../helpers/password_policy.php';
 require_once __DIR__ . '/../helpers/auth_log.php';
+require_once __DIR__ . '/../helpers/whatsapp.php';
+require_once __DIR__ . '/../helpers/account_security.php';
 
-header('X-Content-Type-Options: nosniff');
-header('X-Frame-Options: DENY');
-header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
 function resetPassword($conn, $input): void {
     // 1. Required field validation
@@ -24,25 +24,25 @@ function resetPassword($conn, $input): void {
     $new_password              = $input['new_password'];
     $new_password_confirmation = $input['new_password_confirmation'];
 
-    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 50) {
+    if (!validateEmailAddress($email)) {
         authResponse(400, 'The email field must be a valid email address (max 50 characters).');
         return;
     }
-    if (!preg_match('/^[0-9]{6}$/', $otp_code)) {
+    if (!validateOtpCode($otp_code)) {
         authResponse(400, 'The otp_code field must be a 6-digit numeric code.');
         return;
     }
 
-    // 2. IP rate limit — 10 per hour
+    // 2. IP rate limit — 10 per hour. Counted before any work, so parallel bursts cannot exceed it.
     $ip = getUserIP();
-    if (checkRateLimitByIP($conn, $ip, 'reset_password', 10, 60)) {
+    if (consumeRateLimit($conn, 'reset_password:ip:' . $ip, 10, 60)) {
         authResponse(429, 'Too many attempts. Please try again later.', 'RATE_003');
         return;
     }
 
     // 3. Look up user
     $stmt = $conn->prepare(
-        "SELECT user_id, first_name, last_name
+        "SELECT user_id, first_name, last_name, phone_number
          FROM " . CORE_SCHEMA . ".app_user
          WHERE email = ? AND app_id = '" . APP_ID . "'
          LIMIT 1"
@@ -58,42 +58,18 @@ function resetPassword($conn, $input): void {
         return;
     }
 
-    // 4. Validate OTP
-    $stmt = $conn->prepare(
-        "SELECT otp_id, otp_hash, attempt_count
-         FROM " . CORE_SCHEMA . ".otp_codes
-         WHERE identifier = ? AND purpose = 'forgot_password' AND used_at IS NULL AND expire_at > NOW()
-         ORDER BY created_at DESC
-         LIMIT 1"
-    );
-    $stmt->bind_param('s', $email);
-    $stmt->execute();
-    $otp_row = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-
-    if (!$otp_row) {
+    // Shared OTP check (helpers/otp.php, BE-CORE-28).
+    $otp = verifyAndConsumeOtp($conn, $email, 'forgot_password', $otp_code);
+    if ($otp->status === OtpResult::INVALID) {
         writeAuthLog($conn, 'reset_password_failed', $user_row['user_id'], $email);
         authResponse(400, 'Invalid or expired OTP code.', 'PWD_002');
         return;
     }
-    if ((int)$otp_row['attempt_count'] >= 5) {
+    if ($otp->status === OtpResult::RATE_LIMITED) {
         authResponse(429, 'Too many OTP attempts. Request a new code.', 'PWD_003');
         return;
     }
-    if ($otp_row['otp_hash'] !== hash_hmac('sha256', $otp_code, OTP_PEPPER)) {
-        $stmt = $conn->prepare(
-            "UPDATE " . CORE_SCHEMA . ".otp_codes SET attempt_count = attempt_count + 1 WHERE otp_id = ?"
-        );
-        $stmt->bind_param('s', $otp_row['otp_id']);
-        $stmt->execute();
-        $stmt->close();
-
-        writeAuthLog($conn, 'reset_password_failed', $user_row['user_id'], $email);
-        authResponse(400, 'Invalid or expired OTP code.', 'PWD_002');
-        return;
-    }
-
-    $otp_id = $otp_row['otp_id'];
+    $otp_id = $otp->otp_id;
 
     // 5. Password policy
     $policy_error = validatePasswordPolicy($new_password, $user_row['first_name'] ?? '', $user_row['last_name'] ?? '', $email);
@@ -115,22 +91,29 @@ function resetPassword($conn, $input): void {
     $conn->begin_transaction();
 
     try {
+        // token_version + 1 revokes every access token issued before the reset,
+        // so whoever held the old session (e.g. a stolen token) is signed out.
         $stmt = $conn->prepare(
-            "UPDATE " . CORE_SCHEMA . ".app_user SET password = ?, updated_at = ? WHERE user_id = ?"
+            "UPDATE " . CORE_SCHEMA . ".app_user
+             SET password = ?, token_version = token_version + 1, updated_at = ?
+             WHERE user_id = ?"
         );
         $stmt->bind_param('sss', $password_hash, $now, $user_row['user_id']);
         $stmt->execute();
         $stmt->close();
 
-        $stmt = $conn->prepare(
-            "UPDATE " . CORE_SCHEMA . ".otp_codes SET used_at = ? WHERE otp_id = ?"
-        );
-        $stmt->bind_param('ss', $now, $otp_id);
-        $stmt->execute();
-        $stmt->close();
+        // Single-use: if a parallel request already consumed this OTP, roll back the password change.
+        if (!markOtpUsed($conn, $otp_id, $now)) {
+            throw new OtpUnavailableException('OTP already used');
+        }
 
         $conn->commit();
 
+    } catch (OtpUnavailableException $e) {
+        $conn->rollback();
+        writeAuthLog($conn, 'reset_password_failed', $user_row['user_id'], $email);
+        authResponse(400, 'Invalid or expired OTP code.', 'PWD_002');
+        return;
     } catch (Exception $e) {
         $conn->rollback();
         writeAuthLog($conn, 'reset_password_failed', $user_row['user_id'], $email);
@@ -140,6 +123,11 @@ function resetPassword($conn, $input): void {
 
     // 8. Audit log
     writeAuthLog($conn, 'reset_password_success', $user_row['user_id'], $email);
+    // Notice to the phone on file, like change-password (BE-CORE-09). The reset itself is already committed.
+    sendSecurityNotice(
+        $user_row['phone_number'] ?? null,
+        "The password on your Aluria account was reset. If this wasn't you, contact your company administrator immediately."
+    );
 
     authResponse(200, 'Password reset successful. Please log in with your new password.');
 }

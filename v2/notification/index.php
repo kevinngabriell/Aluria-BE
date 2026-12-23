@@ -13,9 +13,10 @@ const NOTIFICATION_CATEGORY_MODULES = [
 ];
 
 function getAllNotifications($conn, $company_id, $username, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     $where = "n.company_id = '$company_id' AND n.target_user_id = '$username' AND n.deleted_at IS NULL";
     if (isset($params['unread']) && $params['unread'] === '1') {
@@ -59,23 +60,17 @@ function markNotificationRead($conn, $notification_id, $username, $company_id) {
     }
 
     $now = date('Y-m-d H:i:s');
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".notification SET read_at = '$now', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$notification_id' AND target_user_id = '$username' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Notification marked as read');
-    } else {
-        jsonResponse(500, 'Failed to mark notification as read', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".notification SET read_at = '$now', updated_by = '$username', updated_at = '$now'
+            WHERE id = '$notification_id' AND target_user_id = '$username' AND company_id = '$company_id'");
+    jsonResponse(200, 'Notification marked as read');
 }
 
 function markAllNotificationsRead($conn, $username, $company_id) {
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".notification SET read_at = '$now', updated_by = '$username', updated_at = '$now'
-            WHERE target_user_id = '$username' AND company_id = '$company_id' AND read_at IS NULL AND deleted_at IS NULL")) {
-        jsonResponse(200, 'All notifications marked as read');
-    } else {
-        jsonResponse(500, 'Failed to mark notifications as read', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".notification SET read_at = '$now', updated_by = '$username', updated_at = '$now'
+            WHERE target_user_id = '$username' AND company_id = '$company_id' AND read_at IS NULL AND deleted_at IS NULL");
+    jsonResponse(200, 'All notifications marked as read');
 }
 
 function getNotificationUnreadCount($conn, $company_id, $username) {
@@ -87,15 +82,15 @@ function getNotificationUnreadCount($conn, $company_id, $username) {
 $authUser   = requireAuth();
 $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
-$username   = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username   = currentActorId($authUser);
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
     exit;
 }
 
-$notification_id = !empty($action) ? $action : null;
-$sub_action       = $parts[4] ?? '';
+$notification_id = !empty(route_action()) ? route_action() : null;
+$sub_action       = route_param(4);
 
 try {
     $conn = getConn();

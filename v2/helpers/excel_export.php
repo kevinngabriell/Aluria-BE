@@ -2,7 +2,37 @@
 
 require_once __DIR__ . '/../../vendor/autoload.php';
 
+use PhpOffice\PhpSpreadsheet\Cell\Cell;
+use PhpOffice\PhpSpreadsheet\Cell\DataType;
+use PhpOffice\PhpSpreadsheet\Cell\DefaultValueBinder;
+use PhpOffice\PhpSpreadsheet\Cell\IValueBinder;
 use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
+
+// BE-RPT-05: DefaultValueBinder menganggap string yang diawali "=" sebagai formula. Nama customer,
+// supplier, memo, atau nama akun yang berisi =HYPERLINK(...) akan dieksekusi saat file dibuka Excel.
+// Binder ini menulis string berawalan karakter formula sebagai teks biasa. Dipasang global untuk
+// semua export xlsx, sehingga kolom teks baru tidak perlu ingat untuk di-escape sendiri.
+class SafeExportValueBinder extends DefaultValueBinder implements IValueBinder {
+    private const FORMULA_PREFIXES = ['=', '+', '-', '@', "\t", "\r"];
+
+    public function bindValue(Cell $cell, mixed $value): bool {
+        if (is_string($value) && $value !== '' && in_array($value[0], self::FORMULA_PREFIXES, true)) {
+            $cell->setValueExplicit($value, DataType::TYPE_STRING);
+            return true;
+        }
+        return parent::bindValue($cell, $value);
+    }
+}
+
+Cell::setValueBinder(new SafeExportValueBinder());
+
+// BE-RPT-05 untuk CSV: nilai yang diawali = + - @ tab/CR diberi apostrof, supaya Excel tidak menjalankannya sebagai formula.
+function csvSafeValue($value) {
+    if (is_string($value) && $value !== '' && in_array($value[0], ['=', '+', '-', '@', "\t", "\r"], true)) {
+        return "'" . $value;
+    }
+    return $value;
+}
 
 function formatIndonesianDate($date) {
     if (!$date) return '-';

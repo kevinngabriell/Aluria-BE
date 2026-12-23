@@ -22,7 +22,7 @@ A single `GET /api/v2/search` endpoint that fans a query string out across every
 
 | Parameter | Type   | Required | Default | Description |
 |-----------|--------|----------|---------|-------------|
-| q         | string | Yes      | —       | The search text. Matched with `LIKE '%q%'` against each resource's display/name field(s). |
+| q         | string | Yes      | —       | The search text, minimal 2 karakter (BE-SRC-01). Kurang dari 2 karakter dijawab 400 `q minimal 2 karakter`. Matched with `LIKE '%q%'` against each resource's display/name field(s). |
 | limit     | int    | No       | 5       | Max items returned per group (max 10). |
 
 #### Response `200 OK`
@@ -51,6 +51,17 @@ A single `GET /api/v2/search` endpoint that fans a query string out across every
   }
 }
 ```
+
+#### Hak akses per grup (BE-SRC-01)
+
+Sebuah grup hanya dikembalikan kalau pengguna punya key view modulnya. Query untuk grup yang tidak boleh dilihat tidak dijalankan.
+
+| Grup (`type`) | Key yang dibutuhkan (salah satu) |
+|---|---|
+| `sales-order`, `sales-invoice`, `sales-delivery`, `sales-sppb` | `sales_order.view`, `sales_invoice.view`, `sales_delivery.view`, `sales_sppb.view` (v80) |
+| `purchase-order`, `purchase-receive`, `purchase-invoice` | `purchase_order.view`, `purchase_receive.view`, `purchase_invoice.view` (v80) |
+| `finance-transaction`, `finance-payment` | `finance_transaction.view`, `finance_payment.view` (v80) |
+| `customer`, `supplier`, `product` | `master.customer.view`, `master.supplier.view`, `master.product.view` (v69) |
 
 `data.groups` only contains entries for resource types that had at least one match — a group with zero matches is omitted entirely rather than returned with an empty `items` array. If nothing matches anywhere, `data.groups` is `[]` (this is a normal `200`, not a `404`).
 

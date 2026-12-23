@@ -6,9 +6,6 @@ require_once __DIR__ . '/../helpers/whatsapp.php';
 require_once __DIR__ . '/../helpers/otp.php';
 require_once __DIR__ . '/../helpers/auth_log.php';
 
-header('X-Content-Type-Options: nosniff');
-header('X-Frame-Options: DENY');
-header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
 function requestPasswordReset($conn, $input): void {
     // 1. Required field validation
@@ -19,7 +16,7 @@ function requestPasswordReset($conn, $input): void {
 
     $email = strtolower(strip_tags(trim($input['email'])));
 
-    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 50) {
+    if (!validateEmailAddress($email)) {
         authResponse(400, 'The email field must be a valid email address (max 50 characters).');
         return;
     }
@@ -70,7 +67,7 @@ function requestPasswordReset($conn, $input): void {
     $stmt->close();
 
     // 6. Generate and store a new OTP
-    $otp_id    = 'otp_' . uniqid();
+    $otp_id    = 'otp_' . bin2hex(random_bytes(10));
     $otp_code  = generateOtpCode();
     $otp_hash  = hash_hmac('sha256', $otp_code, OTP_PEPPER);
     $expire_at = date('Y-m-d H:i:s', strtotime('+10 minutes'));

@@ -22,3 +22,14 @@ function resolveReportDateRange($params) {
 
     return [$date_from, $date_to];
 }
+
+// BE-RPT-08: file export disusun seluruhnya di memori (PhpSpreadsheet), jadi rentangnya dibatasi.
+// Melebihi batas ini, request ditolak dengan 400 dan pengguna diminta mempersempit rentang.
+const EXPORT_MAX_RANGE_DAYS = 366; // 12 bulan
+
+function enforceExportDateRange(string $date_from, string $date_to): void {
+    $days = (strtotime($date_to) - strtotime($date_from)) / 86400;
+    if ($days > EXPORT_MAX_RANGE_DAYS) {
+        jsonResponse(400, 'Rentang tanggal export maksimal 12 bulan. Persempit date_from dan date_to.');
+    }
+}

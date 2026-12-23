@@ -40,7 +40,7 @@ Movira returns Aluria's HTTP status ◀──────┘   (non-2xx ⇒ Sumo
 
 ## 3. Identifying Aluria events
 
-Aluria generates `order_id` as `'ALU-SUB-' . strtoupper(uniqid())` (e.g. `ALU-SUB-6AD36A5AE5CAE`). That prefix is the **only** routing key — route on `data.order_id` starting with `ALU-SUB-`.
+Aluria generates `order_id` as `'ALU-SUB-' . strtoupper(bin2hex(random_bytes(10)))` (e.g. `ALU-SUB-6AD36A5AE5CAE0F1B2C3`, 28 characters). Do not assume a fixed length beyond the prefix. That prefix is the **only** routing key — route on `data.order_id` starting with `ALU-SUB-`.
 
 Events carrying no `data.order_id` (e.g. `payment.test`) cannot be attributed. Movira should answer those itself with `200`; Aluria also answers `payment.test` with `200` if it is forwarded.
 

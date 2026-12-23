@@ -11,9 +11,10 @@ use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 
 function getCogsReport($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     [$date_from, $date_to] = resolveReportDateRange($params);
     $date_from = mysqli_real_escape_string($conn, $date_from);
@@ -23,7 +24,8 @@ function getCogsReport($conn, $company_id, $params) {
               AND sp.created_at BETWEEN '$date_from 00:00:00' AND '$date_to 23:59:59'";
 
     $from = APP_SCHEMA . ".sales_profit sp
-            JOIN " . APP_SCHEMA . ".sales_profit_item spi ON spi.sales_profit_id = sp.id AND spi.deleted_at IS NULL";
+            JOIN " . APP_SCHEMA . ".sales_profit_item spi ON spi.sales_profit_id = sp.id AND spi.deleted_at IS NULL"
+            . " JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sp.status_id AND ss.status_code = 'APPROVED'";
 
     $result = mysqli_query($conn, "SELECT spi.product_name,
             SUM(spi.quantity) AS quantity_sold,
@@ -74,6 +76,7 @@ function getCogsReport($conn, $company_id, $params) {
 function exportCogsReport($conn, $company_id, $params) {
     // Export returns binary .xlsx content — bypasses jsonResponse()
     [$date_from, $date_to] = resolveReportDateRange($params);
+    enforceExportDateRange($date_from, $date_to);
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
@@ -81,7 +84,8 @@ function exportCogsReport($conn, $company_id, $params) {
               AND sp.created_at BETWEEN '$date_from 00:00:00' AND '$date_to 23:59:59'";
 
     $from = APP_SCHEMA . ".sales_profit sp
-            JOIN " . APP_SCHEMA . ".sales_profit_item spi ON spi.sales_profit_id = sp.id AND spi.deleted_at IS NULL";
+            JOIN " . APP_SCHEMA . ".sales_profit_item spi ON spi.sales_profit_id = sp.id AND spi.deleted_at IS NULL"
+            . " JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sp.status_id AND ss.status_code = 'APPROVED'";
 
     $result = mysqli_query($conn, "SELECT spi.product_name,
             SUM(spi.quantity) AS quantity_sold,
@@ -177,7 +181,7 @@ try {
         return;
     }
 
-    if ($action === 'export') {
+    if (route_action() === 'export') {
         exportCogsReport($conn, $company_id, $_GET);
     } else {
         getCogsReport($conn, $company_id, $_GET);

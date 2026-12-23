@@ -1,33 +1,155 @@
 <?php
 
-function seedFinancePaymentBaseline($conn, $company_id, $invoice_number, $due_amount, $customer_id, $supplier_id, $username) {
-    $invoice_number = mysqli_real_escape_string($conn, $invoice_number);
-    $due_amount     = mysqli_real_escape_string($conn, (string)$due_amount);
-    $now            = date('Y-m-d H:i:s');
+require_once __DIR__ . '/db.php';
 
-    $existing = mysqli_query($conn, "SELECT id FROM " . APP_SCHEMA . ".finance_payment
-            WHERE company_id = '$company_id' AND invoice_number = '$invoice_number' AND payment_date IS NULL AND deleted_at IS NULL LIMIT 1");
-    $existing_row = $existing ? mysqli_fetch_assoc($existing) : null;
+// ── Tagihan dan pelunasan (BE-TRX-08) ─────────────────────────────────────────
+// Satu-satunya definisi outstanding AR/AP. Semua query yang menghitung sisa tagihan
+// (daftar outstanding, dashboard, digest, analytics, laporan, master, lookup) memakai
+// konstanta ini. Jangan tulis ulang rumusnya di tempat lain.
+//
+//  - Tagihan = due_amount dari baris baseline (payment_date IS NULL, dibuat saat invoice di-approve).
+//  - Yang mengurangi tagihan hanya pembayaran berstatus 'posted' (paid + diskon).
+//    Draft, partially_approved, dan rejected tidak mengurangi.
+//
+// Konstanta ini dipakai di dalam query yang sudah GROUP BY invoice_number.
+const FINANCE_INVOICE_DUE_SQL         = "COALESCE(MAX(CASE WHEN fp.payment_date IS NULL THEN fp.due_amount END), MAX(fp.due_amount))";
+const FINANCE_INVOICE_PAID_SQL        = "SUM(CASE WHEN fp.transaction_status = 'posted' THEN COALESCE(fp.paid_amount, 0) ELSE 0 END)";
+const FINANCE_INVOICE_DISCOUNT_SQL    = "SUM(CASE WHEN fp.transaction_status = 'posted' THEN COALESCE(fp.discount_amount, 0) ELSE 0 END)";
+const FINANCE_INVOICE_OUTSTANDING_SQL = "(" . FINANCE_INVOICE_DUE_SQL . " - " . FINANCE_INVOICE_PAID_SQL . " - " . FINANCE_INVOICE_DISCOUNT_SQL . ")";
+
+// Akun default untuk diskon pelunasan (v71). Harus bertipe 'expense' supaya tanda jurnal konsisten.
+const FINANCE_PAYMENT_DISCOUNT_FLAG = 'is_default_payment_discount';
+
+// Kesalahan aturan bisnis pembayaran. Pesannya aman ditampilkan ke user.
+class FinanceRuleException extends Exception {}
+
+// Kolom pihak untuk satu invoice: 'supplier_id' (AP) atau 'customer_id' (AR).
+// Baseline dan pembayaran dicocokkan per pihak + nomor invoice (BE-TRX-07), sehingga dua pihak
+// dengan nomor invoice yang sama tidak saling menimpa saldo.
+function assertFinancePartyColumn(string $party_column): void {
+    if (!in_array($party_column, ['customer_id', 'supplier_id'], true)) {
+        throw new InvalidArgumentException("Unknown party column: $party_column");
+    }
+}
+
+// Mengunci baris baseline invoice (FOR UPDATE) lalu mengembalikan tagihannya.
+// Wajib dipanggil di dalam txBegin(). Null kalau invoice belum punya baseline (invoice lama).
+function lockFinanceInvoiceDue($conn, string $company_id, string $party_column, string $party_id, string $invoice_number): ?string {
+    assertFinancePartyColumn($party_column);
+    $row = dbOne($conn, "SELECT due_amount FROM " . APP_SCHEMA . ".finance_payment
+        WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NULL AND deleted_at IS NULL
+        ORDER BY created_at ASC LIMIT 1 FOR UPDATE", [$company_id, $invoice_number, $party_id]);
+    return $row && $row['due_amount'] !== null ? (string)$row['due_amount'] : null;
+}
+
+// Jumlah paid + diskon dari semua pembayaran pihak ini yang belum ditolak (termasuk yang menunggu approval).
+function sumFinanceInvoiceReserved($conn, string $company_id, string $party_column, string $party_id, string $invoice_number, ?string $exclude_id = null): string {
+    assertFinancePartyColumn($party_column);
+    $sql    = "SELECT COALESCE(SUM(COALESCE(paid_amount, 0) + COALESCE(discount_amount, 0)), 0) AS reserved
+        FROM " . APP_SCHEMA . ".finance_payment
+        WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NOT NULL
+          AND transaction_status <> 'rejected' AND deleted_at IS NULL";
+    $params = [$company_id, $invoice_number, $party_id];
+    if ($exclude_id !== null) {
+        $sql      .= " AND id <> ?";
+        $params[]  = $exclude_id;
+    }
+    $row = dbOne($conn, $sql, $params);
+    return (string)($row['reserved'] ?? '0');
+}
+
+// Memastikan pembayaran (paid + diskon) tidak melewati tagihan. Dihitung dari semua pembayaran
+// yang belum ditolak, sehingga dua pembayaran paralel tidak sama-sama lolos. Wajib di dalam txBegin().
+// $amount = paid + diskon dari pembayaran yang sedang diproses (0 untuk cek ulang saat approve).
+function assertFinancePaymentWithinDue($conn, string $company_id, string $party_column, string $party_id, string $invoice_number, string $amount, ?string $exclude_id = null, int $error_code = 400): void {
+    $due = lockFinanceInvoiceDue($conn, $company_id, $party_column, $party_id, $invoice_number);
+    if ($due === null) {
+        throw new FinanceRuleException('Tagihan invoice belum tercatat. Approve ulang invoice sebelum mencatat pembayaran.', 409);
+    }
+
+    $reserved  = sumFinanceInvoiceReserved($conn, $company_id, $party_column, $party_id, $invoice_number, $exclude_id);
+    $remaining = bcsub($due, $reserved, 2);
+    if (bccomp($amount, $remaining, 2) > 0) {
+        $shown = number_format(max(0, (float)$remaining), 2, '.', ',');
+        throw new FinanceRuleException("Jumlah pembayaran (paid + diskon) melebihi sisa tagihan. Sisa tagihan: $shown", $error_code);
+    }
+}
+
+// Akun default diskon pelunasan, atau null kalau belum diatur / bukan tipe expense.
+function getFinancePaymentDiscountAccount($conn, string $company_id): ?array {
+    return dbOne($conn, "SELECT id, account_code, account_code_name FROM " . APP_SCHEMA . ".account_code
+            WHERE company_id = ? AND " . FINANCE_PAYMENT_DISCOUNT_FLAG . " = 1 AND account_type = 'expense'
+              AND is_active = 1 AND deleted_at IS NULL LIMIT 1", [$company_id]);
+}
+
+// Saldo per invoice untuk satu jenis pihak, satu baris per (pihak, nomor invoice).
+// Kolom: party_id, invoice_number, due_amount, paid_amount, discount_amount, outstanding.
+// Dipakai sebagai subquery oleh daftar outstanding, master, dan lookup.
+// Pemanggil wajib sudah meng-escape $company_id dan $party_id (atau memakai null untuk semua pihak).
+// $party_column hanya boleh 'customer_id' atau 'supplier_id' (whitelist di sini).
+function financeInvoiceBalanceSql(string $party_column, string $company_id, ?string $party_id = null): string {
+    if (!in_array($party_column, ['customer_id', 'supplier_id'], true)) {
+        throw new InvalidArgumentException("Unknown party column: $party_column");
+    }
+    $party_filter = $party_id !== null ? "AND fp.$party_column = '$party_id'" : "AND fp.$party_column IS NOT NULL";
+    return "SELECT fp.$party_column AS party_id, fp.invoice_number,
+            " . FINANCE_INVOICE_DUE_SQL . " AS due_amount,
+            " . FINANCE_INVOICE_PAID_SQL . " AS paid_amount,
+            " . FINANCE_INVOICE_DISCOUNT_SQL . " AS discount_amount,
+            " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding
+            FROM " . APP_SCHEMA . ".finance_payment fp
+            WHERE fp.company_id = '$company_id' AND fp.deleted_at IS NULL $party_filter
+            GROUP BY fp.$party_column, fp.invoice_number";
+}
+
+// Membuat atau memperbarui baris baseline (tagihan) sebuah invoice saat di-approve.
+// Baseline unik per (company, pihak, nomor invoice) — dijaga oleh uq_fp_baseline_active (v72).
+// Pembayaran tidak pernah memakai baris ini; pembayaran adalah baris dengan payment_date.
+function seedFinancePaymentBaseline($conn, $company_id, $invoice_number, $due_amount, $customer_id, $supplier_id, $username) {
+    // BE-TRX-12: tetap string desimal (bcmath), tidak lewat float. Float di-bind ke DECIMAL
+    // bisa kehilangan sen pada nilai besar. Nilai juga sudah tervalidasi sebagai desimal.
+    $due_amount = bcadd((string)$due_amount, '0', MONEY_SCALE);
+    $now        = date('Y-m-d H:i:s');
+
+    $party_column = $supplier_id ? 'supplier_id' : 'customer_id';
+    $party_id     = $supplier_id ?: $customer_id;
+    if ($party_id === null || $party_id === '') {
+        throw new InvalidArgumentException('Baseline finance_payment membutuhkan customer_id atau supplier_id');
+    }
+
+    $existing_row = dbOne($conn,
+        "SELECT id FROM " . APP_SCHEMA . ".finance_payment
+         WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NULL AND deleted_at IS NULL
+         LIMIT 1",
+        [$company_id, $invoice_number, $party_id]);
 
     if ($existing_row) {
-        mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_payment
-                SET due_amount = $due_amount, updated_by = '$username', updated_at = '$now'
-                WHERE id = '{$existing_row['id']}'");
+        dbExec($conn,
+            "UPDATE " . APP_SCHEMA . ".finance_payment
+             SET due_amount = ?, updated_by = ?, updated_at = ?
+             WHERE id = ?",
+            [$due_amount, $username, $now, $existing_row['id']]);
         return;
     }
 
-    $customer_id_sql = $customer_id ? "'" . mysqli_real_escape_string($conn, $customer_id) . "'" : 'NULL';
-    $supplier_id_sql = $supplier_id ? "'" . mysqli_real_escape_string($conn, $supplier_id) . "'" : 'NULL';
-
     $finance_payment_id = generateUUID();
 
-    $insert_result = mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".finance_payment
-            (id, company_id, invoice_number, paid_amount, due_amount, customer_id, supplier_id, transaction_status, created_by, created_at)
-            VALUES ('$finance_payment_id', '$company_id', '$invoice_number', 0, $due_amount, $customer_id_sql, $supplier_id_sql, 'posted', '$username', '$now')");
-
-    if (!$insert_result && mysqli_errno($conn) === 1062) {
-        mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_payment
-                SET due_amount = $due_amount, updated_by = '$username', updated_at = '$now'
-                WHERE company_id = '$company_id' AND invoice_number = '$invoice_number' AND payment_date IS NULL AND deleted_at IS NULL");
+    try {
+        dbExec($conn,
+            "INSERT INTO " . APP_SCHEMA . ".finance_payment
+                (id, company_id, invoice_number, paid_amount, due_amount, customer_id, supplier_id, transaction_status, created_by, created_at)
+             VALUES (?, ?, ?, 0, ?, ?, ?, 'posted', ?, ?)",
+            [$finance_payment_id, $company_id, $invoice_number, $due_amount,
+             $customer_id ?: null, $supplier_id ?: null, $username, $now]);
+    } catch (mysqli_sql_exception $e) {
+        // 1062 = baris baseline pihak ini dibuat paralel. Perbarui hanya baris milik pihak ini.
+        if ($e->getCode() !== 1062) {
+            throw $e;
+        }
+        dbExec($conn,
+            "UPDATE " . APP_SCHEMA . ".finance_payment
+             SET due_amount = ?, updated_by = ?, updated_at = ?
+             WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NULL AND deleted_at IS NULL",
+            [$due_amount, $username, $now, $company_id, $invoice_number, $party_id]);
     }
 }

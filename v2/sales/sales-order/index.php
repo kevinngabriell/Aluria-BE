@@ -1,41 +1,28 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/document_state.php';
+require_once __DIR__ . '/../../helpers/document_number.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
+require_once __DIR__ . '/../../helpers/ppn.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 
-function getSalesStatusIdByName($conn, $status_name) {
-    $status_name = mysqli_real_escape_string($conn, $status_name);
-    $result = mysqli_query($conn, "SELECT id FROM " . APP_SCHEMA . ".sales_status WHERE status_name = '$status_name' AND deleted_at IS NULL LIMIT 1");
-    $row = $result ? mysqli_fetch_assoc($result) : null;
-    return $row ? $row['id'] : null;
-}
-
+// BE-TRX-29: pajak dihitung lewat calculatePpnAmount() (helpers/ppn.php), bukan daftar tarif tetap.
 function calculateSalesOrderTotal($conn, $sales_order_id, $ppn_percentage, $ppn_name) {
     $sales_order_id = mysqli_real_escape_string($conn, $sales_order_id);
     $result = mysqli_query($conn, "SELECT SUM(quantity * unit_price * kurs) AS subtotal
             FROM " . APP_SCHEMA . ".sales_order_item WHERE sales_order_id = '$sales_order_id' AND deleted_at IS NULL");
     $subtotal = $result ? (string)(mysqli_fetch_assoc($result)['subtotal'] ?? '0') : '0';
 
-    $ppn_percentage = (float)$ppn_percentage;
-    $is_11_12_method = $ppn_percentage === 12.0 && str_contains($ppn_name ?? '', '11/12');
-    $tax_rate        = $is_11_12_method ? (11 / 12 * 0.12) : (in_array($ppn_percentage, [11.0, 12.0], true) ? $ppn_percentage / 100 : 0);
-
-    return bcadd($subtotal, bcmul($subtotal, (string)$tax_rate, 2), 2);
-}
-
-function getCompanyCode($conn, $company_id) {
-    $result = mysqli_query($conn, "SELECT company_code FROM " . CORE_SCHEMA . ".app_company WHERE company_id = '$company_id' LIMIT 1");
-    $row = $result ? mysqli_fetch_assoc($result) : null;
-    return $row ? strtoupper($row['company_code']) : null;
+    return bcadd($subtotal, calculatePpnAmount($subtotal, (float)$ppn_percentage, $ppn_name ?? ''), 2);
 }
 
 function generateSalesOrderNumber($conn, $company_id) {
@@ -45,16 +32,9 @@ function generateSalesOrderNumber($conn, $company_id) {
         return;
     }
 
-    $roman_months = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
-    $roman_month  = $roman_months[(int)date('n') - 1];
-    $year         = date('Y');
-
-    $pattern      = mysqli_real_escape_string($conn, "%/$company_code-SO/$roman_month/$year");
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_order WHERE company_id = '$company_id' AND so_display_number LIKE '$pattern'");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
-
-    $sequence          = str_pad((string)($total + 1), 3, '0', STR_PAD_LEFT);
-    $so_display_number = "$sequence/$company_code-SO/$roman_month/$year";
+    // BE-TRX-10: hanya preview. Nomor final dialokasikan server saat create (lihat createSalesOrder).
+    $template          = salesDocumentNumberTemplate($company_code, 'SO');
+    $so_display_number = previewDocumentNumber($conn, $company_id, 'sales_order', DOCUMENT_NUMBER_NO_TYPE, $template, DOCUMENT_NUMBER_SALES_DIGITS);
 
     jsonResponse(200, 'Sales order number generated successfully', ['so_display_number' => $so_display_number]);
 }
@@ -66,7 +46,7 @@ function getAllSalesOrders($conn, $company_id, $params) {
 
     $where = "so.company_id = '$company_id' AND so.deleted_at IS NULL";
     if ($search) {
-        $where .= " AND so.so_display_number LIKE '%$search%'";
+        $where .= " AND so.so_display_number LIKE '$search%'";
     }
     if (isset($params['status_id']) && trim($params['status_id']) !== '') {
         $status_id = mysqli_real_escape_string($conn, $params['status_id']);
@@ -86,7 +66,7 @@ function getAllSalesOrders($conn, $company_id, $params) {
     }
 
     $from = APP_SCHEMA . ".sales_order so
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id
+            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id AND c.company_id = so.company_id
             LEFT JOIN " . APP_SCHEMA . ".ppn_type pt ON pt.id = so.ppn_type_id
             LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = so.status_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = so.created_by
@@ -98,7 +78,8 @@ function getAllSalesOrders($conn, $company_id, $params) {
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
             CONCAT(au.first_name, ' ', au.last_name) AS approved_by
             FROM $from WHERE $where ORDER BY so.created_at DESC" . sqlLimitClause($paging));
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $from WHERE $where");
+    // BE-TRX-22: all WHERE conditions are on the base table, so COUNT does not need the joins.
+    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_order so WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
     if ($result && mysqli_num_rows($result) > 0) {
@@ -107,7 +88,7 @@ function getAllSalesOrders($conn, $company_id, $params) {
             'pagination' => buildPagination($paging, $total),
         ]);
     } else {
-        jsonResponse(200, 'No sales orders found', [
+        jsonResponse(200, 'Sales orders found', [
             'data'       => [],
             'pagination' => buildPagination($paging, $total),
         ]);
@@ -115,7 +96,8 @@ function getAllSalesOrders($conn, $company_id, $params) {
 }
 
 function createSalesOrder($conn, $input, $username, $company_id) {
-    $required = ['so_display_number', 'so_date', 'ppn_type_id', 'customer_id', 'send_date', 'items'];
+    // BE-TRX-10: nomor SO tidak lagi dikirim client; server mengalokasikannya saat create.
+    $required = ['so_date', 'ppn_type_id', 'customer_id', 'send_date', 'items'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
             jsonResponse(400, "$field is required");
@@ -146,15 +128,13 @@ function createSalesOrder($conn, $input, $username, $company_id) {
         }
     }
 
-    $so_display_number = trim(mysqli_real_escape_string($conn, $input['so_display_number']));
-    $so_date            = mysqli_real_escape_string($conn, $input['so_date']);
+    $so_date            = mysqli_real_escape_string($conn, sqlDate($input['so_date'], 'so_date'));
     $ppn_type_id        = mysqli_real_escape_string($conn, $input['ppn_type_id']);
     $customer_id        = mysqli_real_escape_string($conn, $input['customer_id']);
-    $send_date          = mysqli_real_escape_string($conn, $input['send_date']);
-
-    $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_order WHERE company_id = '$company_id' AND so_display_number = '$so_display_number' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($dup) > 0) {
-        jsonResponse(409, 'Sales order already exists');
+    $send_date          = mysqli_real_escape_string($conn, sqlDate($input['send_date'], 'send_date'));
+    // BE-TRX-15: customer harus milik company ini.
+    if (!isTenantRefValid($conn, 'customer', $input['customer_id'], $company_id)) {
+        jsonResponse(404, 'Customer not found');
         return;
     }
 
@@ -169,8 +149,17 @@ function createSalesOrder($conn, $input, $username, $company_id) {
     $sales_order_id = generateUUID();
     $now            = date('Y-m-d H:i:s');
 
+    $company_code = getCompanyCode($conn, $company_id);
+    if (!$company_code) {
+        jsonResponse(404, 'Company not found');
+        return;
+    }
+
     $conn->begin_transaction();
     try {
+        $so_display_number = allocateDocumentNumber($conn, $company_id, 'sales_order', DOCUMENT_NUMBER_NO_TYPE,
+            salesDocumentNumberTemplate($company_code, 'SO'), DOCUMENT_NUMBER_SALES_DIGITS, $username);
+
         $sql = "INSERT INTO " . APP_SCHEMA . ".sales_order
                 (id, company_id, so_display_number, so_date, ppn_type_id, customer_id, send_to_address, send_date, status_id,
                  created_by, created_at)
@@ -185,11 +174,17 @@ function createSalesOrder($conn, $input, $username, $company_id) {
         foreach ($input['items'] as $item) {
             $item_id            = generateUUID();
             $product_name        = mysqli_real_escape_string($conn, $item['product_name']);
-            $quantity            = mysqli_real_escape_string($conn, (string)$item['quantity']);
+            $quantity            = sqlPositiveDecimal($item['quantity'], 'quantity');
             $uom_id              = mysqli_real_escape_string($conn, $item['uom_id']);
             $currency_id         = mysqli_real_escape_string($conn, $item['currency_id']);
-            $unit_price          = mysqli_real_escape_string($conn, (string)$item['unit_price']);
-            $kurs                = mysqli_real_escape_string($conn, (string)$item['kurs']);
+            $unit_price          = sqlDecimal($item['unit_price'], 'unit_price', false);
+            $kurs                = sqlDecimal($item['kurs'], 'kurs');
+            // BE-TRX-15: PO sumber item harus milik company ini.
+            if (isset($item['purchase_order_id']) && !isTenantRefValid($conn, 'purchase_order', $item['purchase_order_id'], $company_id)) {
+                $conn->rollback();
+                jsonResponse(404, 'Purchase order not found');
+                return;
+            }
             $purchase_order_id_sql = isset($item['purchase_order_id']) && trim($item['purchase_order_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['purchase_order_id']) . "'" : 'NULL';
 
             // product_id is optional; when provided it was already validated against
@@ -231,9 +226,13 @@ function createSalesOrder($conn, $input, $username, $company_id) {
             'recipients'         => resolveApprovalRecipients($conn, $company_id, 'sales_order'),
         ]);
 
-        jsonResponse(201, 'Sales order created successfully', ['sales_order_id' => $sales_order_id]);
+        jsonResponse(201, 'Sales order created successfully', ['sales_order_id' => $sales_order_id, 'so_display_number' => $so_display_number]);
     } catch (Exception $e) {
         $conn->rollback();
+        if (isDuplicateKeyException($e)) {
+            jsonResponse(409, 'Sales order number already used, please try again');
+            return;
+        }
         jsonResponse(500, 'Failed to create sales order', safeErrorResponse($e));
     }
 }
@@ -242,7 +241,7 @@ function getDetailSalesOrder($conn, $sales_order_id, $company_id) {
     $sales_order_id = mysqli_real_escape_string($conn, $sales_order_id);
 
     $from = APP_SCHEMA . ".sales_order so
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id
+            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id AND c.company_id = so.company_id
             LEFT JOIN " . APP_SCHEMA . ".ppn_type pt ON pt.id = so.ppn_type_id
             LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = so.status_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = so.created_by
@@ -274,14 +273,6 @@ function getDetailSalesOrder($conn, $sales_order_id, $company_id) {
 }
 
 function updateSalesOrder($conn, $sales_order_id, $input, $username, $company_id) {
-    $sales_order_id = mysqli_real_escape_string($conn, $sales_order_id);
-
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_order WHERE id = '$sales_order_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales order not found');
-        return;
-    }
-
     $updates = [];
 
     $string_fields = ['so_display_number', 'ppn_type_id', 'customer_id', 'send_to_address'];
@@ -307,175 +298,156 @@ function updateSalesOrder($conn, $sales_order_id, $input, $username, $company_id
     }
 
     $now = date('Y-m-d H:i:s');
-    $updates[] = "updated_by = '$username'";
+    $updates[] = "updated_by = '" . mysqli_real_escape_string($conn, $username) . "'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order SET " . implode(', ', $updates) . " WHERE id = '$sales_order_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'updated', $username);
-        jsonResponse(200, 'Sales order updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update sales order', safeDbError($conn));
-    }
+    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Draft'], 'Sales order', 'update',
+        function () use ($conn, $sales_order_id, $company_id, $username, $updates) {
+            $id_sql  = mysqli_real_escape_string($conn, $sales_order_id);
+            $cid_sql = mysqli_real_escape_string($conn, $company_id);
+            try {
+                if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order SET " . implode(', ', $updates) . " WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                    throw new Exception(mysqli_error($conn));
+                }
+            } catch (mysqli_sql_exception $e) {
+                // BE-TRX-10: nomor SO yang diedit bentrok dengan dokumen lain = 409, bukan 500.
+                if (isDuplicateKeyException($e)) {
+                    return ['code' => 409, 'message' => 'Sales order number already used'];
+                }
+                throw $e;
+            }
+            insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'updated', $username);
+            return ['code' => 200, 'message' => 'Sales order updated successfully'];
+        });
 }
 
 function deleteSalesOrder($conn, $sales_order_id, $username, $company_id) {
-    $sales_order_id = mysqli_real_escape_string($conn, $sales_order_id);
+    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Draft', 'Rejected'], 'Sales order', 'delete',
+        function () use ($conn, $sales_order_id, $company_id, $username) {
+            $id_sql   = mysqli_real_escape_string($conn, $sales_order_id);
+            $cid_sql  = mysqli_real_escape_string($conn, $company_id);
+            $user_sql = mysqli_real_escape_string($conn, $username);
+            $now      = date('Y-m-d H:i:s');
 
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_order WHERE id = '$sales_order_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales order not found');
-        return;
-    }
+            mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order_item
+                SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now'
+                WHERE sales_order_id = '$id_sql' AND deleted_at IS NULL");
 
-    $now = date('Y-m-d H:i:s');
-
-    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order_item
-        SET deleted_at = '$now', updated_by = '$username', updated_at = '$now'
-        WHERE sales_order_id = '$sales_order_id' AND deleted_at IS NULL");
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$sales_order_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'deleted', $username);
-        jsonResponse(200, 'Sales order deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete sales order', safeDbError($conn));
-    }
+            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now' WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                throw new Exception(mysqli_error($conn));
+            }
+            insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'deleted', $username);
+            return ['code' => 200, 'message' => 'Sales order deleted successfully'];
+        });
 }
 
 function approveSalesOrder($conn, $sales_order_id, $input, $username, $company_id) {
-    $sales_order_id = mysqli_real_escape_string($conn, $sales_order_id);
-    $check = mysqli_query($conn, "SELECT so.so_display_number, so.created_by, c.customer_name, pt.ppn_percentage, pt.ppn_name
-            FROM " . APP_SCHEMA . ".sales_order so
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id
-            LEFT JOIN " . APP_SCHEMA . ".ppn_type pt ON pt.id = so.ppn_type_id
-            WHERE so.id = '$sales_order_id' AND so.company_id = '$company_id' AND so.deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales order not found');
-        return;
-    }
-    $sales_order = mysqli_fetch_assoc($check);
+    $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_order',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Sales',
+        'label'        => 'Sales order',
+        'action'       => 'approve',
+        'allowed'      => ['Draft'],
+        'target'       => 'Approved',
+        'stamp'        => 'approved',
+        'success'      => 'Sales order approved successfully',
+        'pre'          => function (array &$ctx) use ($conn, $company_id) {
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT so.so_display_number, so.created_by, c.customer_name, pt.ppn_percentage, pt.ppn_name
+                FROM " . APP_SCHEMA . ".sales_order so
+                LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id AND c.company_id = so.company_id
+                LEFT JOIN " . APP_SCHEMA . ".ppn_type pt ON pt.id = so.ppn_type_id
+                WHERE so.id = '{$ctx['id_sql']}' AND so.company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
+            return null;
+        },
+        'after'        => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
+            $now = date('Y-m-d H:i:s');
+            insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'approved', $username, $notes);
+            invalidateApprovalTokens($conn, 'sales_order', $sales_order_id);
 
-    $status_id = getSalesStatusIdByName($conn, 'Approved');
-    if (!$status_id) {
-        jsonResponse(500, 'Sales status "Approved" is not configured');
-        return;
-    }
+            $approver_name = resolveDisplayName($conn, $username);
+            $total         = calculateSalesOrderTotal($conn, $sales_order_id, $doc['ppn_percentage'] ?? 0, $doc['ppn_name'] ?? '');
+            $detail_link   = rtrim(APPROVAL_BASE_URL, '/') . '/sales/sales-order/' . $sales_order_id;
 
-    $now       = date('Y-m-d H:i:s');
-    $notes     = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order
-            SET status_id = '$status_id', approved_by = '$username', approved_at = '$now', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_order_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'approved', $username, $notes);
-        invalidateApprovalTokens($conn, 'sales_order', $sales_order_id);
-
-        $approver_name = resolveDisplayName($conn, $username);
-        $total         = calculateSalesOrderTotal($conn, $sales_order_id, $sales_order['ppn_percentage'] ?? 0, $sales_order['ppn_name'] ?? '');
-        $detail_link   = rtrim(APPROVAL_BASE_URL, '/') . '/sales/sales-order/' . $sales_order_id;
-
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_approved',
-            'source_module'      => 'sales_order',
-            'source_document_id' => $sales_order_id,
-            'title'              => 'Sales Order Disetujui',
-            'body'               => "Dokumen Sales Order *{$sales_order['so_display_number']}* telah *disetujui* oleh $approver_name pada " . formatIndonesianDate($now) . ', ' . date('H:i', strtotime($now)) . " WIB.\n\n" .
-                                     "Customer: {$sales_order['customer_name']}\n" .
-                                     'Total: Rp ' . number_format($total, 0, ',', '.') . "\n\n" .
-                                     "Lihat detail dokumen pada link berikut:\n$detail_link",
-            'created_by'         => $username,
-            'recipients'         => [$sales_order['created_by']],
-        ]);
-
-        jsonResponse(200, 'Sales order approved successfully');
-    } else {
-        jsonResponse(500, 'Failed to approve sales order', safeDbError($conn));
-    }
+            notify($conn, [
+                'company_id'         => $company_id,
+                'type'               => 'approval_approved',
+                'source_module'      => 'sales_order',
+                'source_document_id' => $sales_order_id,
+                'title'              => 'Sales Order Disetujui',
+                'body'               => "Dokumen Sales Order *{$doc['so_display_number']}* telah *disetujui* oleh $approver_name pada " . formatIndonesianDate($now) . ', ' . date('H:i', strtotime($now)) . " WIB.\n\n" .
+                                         "Customer: {$doc['customer_name']}\n" .
+                                         'Total: Rp ' . number_format($total, 0, ',', '.') . "\n\n" .
+                                         "Lihat detail dokumen pada link berikut:\n$detail_link",
+                'created_by'         => $username,
+                'recipients'         => [$doc['created_by']],
+            ]);
+        },
+    ], $sales_order_id, $company_id, $username, $notes);
 }
 
 function rejectSalesOrder($conn, $sales_order_id, $input, $username, $company_id) {
-    $sales_order_id = mysqli_real_escape_string($conn, $sales_order_id);
-    $check = mysqli_query($conn, "SELECT so_display_number, created_by FROM " . APP_SCHEMA . ".sales_order WHERE id = '$sales_order_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales order not found');
-        return;
-    }
-    $sales_order = mysqli_fetch_assoc($check);
+    $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_order',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Sales',
+        'label'        => 'Sales order',
+        'action'       => 'reject',
+        'allowed'      => ['Draft'],
+        'target'       => 'Rejected',
+        'stamp'        => null,
+        'success'      => 'Sales order rejected successfully',
+        'pre'          => function (array &$ctx) use ($conn) {
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT so_display_number, created_by FROM " . APP_SCHEMA . ".sales_order WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
+            return null;
+        },
+        'after'        => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
+            insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'rejected', $username, $notes);
+            invalidateApprovalTokens($conn, 'sales_order', $sales_order_id);
 
-    $status_id = getSalesStatusIdByName($conn, 'Rejected');
-    if (!$status_id) {
-        jsonResponse(500, 'Sales status "Rejected" is not configured');
-        return;
-    }
-
-    $now       = date('Y-m-d H:i:s');
-    $notes     = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order
-            SET status_id = '$status_id', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_order_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'rejected', $username, $notes);
-        invalidateApprovalTokens($conn, 'sales_order', $sales_order_id);
-
-        $rejector_name = resolveDisplayName($conn, $username);
-        $reason_text   = $notes ? " Alasan: $notes." : '';
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_rejected',
-            'source_module'      => 'sales_order',
-            'source_document_id' => $sales_order_id,
-            'title'              => 'Sales Order Ditolak',
-            'body'               => "Dokumen Sales Order *{$sales_order['so_display_number']}* *ditolak* oleh $rejector_name.$reason_text",
-            'created_by'         => $username,
-            'recipients'         => [$sales_order['created_by']],
-        ]);
-
-        jsonResponse(200, 'Sales order rejected successfully');
-    } else {
-        jsonResponse(500, 'Failed to reject sales order', safeDbError($conn));
-    }
+            $rejector_name = resolveDisplayName($conn, $username);
+            $reason_text   = $notes ? " Alasan: $notes." : '';
+            notify($conn, [
+                'company_id'         => $company_id,
+                'type'               => 'approval_rejected',
+                'source_module'      => 'sales_order',
+                'source_document_id' => $sales_order_id,
+                'title'              => 'Sales Order Ditolak',
+                'body'               => "Dokumen Sales Order *{$doc['so_display_number']}* *ditolak* oleh $rejector_name.$reason_text",
+                'created_by'         => $username,
+                'recipients'         => [$doc['created_by']],
+            ]);
+        },
+    ], $sales_order_id, $company_id, $username, $notes);
 }
 
 function reviseSalesOrder($conn, $sales_order_id, $input, $username, $company_id) {
-    $sales_order_id = mysqli_real_escape_string($conn, $sales_order_id);
-    $check = mysqli_query($conn, "SELECT ss.status_name FROM " . APP_SCHEMA . ".sales_order so
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = so.status_id
-            WHERE so.id = '$sales_order_id' AND so.company_id = '$company_id' AND so.deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales order not found');
-        return;
-    }
-
-    $sales_order = mysqli_fetch_assoc($check);
-    if ($sales_order['status_name'] !== 'Rejected') {
-        jsonResponse(400, 'Only rejected sales orders can be revised');
-        return;
-    }
-
-    $status_id = getSalesStatusIdByName($conn, 'Draft');
-    if (!$status_id) {
-        jsonResponse(500, 'Default sales status "Draft" is not configured');
-        return;
-    }
-
-    $now       = date('Y-m-d H:i:s');
-    $notes     = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order
-            SET status_id = '$status_id', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_order_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'revised', $username, $notes);
-        jsonResponse(200, 'Sales order revised successfully');
-    } else {
-        jsonResponse(500, 'Failed to revise sales order', safeDbError($conn));
-    }
+    $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_order',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Default sales',
+        'label'        => 'Sales order',
+        'action'       => 'revise',
+        'allowed'      => ['Rejected'],
+        'target'       => 'Draft',
+        'stamp'        => null,
+        'success'      => 'Sales order revised successfully',
+        'after'        => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
+            insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'revised', $username, $notes);
+        },
+    ], $sales_order_id, $company_id, $username, $notes);
 }
 
 function exportSalesOrder($conn, $sales_order_id, $company_id) {
     $sales_order_id = mysqli_real_escape_string($conn, $sales_order_id);
 
     $from   = APP_SCHEMA . ".sales_order so
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id
+            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id AND c.company_id = so.company_id
             LEFT JOIN " . APP_SCHEMA . ".ppn_type pt ON pt.id = so.ppn_type_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = so.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = so.approved_by";
@@ -530,11 +502,13 @@ function exportSalesOrder($conn, $sales_order_id, $company_id) {
     $no         = 1;
     $total_dpp  = '0';
     $total_ppn  = '0';
-    $ppn_percentage = (string)($sales_order['ppn_percentage'] ?? 0);
+    // BE-TRX-29: tarif dan metode 11/12 dari helper yang sama dengan total SO dan notifikasi.
+    $ppn_percentage = (float)($sales_order['ppn_percentage'] ?? 0);
+    $ppn_name       = $sales_order['ppn_name'] ?? '';
 
     foreach ($items as $item) {
         $dpp = roundMoneyHalfUp(bcmul((string)$item['quantity'], (string)$item['unit_price'], 6), 2);
-        $ppn = bcdiv(bcmul($dpp, $ppn_percentage, 2), '100', 2);
+        $ppn = calculatePpnAmount($dpp, $ppn_percentage, $ppn_name);
 
         $sheet->setCellValue("A$row", $no);
         $sheet->setCellValue("B$row", $item['product_name']);
@@ -609,7 +583,8 @@ function exportSalesOrder($conn, $sales_order_id, $company_id) {
 $authUser   = requireAuth();
 $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
-$username   = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username   = currentActorId($authUser);
+requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'sales_order', $method);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -617,8 +592,8 @@ if (!$company_id) {
     exit;
 }
 
-$sales_order_id = !empty($action) ? $action : null;
-$sub_action     = $parts[4] ?? '';
+$sales_order_id = !empty(route_action()) ? route_action() : null;
+$sub_action     = route_param(4);
 
 try {
     $conn = getConn();

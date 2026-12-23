@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Security suite (BE-CORE-24). Run: vendor/bin/phpunit
+     DB-backed tests need MySQL: see tests/security/bootstrap.php for TEST_DB_* variables. -->
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="tests/security/bootstrap.php"
+         colors="true"
+         failOnRisky="true"
+         failOnWarning="true"
+         executionOrder="depends,defects"
+         cacheDirectory=".phpunit.cache">
+    <testsuites>
+        <testsuite name="security">
+            <directory>tests/security</directory>
+        </testsuite>
+    </testsuites>
+</phpunit>

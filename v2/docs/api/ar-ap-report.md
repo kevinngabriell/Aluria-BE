@@ -87,7 +87,9 @@ Same as `GET /api/v2/ar-ap-report` — `type`, `bucket`, `search`. `page`/`limit
 
 ## Notes
 
-- Outstanding balance per invoice is `MAX(finance_payment.due_amount) - SUM(finance_payment.paid_amount)`, aggregated from `finance_payment` grouped by `invoice_number`; only rows with `outstanding > 0` are included.
+- Outstanding balance per invoice is `MAX(finance_payment.due_amount) - SUM(finance_payment.paid_amount)` (posted payments only), aggregated from `finance_payment` grouped by `invoice_number`; only rows with `outstanding > 0` are included.
+- **Semua nilai dalam IDR** (BE-RPT-04). AP = sisa valas × kurs invoice pembelian (`purchase_invoice.kurs`, invoice tertua untuk nomor itu), dibulatkan 2 desimal. Ini sama dengan nilai hutang yang diakui di jurnal. AR = sisa valas × kurs sales invoice (`sales_invoice.kurs`, v77), sama dengan piutang yang diakui di jurnal. Invoice IDR memakai kurs 1.
+- Filter, urutan (`days_overdue DESC, invoice_number ASC`), dan paginasi dikerjakan di SQL. Tidak ada batas data sebelum filter (BE-RPT-03), jadi `pagination.total` dan `summary` selalu dihitung dari semua invoice outstanding.
 - `days_overdue` is `DATEDIFF(CURDATE(), invoice_date + payment term days)` — AR uses `customer.customer_top_days`, AP uses `supplier.supplier_term_id → payment_term.days`. Aging buckets: `current` (≤0 days), `30` (1–30), `60` (31–60), `90` (61–90), `90+` (>90).
 - `summary` bucket totals always reflect the full unfiltered AR/AP data — they are not affected by `bucket` or `search`, so the totals stay stable while a user filters/searches the list.
 - `partner_id`/`partner_name` is `customer_id`/`customer_name` for AR rows and `supplier_id`/`supplier_name` for AP rows — check the `type` field to know which.

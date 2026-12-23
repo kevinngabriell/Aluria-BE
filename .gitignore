@@ -17,3 +17,4 @@ error_log
 
 # Runtime request logs
 v2/storage/logs/
+.phpunit.cache

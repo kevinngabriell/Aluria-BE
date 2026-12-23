@@ -16,7 +16,8 @@ require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../connection/db.php';
 require_once __DIR__ . '/../helpers/notification.php';
 require_once __DIR__ . '/../helpers/permission.php';
-
+require_once __DIR__ . '/../helpers/finance_payment.php';
+require_once __DIR__ . '/../helpers/fx_rate.php';
 const DIGEST_MODULE_LABELS = [
     'sales_order'         => 'Sales',
     'purchase_order'      => 'Purchase',
@@ -30,13 +31,13 @@ function getPendingDocuments($conn, $company_id, $module) {
             $sql = "SELECT so.id, so.so_display_number AS document_number, so.created_at, NULL AS approved_by_owner_id, NULL AS approved_by_treasury_id
                     FROM " . APP_SCHEMA . ".sales_order so
                     LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = so.status_id
-                    WHERE so.company_id = '$company_id' AND ss.status_name = 'Draft' AND so.deleted_at IS NULL";
+                    WHERE so.company_id = '$company_id' AND ss.status_code = 'DRAFT' AND so.deleted_at IS NULL";
             break;
         case 'purchase_order':
             $sql = "SELECT po.id, po.po_display_number AS document_number, po.created_at, NULL AS approved_by_owner_id, NULL AS approved_by_treasury_id
                     FROM " . APP_SCHEMA . ".purchase_order po
                     LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = po.status_id
-                    WHERE po.company_id = '$company_id' AND ps.status_name = 'Draft' AND po.deleted_at IS NULL";
+                    WHERE po.company_id = '$company_id' AND ps.status_code = 'DRAFT' AND po.deleted_at IS NULL";
             break;
         case 'finance_transaction':
             $sql = "SELECT ft.id, COALESCE(ft.voucher_number, ft.id) AS document_number, ft.created_at, ft.approved_by_owner_id, ft.approved_by_treasury_id
@@ -68,13 +69,13 @@ function documentRecipientsFor($all_recipients, $document) {
 // v2/reports/ar-ap-report/index.php's fetchArRows()/fetchApRows() but summed
 // for a digest line instead of paginated for a report screen.
 function getArApDueSoon($conn, $company_id, $days = 3) {
-    $ar_result = mysqli_query($conn, "SELECT MAX(fp.due_amount) - SUM(COALESCE(fp.paid_amount, 0)) AS outstanding,
+    $ar_result = mysqli_query($conn, "SELECT " . fxSqlReceivableOutstandingIdr() . " AS outstanding,
             DATEDIFF(DATE_ADD(si.invoice_date, INTERVAL COALESCE(c.customer_top_days, 0) DAY), CURDATE()) AS days_until_due
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
         LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON si.invoice_display_number = fp.invoice_number AND si.company_id = fp.company_id
         WHERE fp.company_id = '$company_id' AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
-        GROUP BY fp.invoice_number, si.invoice_date, c.customer_top_days
+        GROUP BY fp.invoice_number, fp.company_id, si.invoice_date, c.customer_top_days
         HAVING outstanding > 0 AND days_until_due BETWEEN 0 AND $days");
 
     $ar_due = 0.0;
@@ -82,7 +83,7 @@ function getArApDueSoon($conn, $company_id, $days = 3) {
         $ar_due += (float)$row['outstanding'];
     }
 
-    $ap_result = mysqli_query($conn, "SELECT MAX(fp.due_amount) - SUM(COALESCE(fp.paid_amount, 0)) AS outstanding,
+    $ap_result = mysqli_query($conn, "SELECT " . fxSqlPayableOutstandingIdr() . " AS outstanding,
             DATEDIFF(DATE_ADD(pi.invoice_date, INTERVAL COALESCE(pt.days, 0) DAY), CURDATE()) AS days_until_due
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
@@ -215,8 +216,15 @@ if ($isDebugHttp) {
     $authUser = requireAuth();
     $company_id = $authUser['company_id'] ?? null;
     $app_role_id = $authUser['app_role_id'] ?? null;
-    if (!$app_role_id || !userHasPermission(getConn(), $app_role_id, 'system.digest.run')) {
-        jsonResponse(403, 'Admin permission required to trigger digest via HTTP');
+    // BE-NTF-01: platform.digest.run is never granted to tenant roles (Business Owner is shared by
+    // every self-registered tenant), so only platform operators can reach this HTTP path.
+    if (!$app_role_id || !userHasPermission(getConn(), $app_role_id, 'platform.digest.run')) {
+        jsonResponse(403, 'Platform permission required to trigger digest via HTTP');
+    }
+    // Role is a global catalog, so the permission alone does not mean cross-tenant access.
+    // HTTP mode is always scoped to the caller's own company.
+    if (empty($company_id)) {
+        jsonResponse(403, 'Digest via HTTP requires a company-scoped user');
     }
 }
 if (!$isCli && !$isDebugHttp) {
@@ -225,7 +233,9 @@ if (!$isCli && !$isDebugHttp) {
 
 $conn = getConn();
 
-$company_id_filter = $_GET['company_id'] ?? null;
+// CLI (cron) sweeps every active company. HTTP ignores any company_id from the query
+// string and is forced to the caller's own company, so a tenant never sees another tenant's data.
+$company_id_filter = $isDebugHttp ? $company_id : null;
 $where = "app_id = '" . mysqli_real_escape_string($conn, APP_ID) . "' AND status = 'active'";
 if ($company_id_filter) {
     $where .= " AND company_id = '" . mysqli_real_escape_string($conn, $company_id_filter) . "'";

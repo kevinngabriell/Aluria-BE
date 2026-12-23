@@ -9,7 +9,7 @@ function searchSalesOrders($conn, $company_id, $search, $limit) {
             FROM " . APP_SCHEMA . ".sales_order so
             LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id
             WHERE so.company_id = '$company_id' AND so.deleted_at IS NULL
-              AND so.so_display_number LIKE '%$search%'
+              AND so.so_display_number LIKE '$search%'
             ORDER BY so.created_at DESC LIMIT $limit");
 
     $items = [];
@@ -24,7 +24,7 @@ function searchSalesInvoices($conn, $company_id, $search, $limit) {
             FROM " . APP_SCHEMA . ".sales_invoice si
             LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id
             WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
-              AND si.invoice_display_number LIKE '%$search%'
+              AND si.invoice_display_number LIKE '$search%'
             ORDER BY si.created_at DESC LIMIT $limit");
 
     $items = [];
@@ -39,7 +39,7 @@ function searchSalesDeliveries($conn, $company_id, $search, $limit) {
             FROM " . APP_SCHEMA . ".sales_delivery sd
             LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = sd.customer_id
             WHERE sd.company_id = '$company_id' AND sd.deleted_at IS NULL
-              AND sd.do_display_number LIKE '%$search%'
+              AND sd.do_display_number LIKE '$search%'
             ORDER BY sd.created_at DESC LIMIT $limit");
 
     $items = [];
@@ -54,7 +54,7 @@ function searchSalesSppbs($conn, $company_id, $search, $limit) {
             FROM " . APP_SCHEMA . ".sales_sppb ssp
             LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = ssp.customer_id
             WHERE ssp.company_id = '$company_id' AND ssp.deleted_at IS NULL
-              AND ssp.sppb_display_number LIKE '%$search%'
+              AND ssp.sppb_display_number LIKE '$search%'
             ORDER BY ssp.created_at DESC LIMIT $limit");
 
     $items = [];
@@ -70,7 +70,7 @@ function searchPurchaseOrders($conn, $company_id, $search, $limit) {
             LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id
             LEFT JOIN " . APP_SCHEMA . ".purchase_type pty ON pty.id = po.type_id
             WHERE po.company_id = '$company_id' AND po.deleted_at IS NULL
-              AND po.po_display_number LIKE '%$search%'
+              AND po.po_display_number LIKE '$search%'
             ORDER BY po.created_at DESC LIMIT $limit");
 
     $items = [];
@@ -91,7 +91,7 @@ function searchPurchaseReceives($conn, $company_id, $search, $limit) {
             LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pr.purchase_order_id
             LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pr.supplier_id
             WHERE pr.company_id = '$company_id' AND pr.deleted_at IS NULL
-              AND po.po_display_number LIKE '%$search%'
+              AND po.po_display_number LIKE '$search%'
             ORDER BY pr.created_at DESC LIMIT $limit");
 
     $items = [];
@@ -106,7 +106,7 @@ function searchPurchaseInvoices($conn, $company_id, $search, $limit) {
             FROM " . APP_SCHEMA . ".purchase_invoice pi
             LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pi.supplier_id
             WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
-              AND pi.invoice_display_number LIKE '%$search%'
+              AND pi.invoice_display_number LIKE '$search%'
             ORDER BY pi.created_at DESC LIMIT $limit");
 
     $items = [];
@@ -162,7 +162,7 @@ function searchFinanceTransactions($conn, $company_id, $search, $limit) {
     $result = mysqli_query($conn, "SELECT ft.id, ft.voucher_number, ft.payee
             FROM " . APP_SCHEMA . ".finance_transaction ft
             WHERE ft.company_id = '$company_id' AND ft.deleted_at IS NULL
-              AND (ft.voucher_number LIKE '%$search%' OR ft.payee LIKE '%$search%')
+              AND (ft.voucher_number LIKE '$search%' OR ft.payee LIKE '%$search%')
             ORDER BY ft.created_at DESC LIMIT $limit");
 
     $items = [];
@@ -178,7 +178,7 @@ function searchFinancePayments($conn, $company_id, $search, $limit) {
             LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
             LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
             WHERE fp.company_id = '$company_id' AND fp.deleted_at IS NULL
-              AND fp.invoice_number LIKE '%$search%'
+              AND fp.invoice_number LIKE '$search%'
             ORDER BY fp.created_at DESC LIMIT $limit");
 
     $items = [];
@@ -192,10 +192,41 @@ function searchFinancePayments($conn, $company_id, $search, $limit) {
     return $items;
 }
 
-function getGlobalSearchResults($conn, $company_id, $params) {
+// BE-SRC-01: setiap grup hanya tampil untuk pengguna yang punya key view modulnya
+// (migrasi v80: <modul>.view). Master memakai master.<entitas>.view (migrasi v69).
+const SEARCH_GROUP_PERMISSIONS = [
+    'sales-order'         => ['sales_order.view'],
+    'sales-invoice'       => ['sales_invoice.view'],
+    'sales-delivery'      => ['sales_delivery.view'],
+    'sales-sppb'          => ['sales_sppb.view'],
+    'purchase-order'      => ['purchase_order.view'],
+    'purchase-receive'    => ['purchase_receive.view'],
+    'purchase-invoice'    => ['purchase_invoice.view'],
+    'customer'            => ['master.customer.view'],
+    'supplier'            => ['master.supplier.view'],
+    'product'             => ['master.product.view'],
+    'finance-transaction' => ['finance_transaction.view'],
+    'finance-payment'     => ['finance_payment.view'],
+];
+
+// BE-SRC-01: minimal 2 karakter. Satu karakter memicu pencarian LIKE di setiap tabel (hasil terlalu banyak).
+const SEARCH_MIN_LENGTH = 2;
+
+function searchGroupPermitted($conn, $app_role_id, string $type): bool {
+    foreach (SEARCH_GROUP_PERMISSIONS[$type] ?? [] as $key) {
+        if (userHasPermission($conn, $app_role_id, $key)) return true;
+    }
+    return false;
+}
+
+function getGlobalSearchResults($conn, $company_id, $app_role_id, $params) {
     $search_term = isset($params['q']) ? trim($params['q']) : '';
     if ($search_term === '') {
         jsonResponse(400, 'q is required');
+        return;
+    }
+    if (mb_strlen($search_term) < SEARCH_MIN_LENGTH) {
+        jsonResponse(400, 'q minimal ' . SEARCH_MIN_LENGTH . ' karakter');
         return;
     }
 
@@ -203,25 +234,28 @@ function getGlobalSearchResults($conn, $company_id, $params) {
     $search = mysqli_real_escape_string($conn, $search_term);
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
+    // Query hanya dijalankan untuk grup yang boleh dilihat pengguna (BE-SRC-01). Dulu 12 query selalu jalan.
     $group_builders = [
-        'sales-order'         => ['label' => 'Sales Orders',         'items' => searchSalesOrders($conn, $company_id, $search, $limit)],
-        'sales-invoice'       => ['label' => 'Sales Invoices',       'items' => searchSalesInvoices($conn, $company_id, $search, $limit)],
-        'sales-delivery'      => ['label' => 'Sales Deliveries',     'items' => searchSalesDeliveries($conn, $company_id, $search, $limit)],
-        'sales-sppb'          => ['label' => 'Sales SPPBs',          'items' => searchSalesSppbs($conn, $company_id, $search, $limit)],
-        'purchase-order'      => ['label' => 'Purchase Orders',      'items' => searchPurchaseOrders($conn, $company_id, $search, $limit)],
-        'purchase-receive'    => ['label' => 'Purchase Receives',    'items' => searchPurchaseReceives($conn, $company_id, $search, $limit)],
-        'purchase-invoice'    => ['label' => 'Purchase Invoices',    'items' => searchPurchaseInvoices($conn, $company_id, $search, $limit)],
-        'customer'            => ['label' => 'Customers',            'items' => searchCustomers($conn, $company_id, $search, $limit)],
-        'supplier'            => ['label' => 'Suppliers',            'items' => searchSuppliers($conn, $company_id, $search, $limit)],
-        'product'             => ['label' => 'Products',             'items' => searchProducts($conn, $company_id, $search, $limit)],
-        'finance-transaction' => ['label' => 'Finance Transactions', 'items' => searchFinanceTransactions($conn, $company_id, $search, $limit)],
-        'finance-payment'     => ['label' => 'Finance Payments',     'items' => searchFinancePayments($conn, $company_id, $search, $limit)],
+        'sales-order'         => ['label' => 'Sales Orders',         'fn' => fn() => searchSalesOrders($conn, $company_id, $search, $limit)],
+        'sales-invoice'       => ['label' => 'Sales Invoices',       'fn' => fn() => searchSalesInvoices($conn, $company_id, $search, $limit)],
+        'sales-delivery'      => ['label' => 'Sales Deliveries',     'fn' => fn() => searchSalesDeliveries($conn, $company_id, $search, $limit)],
+        'sales-sppb'          => ['label' => 'Sales SPPBs',          'fn' => fn() => searchSalesSppbs($conn, $company_id, $search, $limit)],
+        'purchase-order'      => ['label' => 'Purchase Orders',      'fn' => fn() => searchPurchaseOrders($conn, $company_id, $search, $limit)],
+        'purchase-receive'    => ['label' => 'Purchase Receives',    'fn' => fn() => searchPurchaseReceives($conn, $company_id, $search, $limit)],
+        'purchase-invoice'    => ['label' => 'Purchase Invoices',    'fn' => fn() => searchPurchaseInvoices($conn, $company_id, $search, $limit)],
+        'customer'            => ['label' => 'Customers',            'fn' => fn() => searchCustomers($conn, $company_id, $search, $limit)],
+        'supplier'            => ['label' => 'Suppliers',            'fn' => fn() => searchSuppliers($conn, $company_id, $search, $limit)],
+        'product'             => ['label' => 'Products',             'fn' => fn() => searchProducts($conn, $company_id, $search, $limit)],
+        'finance-transaction' => ['label' => 'Finance Transactions', 'fn' => fn() => searchFinanceTransactions($conn, $company_id, $search, $limit)],
+        'finance-payment'     => ['label' => 'Finance Payments',     'fn' => fn() => searchFinancePayments($conn, $company_id, $search, $limit)],
     ];
 
     $groups = [];
     foreach ($group_builders as $type => $group) {
-        if (empty($group['items'])) continue;
-        $groups[] = ['type' => $type, 'label' => $group['label'], 'items' => $group['items']];
+        if (!searchGroupPermitted($conn, $app_role_id, $type)) continue;
+        $items = $group['fn']();
+        if (empty($items)) continue;
+        $groups[] = ['type' => $type, 'label' => $group['label'], 'items' => $items];
     }
 
     jsonResponse(200, 'Search results found', ['groups' => $groups]);
@@ -251,7 +285,7 @@ try {
         methodNotAllowed(['GET']);
     }
 
-    getGlobalSearchResults($conn, $company_id, $_GET);
+    getGlobalSearchResults($conn, $company_id, $app_role_id, $_GET);
 
 } catch (Exception $e) {
     handleModuleException($e);

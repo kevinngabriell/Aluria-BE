@@ -3,11 +3,13 @@
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/finance_payment.php';
 
 function getAllCustomers($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -17,10 +19,10 @@ function getAllCustomers($conn, $company_id, $params) {
     }
 
     $outstanding_join = "LEFT JOIN (
-            SELECT customer_id, SUM(due_amount - COALESCE(paid_amount, 0)) AS outstanding_amount
-            FROM " . APP_SCHEMA . ".finance_payment
-            WHERE company_id = '$company_id' AND customer_id IS NOT NULL AND deleted_at IS NULL
-            GROUP BY customer_id
+            SELECT party_id AS customer_id, SUM(outstanding) AS outstanding_amount
+            FROM (" . financeInvoiceBalanceSql('customer_id', $company_id) . ") b
+            WHERE b.outstanding > 0
+            GROUP BY party_id
         ) fpo ON fpo.customer_id = c.id";
 
     $from = APP_SCHEMA . ".customer c
@@ -109,11 +111,8 @@ function createCustomer($conn, $input, $username, $company_id) {
             (id, company_id, customer_name, customer_address, customer_phone, customer_pic_name, customer_pic_contact, customer_top_days, npwp, tax_invoice_name, tax_invoice_address, credit_limit, created_by, created_at)
             VALUES ('$customer_id', '$company_id', '$customer_name', $customer_address_sql, $customer_phone_sql, $customer_pic_name_sql, $customer_pic_contact_sql, $customer_top_days_sql, $npwp_sql, $tax_invoice_name_sql, $tax_invoice_address_sql, $credit_limit_sql, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Customer created successfully', ['customer_id' => $customer_id]);
-    } else {
-        jsonResponse(500, 'Failed to create customer', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Customer created successfully', ['customer_id' => $customer_id]);
 }
 
 function getDetailCustomer($conn, $customer_id, $company_id) {
@@ -228,11 +227,8 @@ function updateCustomer($conn, $customer_id, $input, $username, $company_id) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".customer SET " . implode(', ', $updates) . " WHERE id = '$customer_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Customer updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update customer', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".customer SET " . implode(', ', $updates) . " WHERE id = '$customer_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Customer updated successfully');
 }
 
 function deleteCustomer($conn, $customer_id, $username, $company_id) {
@@ -246,19 +242,17 @@ function deleteCustomer($conn, $customer_id, $username, $company_id) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".customer SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$customer_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Customer deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete customer', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".customer SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$customer_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Customer deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.customer.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -266,7 +260,7 @@ if (!$company_id) {
     exit;
 }
 
-$customer_id = !empty($action) ? $action : null;
+$customer_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();

@@ -27,9 +27,10 @@ function employeeColumns() {
 }
 
 function getAllEmployees($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $app_id = mysqli_real_escape_string($conn, APP_ID);
 
     $base_where = "u.company_id = '$company_id' AND u.app_id = '$app_id'";
@@ -136,28 +137,25 @@ function approveEmployee($conn, $user_id, $username, $company_id) {
     }
 
     $now = date('Y-m-d H:i:s');
-    if (mysqli_query($conn, "UPDATE " . CORE_SCHEMA . ".app_user
+    mysqli_query($conn, "UPDATE " . CORE_SCHEMA . ".app_user
             SET account_status = 'verified', approved_by_user_id = '$username', approved_at = '$now',
                 updated_by = '$username', updated_at = '$now'
-            WHERE user_id = '$user_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'employee', $user_id, 'approved', $username);
+            WHERE user_id = '$user_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'employee', $user_id, 'approved', $username);
 
-        $approver_name = resolveDisplayName($conn, $username);
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_approved',
-            'source_module'      => 'employee',
-            'source_document_id' => $user_id,
-            'title'              => 'Akun Kamu Disetujui',
-            'body'               => "Akun kamu telah disetujui oleh $approver_name. Kamu sekarang bisa login dan mulai menggunakan Aluria.",
-            'created_by'         => $username,
-            'recipients'         => [$user_id],
-        ]);
+    $approver_name = resolveDisplayName($conn, $username);
+    notify($conn, [
+        'company_id'         => $company_id,
+        'type'               => 'approval_approved',
+        'source_module'      => 'employee',
+        'source_document_id' => $user_id,
+        'title'              => 'Akun Kamu Disetujui',
+        'body'               => "Akun kamu telah disetujui oleh $approver_name. Kamu sekarang bisa login dan mulai menggunakan Aluria.",
+        'created_by'         => $username,
+        'recipients'         => [$user_id],
+    ]);
 
-        jsonResponse(200, 'Employee approved successfully');
-    } else {
-        jsonResponse(500, 'Failed to approve employee', safeDbError($conn));
-    }
+    jsonResponse(200, 'Employee approved successfully');
 }
 
 function rejectEmployee($conn, $user_id, $input, $username, $company_id) {
@@ -178,28 +176,25 @@ function rejectEmployee($conn, $user_id, $input, $username, $company_id) {
     $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
 
-    if (mysqli_query($conn, "UPDATE " . CORE_SCHEMA . ".app_user
+    mysqli_query($conn, "UPDATE " . CORE_SCHEMA . ".app_user
             SET account_status = 'rejected', updated_by = '$username', updated_at = '$now'
-            WHERE user_id = '$user_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'employee', $user_id, 'rejected', $username, $notes);
+            WHERE user_id = '$user_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'employee', $user_id, 'rejected', $username, $notes);
 
-        $rejector_name = resolveDisplayName($conn, $username);
-        $reason_text   = $notes ? " Alasan: $notes." : '';
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_rejected',
-            'source_module'      => 'employee',
-            'source_document_id' => $user_id,
-            'title'              => 'Pendaftaran Akun Ditolak',
-            'body'               => "Pendaftaran akun kamu ditolak oleh $rejector_name.$reason_text",
-            'created_by'         => $username,
-            'recipients'         => [$user_id],
-        ]);
+    $rejector_name = resolveDisplayName($conn, $username);
+    $reason_text   = $notes ? " Alasan: $notes." : '';
+    notify($conn, [
+        'company_id'         => $company_id,
+        'type'               => 'approval_rejected',
+        'source_module'      => 'employee',
+        'source_document_id' => $user_id,
+        'title'              => 'Pendaftaran Akun Ditolak',
+        'body'               => "Pendaftaran akun kamu ditolak oleh $rejector_name.$reason_text",
+        'created_by'         => $username,
+        'recipients'         => [$user_id],
+    ]);
 
-        jsonResponse(200, 'Employee rejected successfully');
-    } else {
-        jsonResponse(500, 'Failed to reject employee', safeDbError($conn));
-    }
+    jsonResponse(200, 'Employee rejected successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -207,7 +202,7 @@ function rejectEmployee($conn, $user_id, $input, $username, $company_id) {
 $authUser    = requireAuth();
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -215,8 +210,8 @@ if (!$company_id) {
     exit;
 }
 
-$user_id    = !empty($action) ? $action : null;
-$sub_action = $parts[4] ?? '';
+$user_id    = !empty(route_action()) ? route_action() : null;
+$sub_action = route_param(4);
 
 try {
     $conn = getConn();
@@ -252,6 +247,11 @@ try {
     if ($method !== 'GET') {
         methodNotAllowed(['GET']);
         return;
+    }
+
+    // BE-HR-02: employee rows hold personal data (contact, employment). Reading them needs hr.employee.view.
+    if (!userHasPermission($conn, $app_role_id, 'hr.employee.view')) {
+        jsonResponse(403, 'You do not have permission to view employees');
     }
 
     if ($user_id) {

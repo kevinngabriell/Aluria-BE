@@ -1,6 +1,8 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/document_state.php';
+require_once __DIR__ . '/../../helpers/document_number.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
@@ -12,19 +14,6 @@ use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 
-function getCompanyCode($conn, $company_id) {
-    $result = mysqli_query($conn, "SELECT company_code FROM " . CORE_SCHEMA . ".app_company WHERE company_id = '$company_id' LIMIT 1");
-    $row = $result ? mysqli_fetch_assoc($result) : null;
-    return $row ? strtoupper($row['company_code']) : null;
-}
-
-function getSalesStatusIdByName($conn, $status_name) {
-    $status_name = mysqli_real_escape_string($conn, $status_name);
-    $result = mysqli_query($conn, "SELECT id FROM " . APP_SCHEMA . ".sales_status WHERE status_name = '$status_name' AND deleted_at IS NULL LIMIT 1");
-    $row = $result ? mysqli_fetch_assoc($result) : null;
-    return $row ? $row['id'] : null;
-}
-
 function generateSalesSppbNumber($conn, $company_id) {
     $company_code = getCompanyCode($conn, $company_id);
     if (!$company_code) {
@@ -32,16 +21,9 @@ function generateSalesSppbNumber($conn, $company_id) {
         return;
     }
 
-    $roman_months = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
-    $roman_month  = $roman_months[(int)date('n') - 1];
-    $year         = date('Y');
-
-    $pattern      = mysqli_real_escape_string($conn, "%/$company_code-SPPB/$roman_month/$year");
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_sppb WHERE company_id = '$company_id' AND sppb_display_number LIKE '$pattern'");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
-
-    $sequence            = str_pad((string)($total + 1), 3, '0', STR_PAD_LEFT);
-    $sppb_display_number = "$sequence/$company_code-SPPB/$roman_month/$year";
+    // BE-TRX-10: hanya preview. Nomor final dialokasikan server saat create (lihat createSalesSppb).
+    $template            = salesDocumentNumberTemplate($company_code, 'SPPB');
+    $sppb_display_number = previewDocumentNumber($conn, $company_id, 'sales_sppb', DOCUMENT_NUMBER_NO_TYPE, $template, DOCUMENT_NUMBER_SALES_DIGITS);
 
     jsonResponse(200, 'Sales SPPB number generated successfully', ['sppb_display_number' => $sppb_display_number]);
 }
@@ -53,7 +35,7 @@ function getAllSalesSppbs($conn, $company_id, $params) {
 
     $where = "ssp.company_id = '$company_id' AND ssp.deleted_at IS NULL";
     if ($search) {
-        $where .= " AND ssp.sppb_display_number LIKE '%$search%'";
+        $where .= " AND ssp.sppb_display_number LIKE '$search%'";
     }
     if (isset($params['status_id']) && trim($params['status_id']) !== '') {
         $status_id = mysqli_real_escape_string($conn, $params['status_id']);
@@ -77,8 +59,8 @@ function getAllSalesSppbs($conn, $company_id, $params) {
     }
 
     $from = APP_SCHEMA . ".sales_sppb ssp
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = ssp.customer_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = ssp.sales_order_id
+            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = ssp.customer_id AND c.company_id = ssp.company_id
+            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = ssp.sales_order_id AND so.company_id = ssp.company_id
             LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = ssp.status_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = ssp.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = ssp.updated_by
@@ -98,7 +80,7 @@ function getAllSalesSppbs($conn, $company_id, $params) {
             'pagination' => buildPagination($paging, $total),
         ]);
     } else {
-        jsonResponse(200, 'No sales SPPBs found', [
+        jsonResponse(200, 'Sales SPPBs found', [
             'data'       => [],
             'pagination' => buildPagination($paging, $total),
         ]);
@@ -106,7 +88,8 @@ function getAllSalesSppbs($conn, $company_id, $params) {
 }
 
 function createSalesSppb($conn, $input, $username, $company_id) {
-    $required = ['sppb_display_number', 'sales_order_id', 'sppb_date', 'customer_id', 'items'];
+    // BE-TRX-10: nomor SPPB tidak lagi dikirim client; server mengalokasikannya saat create.
+    $required = ['sales_order_id', 'sppb_date', 'customer_id', 'items'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
             jsonResponse(400, "$field is required");
@@ -119,6 +102,8 @@ function createSalesSppb($conn, $input, $username, $company_id) {
         return;
     }
 
+    $product_names = loadProductNamesByIds($conn, $company_id, array_map(fn($i) => is_array($i) ? ($i['product_id'] ?? '') : '', (array)$input['items']));
+
     foreach ($input['items'] as $item) {
         $item_required = ['send_to_address', 'send_date', 'product_name', 'quantity', 'uom_id'];
         foreach ($item_required as $field) {
@@ -128,23 +113,23 @@ function createSalesSppb($conn, $input, $username, $company_id) {
             }
         }
         if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
-            $product_id_check = mysqli_real_escape_string($conn, $item['product_id']);
-            $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_check' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-            if (mysqli_num_rows($product_check) === 0) {
+            if (!isset($product_names[strtolower(trim((string)$item['product_id']))])) {
                 jsonResponse(404, 'Product not found');
                 return;
             }
         }
     }
 
-    $sppb_display_number = trim(mysqli_real_escape_string($conn, $input['sppb_display_number']));
     $sales_order_id        = mysqli_real_escape_string($conn, $input['sales_order_id']);
-    $sppb_date             = mysqli_real_escape_string($conn, $input['sppb_date']);
+    $sppb_date             = mysqli_real_escape_string($conn, sqlDate($input['sppb_date'], 'sppb_date'));
     $customer_id           = mysqli_real_escape_string($conn, $input['customer_id']);
-
-    $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_sppb WHERE company_id = '$company_id' AND sppb_display_number = '$sppb_display_number' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($dup) > 0) {
-        jsonResponse(409, 'Sales SPPB already exists');
+    // BE-TRX-15: sales order dan customer harus milik company ini.
+    if (!isTenantRefValid($conn, 'sales_order', $input['sales_order_id'], $company_id)) {
+        jsonResponse(404, 'Sales order not found');
+        return;
+    }
+    if (!isTenantRefValid($conn, 'customer', $input['customer_id'], $company_id)) {
+        jsonResponse(404, 'Customer not found');
         return;
     }
 
@@ -163,8 +148,17 @@ function createSalesSppb($conn, $input, $username, $company_id) {
     $sales_sppb_id = generateUUID();
     $now           = date('Y-m-d H:i:s');
 
+    $company_code = getCompanyCode($conn, $company_id);
+    if (!$company_code) {
+        jsonResponse(404, 'Company not found');
+        return;
+    }
+
     $conn->begin_transaction();
     try {
+        $sppb_display_number = allocateDocumentNumber($conn, $company_id, 'sales_sppb', DOCUMENT_NUMBER_NO_TYPE,
+            salesDocumentNumberTemplate($company_code, 'SPPB'), DOCUMENT_NUMBER_SALES_DIGITS, $username);
+
         $sql = "INSERT INTO " . APP_SCHEMA . ".sales_sppb
                 (id, company_id, sppb_display_number, sales_order_id, sppb_date, customer_id, status_id, created_by, created_at)
                 VALUES
@@ -177,9 +171,9 @@ function createSalesSppb($conn, $input, $username, $company_id) {
         foreach ($input['items'] as $item) {
             $item_id         = generateUUID();
             $send_to_address = mysqli_real_escape_string($conn, $item['send_to_address']);
-            $send_date       = mysqli_real_escape_string($conn, $item['send_date']);
+            $send_date       = mysqli_real_escape_string($conn, sqlDate($item['send_date'], 'send_date'));
             $product_name    = mysqli_real_escape_string($conn, $item['product_name']);
-            $quantity        = mysqli_real_escape_string($conn, (string)$item['quantity']);
+            $quantity        = sqlPositiveDecimal($item['quantity'], 'quantity');
             $uom_id          = mysqli_real_escape_string($conn, $item['uom_id']);
             $description_sql = isset($item['description']) && trim($item['description']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['description']) . "'" : 'NULL';
 
@@ -190,10 +184,9 @@ function createSalesSppb($conn, $input, $username, $company_id) {
             $product_id_sql = 'NULL';
             if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
                 $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
-                $product_row = mysqli_query($conn, "SELECT product_name FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_val' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-                $product_row = $product_row ? mysqli_fetch_assoc($product_row) : null;
-                if ($product_row) {
-                    $product_name    = mysqli_real_escape_string($conn, $product_row['product_name']);
+                $master_key = strtolower(trim((string)$item['product_id']));
+                if (isset($product_names[$master_key])) {
+                    $product_name   = mysqli_real_escape_string($conn, $product_names[$master_key]);
                     $product_id_sql  = "'$product_id_val'";
                 }
             }
@@ -207,12 +200,22 @@ function createSalesSppb($conn, $input, $username, $company_id) {
             }
         }
 
+        // BE-TRX-16: SO harus Approved, customer sama, dan qty tidak melebihi sisa SO.
+        assertDocumentLinks($conn, $company_id, 'sales_sppb', $sales_sppb_id);
+
         insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'created', $username);
 
         $conn->commit();
-        jsonResponse(201, 'Sales SPPB created successfully', ['sales_sppb_id' => $sales_sppb_id]);
+        jsonResponse(201, 'Sales SPPB created successfully', ['sales_sppb_id' => $sales_sppb_id, 'sppb_display_number' => $sppb_display_number]);
+    } catch (BusinessRuleException $e) {
+        $conn->rollback();
+        jsonResponse($e->getCode() ?: 409, $e->getMessage());
     } catch (Exception $e) {
         $conn->rollback();
+        if (isDuplicateKeyException($e)) {
+            jsonResponse(409, 'Sales SPPB number already used, please try again');
+            return;
+        }
         jsonResponse(500, 'Failed to create sales SPPB', safeErrorResponse($e));
     }
 }
@@ -221,8 +224,8 @@ function getDetailSalesSppb($conn, $sales_sppb_id, $company_id) {
     $sales_sppb_id = mysqli_real_escape_string($conn, $sales_sppb_id);
 
     $from   = APP_SCHEMA . ".sales_sppb ssp
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = ssp.customer_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = ssp.sales_order_id
+            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = ssp.customer_id AND c.company_id = ssp.company_id
+            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = ssp.sales_order_id AND so.company_id = ssp.company_id
             LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = ssp.status_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = ssp.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = ssp.updated_by
@@ -252,14 +255,6 @@ function getDetailSalesSppb($conn, $sales_sppb_id, $company_id) {
 }
 
 function updateSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) {
-    $sales_sppb_id = mysqli_real_escape_string($conn, $sales_sppb_id);
-
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_sppb WHERE id = '$sales_sppb_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales SPPB not found');
-        return;
-    }
-
     $updates = [];
 
     $string_fields = ['sppb_display_number', 'customer_id'];
@@ -272,7 +267,7 @@ function updateSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) 
     }
 
     if (isset($input['sppb_date'])) {
-        $val = mysqli_real_escape_string($conn, $input['sppb_date']);
+        $val = mysqli_real_escape_string($conn, sqlDate($input['sppb_date'], 'sppb_date'));
         $updates[] = "sppb_date = '$val'";
     }
 
@@ -286,6 +281,7 @@ function updateSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) 
             jsonResponse(400, 'items must be a non-empty array');
             return;
         }
+        $product_names = loadProductNamesByIds($conn, $company_id, array_map(fn($i) => is_array($i) ? ($i['product_id'] ?? '') : '', (array)$input['items']));
         foreach ($input['items'] as $item) {
             $item_required = ['send_to_address', 'send_date', 'product_name', 'quantity', 'uom_id'];
             foreach ($item_required as $field) {
@@ -295,9 +291,7 @@ function updateSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) 
                 }
             }
             if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
-                $product_id_check = mysqli_real_escape_string($conn, $item['product_id']);
-                $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_check' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-                if (mysqli_num_rows($product_check) === 0) {
+                if (!isset($product_names[strtolower(trim((string)$item['product_id']))])) {
                     jsonResponse(404, 'Product not found');
                     return;
                 }
@@ -312,221 +306,198 @@ function updateSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) 
 
     $now = date('Y-m-d H:i:s');
 
-    $conn->begin_transaction();
-    try {
-        if (!empty($updates)) {
-            $header_updates   = $updates;
-            $header_updates[] = "updated_by = '$username'";
-            $header_updates[] = "updated_at = '$now'";
-            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb SET " . implode(', ', $header_updates) . " WHERE id = '$sales_sppb_id' AND company_id = '$company_id'")) {
-                throw new Exception(mysqli_error($conn));
-            }
-        }
+    withDocumentLock($conn, APP_SCHEMA . '.sales_sppb', APP_SCHEMA . '.sales_status', $sales_sppb_id, $company_id, ['Draft'], 'Sales SPPB', 'update',
+        function () use ($conn, $sales_sppb_id, $company_id, $username, $updates, $items_provided, $input, $now) {
+            $id_sql  = mysqli_real_escape_string($conn, $sales_sppb_id);
+            $cid_sql = mysqli_real_escape_string($conn, $company_id);
+            $user_sql = mysqli_real_escape_string($conn, $username);
 
-        if ($items_provided) {
-            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb_item SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE sales_sppb_id = '$sales_sppb_id' AND deleted_at IS NULL")) {
-                throw new Exception(mysqli_error($conn));
-            }
-
-            foreach ($input['items'] as $item) {
-                $item_id          = generateUUID();
-                $send_to_address  = mysqli_real_escape_string($conn, $item['send_to_address']);
-                $send_date        = mysqli_real_escape_string($conn, $item['send_date']);
-                $product_name     = mysqli_real_escape_string($conn, $item['product_name']);
-                $quantity         = mysqli_real_escape_string($conn, (string)$item['quantity']);
-                $uom_id           = mysqli_real_escape_string($conn, $item['uom_id']);
-                $description_sql  = isset($item['description']) && trim($item['description']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['description']) . "'" : 'NULL';
-
-                // product_id is optional; when provided it was already validated against
-                // this company's product master above, and the item's product_name is
-                // overwritten with the master's current name so the stored snapshot
-                // always matches the resolved product (P0-6).
-                $product_id_sql = 'NULL';
-                if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
-                    $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
-                    $product_row = mysqli_query($conn, "SELECT product_name FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_val' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-                    $product_row = $product_row ? mysqli_fetch_assoc($product_row) : null;
-                    if ($product_row) {
-                        $product_name    = mysqli_real_escape_string($conn, $product_row['product_name']);
-                        $product_id_sql  = "'$product_id_val'";
+            if (!empty($updates)) {
+                $header_updates   = $updates;
+                $header_updates[] = "updated_by = '$user_sql'";
+                $header_updates[] = "updated_at = '$now'";
+                try {
+                    if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb SET " . implode(', ', $header_updates) . " WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                        throw new Exception(mysqli_error($conn));
                     }
+                } catch (mysqli_sql_exception $e) {
+                    // BE-TRX-10: nomor SPPB yang diedit bentrok dengan dokumen lain = 409, bukan 500.
+                    if (isDuplicateKeyException($e)) {
+                        return ['code' => 409, 'message' => 'Sales SPPB number already used'];
+                    }
+                    throw $e;
                 }
+            }
 
-                $item_sql = "INSERT INTO " . APP_SCHEMA . ".sales_sppb_item
-                             (id, sales_sppb_id, send_to_address, send_date, product_name, product_id, quantity, uom_id, description, created_by, created_at)
-                             VALUES ('$item_id', '$sales_sppb_id', '$send_to_address', '$send_date', '$product_name', $product_id_sql, $quantity, '$uom_id', $description_sql, '$username', '$now')";
-
-                if (!mysqli_query($conn, $item_sql)) {
+            if ($items_provided) {
+                if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb_item SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now' WHERE sales_sppb_id = '$id_sql' AND deleted_at IS NULL")) {
                     throw new Exception(mysqli_error($conn));
                 }
+
+                foreach ($input['items'] as $item) {
+                    $item_id          = generateUUID();
+                    $send_to_address  = mysqli_real_escape_string($conn, $item['send_to_address']);
+                    $send_date        = mysqli_real_escape_string($conn, sqlDate($item['send_date'], 'send_date'));
+                    $product_name     = mysqli_real_escape_string($conn, $item['product_name']);
+                    $quantity         = sqlPositiveDecimal($item['quantity'], 'quantity');
+                    $uom_id           = mysqli_real_escape_string($conn, $item['uom_id']);
+                    $description_sql  = isset($item['description']) && trim($item['description']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['description']) . "'" : 'NULL';
+
+                    // product_id is optional; when provided it was already validated against
+                    // this company's product master above, and the item's product_name is
+                    // overwritten with the master's current name so the stored snapshot
+                    // always matches the resolved product (P0-6).
+                    $product_id_sql = 'NULL';
+                    if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
+                        $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
+                        $master_key = strtolower(trim((string)$item['product_id']));
+                        if (isset($product_names[$master_key])) {
+                            $product_name   = mysqli_real_escape_string($conn, $product_names[$master_key]);
+                            $product_id_sql = "'$product_id_val'";
+                        }
+                    }
+
+                    $item_sql = "INSERT INTO " . APP_SCHEMA . ".sales_sppb_item
+                                 (id, sales_sppb_id, send_to_address, send_date, product_name, product_id, quantity, uom_id, description, created_by, created_at)
+                                 VALUES ('$item_id', '$id_sql', '$send_to_address', '$send_date', '$product_name', $product_id_sql, $quantity, '$uom_id', $description_sql, '$user_sql', '$now')";
+                    if (!mysqli_query($conn, $item_sql)) {
+                        throw new Exception(mysqli_error($conn));
+                    }
+                }
             }
-        }
 
-        insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'updated', $username);
-
-        $conn->commit();
-        jsonResponse(200, 'Sales SPPB updated successfully');
-    } catch (Exception $e) {
-        $conn->rollback();
-        jsonResponse(500, 'Failed to update sales SPPB', safeErrorResponse($e));
-    }
+            // BE-TRX-16: item baru tidak boleh melebihi sisa SO, dan customer harus sama.
+            assertDocumentLinks($conn, $company_id, 'sales_sppb', $sales_sppb_id);
+            insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'updated', $username);
+            return ['code' => 200, 'message' => 'Sales SPPB updated successfully'];
+        });
 }
 
 function deleteSalesSppb($conn, $sales_sppb_id, $username, $company_id) {
-    $sales_sppb_id = mysqli_real_escape_string($conn, $sales_sppb_id);
+    withDocumentLock($conn, APP_SCHEMA . '.sales_sppb', APP_SCHEMA . '.sales_status', $sales_sppb_id, $company_id, ['Draft', 'Rejected'], 'Sales SPPB', 'delete',
+        function () use ($conn, $sales_sppb_id, $company_id, $username) {
+            $id_sql   = mysqli_real_escape_string($conn, $sales_sppb_id);
+            $cid_sql  = mysqli_real_escape_string($conn, $company_id);
+            $user_sql = mysqli_real_escape_string($conn, $username);
+            $now      = date('Y-m-d H:i:s');
 
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_sppb WHERE id = '$sales_sppb_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales SPPB not found');
-        return;
-    }
+            mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb_item
+                SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now'
+                WHERE sales_sppb_id = '$id_sql' AND deleted_at IS NULL");
 
-    $now = date('Y-m-d H:i:s');
-
-    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb_item
-        SET deleted_at = '$now', updated_by = '$username', updated_at = '$now'
-        WHERE sales_sppb_id = '$sales_sppb_id' AND deleted_at IS NULL");
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$sales_sppb_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'deleted', $username);
-        jsonResponse(200, 'Sales SPPB deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete sales SPPB', safeDbError($conn));
-    }
+            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now' WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                throw new Exception(mysqli_error($conn));
+            }
+            insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'deleted', $username);
+            return ['code' => 200, 'message' => 'Sales SPPB deleted successfully'];
+        });
 }
 
 function approveSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) {
-    $sales_sppb_id = mysqli_real_escape_string($conn, $sales_sppb_id);
-    $check = mysqli_query($conn, "SELECT ssp.sppb_display_number, ssp.created_by, c.customer_name
-            FROM " . APP_SCHEMA . ".sales_sppb ssp
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = ssp.customer_id
-            WHERE ssp.id = '$sales_sppb_id' AND ssp.company_id = '$company_id' AND ssp.deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales SPPB not found');
-        return;
-    }
-    $sales_sppb = mysqli_fetch_assoc($check);
-
-    $status_id = getSalesStatusIdByName($conn, 'Approved');
-    if (!$status_id) {
-        jsonResponse(500, 'Sales status "Approved" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_sppb',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Sales',
+        'label'        => 'Sales SPPB',
+        'action'       => 'approve',
+        'allowed'      => ['Draft'],
+        'target'       => 'Approved',
+        'stamp'        => 'approved',
+        'success'      => 'Sales SPPB approved successfully',
+        'pre'          => function (array &$ctx) use ($conn, $company_id, $sales_sppb_id) {
+            // BE-TRX-16: cek ulang saat approve (SO masih Approved, qty masih dalam sisa SO).
+            assertDocumentLinks($conn, $company_id, 'sales_sppb', $sales_sppb_id);
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb
-            SET status_id = '$status_id', approved_by = '$username', approved_at = '$now', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_sppb_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'approved', $username, $notes);
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT ssp.sppb_display_number, ssp.created_by, c.customer_name
+                FROM " . APP_SCHEMA . ".sales_sppb ssp
+                LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = ssp.customer_id AND c.company_id = ssp.company_id
+                WHERE ssp.id = '{$ctx['id_sql']}' AND ssp.company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
+            return null;
+        },
+        'after'        => function (array $ctx) use ($conn, $sales_sppb_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
+            $now = $ctx['now'];
+            insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'approved', $username, $notes);
 
-        $approver_name = resolveDisplayName($conn, $username);
-        $detail_link   = rtrim(APPROVAL_BASE_URL, '/') . '/sales/sales-sppb/' . $sales_sppb_id;
-
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_approved',
-            'source_module'      => 'sales_sppb',
-            'source_document_id' => $sales_sppb_id,
-            'title'              => 'Sales SPPB Disetujui',
-            'body'               => "Dokumen Sales SPPB *{$sales_sppb['sppb_display_number']}* telah *disetujui* oleh $approver_name pada " . formatIndonesianDate($now) . ', ' . date('H:i', strtotime($now)) . " WIB.\n\n" .
-                                     "Customer: {$sales_sppb['customer_name']}\n\n" .
-                                     "Lihat detail dokumen pada link berikut:\n$detail_link",
-            'created_by'         => $username,
-            'recipients'         => [$sales_sppb['created_by']],
-        ]);
-
-        jsonResponse(200, 'Sales SPPB approved successfully');
-    } else {
-        jsonResponse(500, 'Failed to approve sales SPPB', safeDbError($conn));
-    }
+            $approver_name = resolveDisplayName($conn, $username);
+            $detail_link   = rtrim(APPROVAL_BASE_URL, '/') . '/sales/sales-sppb/' . $sales_sppb_id;
+            notify($conn, [
+                'company_id'         => $company_id,
+                'type'               => 'approval_approved',
+                'source_module'      => 'sales_sppb',
+                'source_document_id' => $sales_sppb_id,
+                'title'              => 'Sales SPPB Disetujui',
+                'body'               => "Dokumen Sales SPPB *{$doc['sppb_display_number']}* telah *disetujui* oleh $approver_name pada " . formatIndonesianDate($now) . ', ' . date('H:i', strtotime($now)) . " WIB.\n\n" .
+                                         "Customer: {$doc['customer_name']}\n\n" .
+                                         "Lihat detail dokumen pada link berikut:\n$detail_link",
+                'created_by'         => $username,
+                'recipients'         => [$doc['created_by']],
+            ]);
+        },
+    ], $sales_sppb_id, $company_id, $username, $notes);
 }
 
 function rejectSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) {
-    $sales_sppb_id = mysqli_real_escape_string($conn, $sales_sppb_id);
-    $check = mysqli_query($conn, "SELECT sppb_display_number, created_by FROM " . APP_SCHEMA . ".sales_sppb WHERE id = '$sales_sppb_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales SPPB not found');
-        return;
-    }
-    $sales_sppb = mysqli_fetch_assoc($check);
-
-    $status_id = getSalesStatusIdByName($conn, 'Rejected');
-    if (!$status_id) {
-        jsonResponse(500, 'Sales status "Rejected" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_sppb',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Sales',
+        'label'        => 'Sales SPPB',
+        'action'       => 'reject',
+        'allowed'      => ['Draft'],
+        'target'       => 'Rejected',
+        'stamp'        => null,
+        'success'      => 'Sales SPPB rejected successfully',
+        'pre'          => function (array &$ctx) use ($conn) {
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT sppb_display_number, created_by FROM " . APP_SCHEMA . ".sales_sppb WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
+            return null;
+        },
+        'after'        => function (array $ctx) use ($conn, $sales_sppb_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
+            insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'rejected', $username, $notes);
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb
-            SET status_id = '$status_id', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_sppb_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'rejected', $username, $notes);
-
-        $rejector_name = resolveDisplayName($conn, $username);
-        $reason_text   = $notes ? " Alasan: $notes" : '';
-
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_rejected',
-            'source_module'      => 'sales_sppb',
-            'source_document_id' => $sales_sppb_id,
-            'title'              => 'Sales SPPB Ditolak',
-            'body'               => "Dokumen Sales SPPB *{$sales_sppb['sppb_display_number']}* *ditolak* oleh $rejector_name.$reason_text",
-            'created_by'         => $username,
-            'recipients'         => [$sales_sppb['created_by']],
-        ]);
-
-        jsonResponse(200, 'Sales SPPB rejected successfully');
-    } else {
-        jsonResponse(500, 'Failed to reject sales SPPB', safeDbError($conn));
-    }
+            $rejector_name = resolveDisplayName($conn, $username);
+            $reason_text   = $notes ? " Alasan: $notes" : '';
+            notify($conn, [
+                'company_id'         => $company_id,
+                'type'               => 'approval_rejected',
+                'source_module'      => 'sales_sppb',
+                'source_document_id' => $sales_sppb_id,
+                'title'              => 'Sales SPPB Ditolak',
+                'body'               => "Dokumen Sales SPPB *{$doc['sppb_display_number']}* *ditolak* oleh $rejector_name.$reason_text",
+                'created_by'         => $username,
+                'recipients'         => [$doc['created_by']],
+            ]);
+        },
+    ], $sales_sppb_id, $company_id, $username, $notes);
 }
 
 function reviseSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) {
-    $sales_sppb_id = mysqli_real_escape_string($conn, $sales_sppb_id);
-    $check = mysqli_query($conn, "SELECT ss.status_name FROM " . APP_SCHEMA . ".sales_sppb ssp
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = ssp.status_id
-            WHERE ssp.id = '$sales_sppb_id' AND ssp.company_id = '$company_id' AND ssp.deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales SPPB not found');
-        return;
-    }
-
-    $sales_sppb = mysqli_fetch_assoc($check);
-    if ($sales_sppb['status_name'] !== 'Rejected') {
-        jsonResponse(400, 'Only rejected sales SPPBs can be revised');
-        return;
-    }
-
-    $status_id = getSalesStatusIdByName($conn, 'Draft');
-    if (!$status_id) {
-        jsonResponse(500, 'Default sales status "Draft" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb
-            SET status_id = '$status_id', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_sppb_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'revised', $username, $notes);
-        jsonResponse(200, 'Sales SPPB revised successfully');
-    } else {
-        jsonResponse(500, 'Failed to revise sales SPPB', safeDbError($conn));
-    }
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_sppb',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Default sales',
+        'label'        => 'Sales SPPB',
+        'action'       => 'revise',
+        'allowed'      => ['Rejected'],
+        'target'       => 'Draft',
+        'stamp'        => null,
+        'success'      => 'Sales SPPB revised successfully',
+        'after'        => function (array $ctx) use ($conn, $sales_sppb_id, $company_id, $username, $notes) {
+            insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'revised', $username, $notes);
+        },
+    ], $sales_sppb_id, $company_id, $username, $notes);
 }
 
 function exportSalesSppb($conn, $sales_sppb_id, $company_id) {
     $sales_sppb_id = mysqli_real_escape_string($conn, $sales_sppb_id);
 
     $from   = APP_SCHEMA . ".sales_sppb ssp
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = ssp.customer_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = ssp.sales_order_id
+            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = ssp.customer_id AND c.company_id = ssp.company_id
+            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = ssp.sales_order_id AND so.company_id = ssp.company_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = ssp.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = ssp.approved_by";
     $result = mysqli_query($conn, "SELECT ssp.*, c.customer_name, so.so_display_number,
@@ -625,7 +596,8 @@ function exportSalesSppb($conn, $sales_sppb_id, $company_id) {
 $authUser   = requireAuth();
 $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
-$username   = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username   = currentActorId($authUser);
+requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'sales_sppb', $method);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -633,8 +605,8 @@ if (!$company_id) {
     exit;
 }
 
-$sales_sppb_id = !empty($action) ? $action : null;
-$sub_action    = $parts[4] ?? '';
+$sales_sppb_id = !empty(route_action()) ? route_action() : null;
+$sub_action    = route_param(4);
 
 try {
     $conn = getConn();

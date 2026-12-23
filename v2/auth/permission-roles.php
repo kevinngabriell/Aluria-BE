@@ -3,9 +3,6 @@ require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../helpers/auth_response.php';
 require_once __DIR__ . '/../helpers/permission.php';
 
-header('X-Content-Type-Options: nosniff');
-header('X-Frame-Options: DENY');
-header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
 function getRolesForPermission($conn, string $permission_key): void {
     $stmt = $conn->prepare(
@@ -120,9 +117,9 @@ try {
         exit;
     }
     $params     = $_GET;
-    $sub_action = $parts[4] ?? '';
+    $sub_action = route_param(4);
 
-    if ($action === 'roles') {
+    if (route_action() === 'roles') {
         $keys_param = trim($params['keys'] ?? '');
         if ($keys_param === '') {
             authResponse(400, 'The keys query parameter is required.');
@@ -145,7 +142,7 @@ try {
 
         getRolesForPermissions($conn, $permission_keys);
     } else {
-        $permission_key = $action;
+        $permission_key = route_action();
         if ($permission_key === '' || $sub_action !== 'roles') {
             authResponse(404, 'Route not found');
             exit;

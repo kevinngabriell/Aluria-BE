@@ -5,9 +5,10 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllCurrencies($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -72,11 +73,8 @@ function createCurrency($conn, $input, $username) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".currency (id, currency_code, currency_symbol, currency_name, created_by, created_at)
             VALUES ('$currency_id', '$currency_code', '$currency_symbol', $currency_name_sql, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Currency created successfully', ['currency_id' => $currency_id]);
-    } else {
-        jsonResponse(500, 'Failed to create currency', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Currency created successfully', ['currency_id' => $currency_id]);
 }
 
 function getDetailCurrency($conn, $currency_id) {
@@ -142,11 +140,8 @@ function updateCurrency($conn, $currency_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".currency SET " . implode(', ', $updates) . " WHERE id = '$currency_id'")) {
-        jsonResponse(200, 'Currency updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update currency', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".currency SET " . implode(', ', $updates) . " WHERE id = '$currency_id'");
+    jsonResponse(200, 'Currency updated successfully');
 }
 
 function deleteCurrency($conn, $currency_id, $username) {
@@ -160,19 +155,17 @@ function deleteCurrency($conn, $currency_id, $username) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".currency SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$currency_id'")) {
-        jsonResponse(200, 'Currency deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete currency', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".currency SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$currency_id'");
+    jsonResponse(200, 'Currency deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.currency.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -180,7 +173,7 @@ if (!$company_id) {
     exit;
 }
 
-$currency_id = !empty($action) ? $action : null;
+$currency_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -193,14 +186,14 @@ try {
                 getDetailCurrency($conn, $currency_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.currency.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updateCurrency($conn, $currency_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.currency.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deleteCurrency($conn, $currency_id, $username);
@@ -214,7 +207,7 @@ try {
                 getAllCurrencies($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.currency.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

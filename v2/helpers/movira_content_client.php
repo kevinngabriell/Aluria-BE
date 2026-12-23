@@ -14,13 +14,39 @@
 require_once __DIR__ . '/error_handler.php';
 
 /**
- * @param string $method 'GET' or 'POST'
- * @param string $path   Path under Movira's /api/v2/ base, e.g. 'app/content/pending'
- * @param array  $query  Query string params (GET)
- * @param array|null $body JSON body (POST)
- * @return array Decoded 'data' from Movira's response
+ * Opsi TLS untuk semua panggilan ke Movira. Verifikasi TLS selalu aktif di environment mana pun (BE-CORE-14):
+ * client secret ikut dikirim di header, jadi TLS yang tidak diverifikasi memungkinkan MITM mencurinya.
+ * Dev yang memakai sertifikat self-signed mengisi SSO_CA_BUNDLE dengan path CA bundle-nya.
  */
-function moviraContentRequest(string $method, string $path, array $query = [], ?array $body = null): array {
+function moviraTlsOptions(): array {
+    $opts = [
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+    ];
+    $ca_bundle = trim((string)($_ENV['SSO_CA_BUNDLE'] ?? ''));
+    if ($ca_bundle !== '') {
+        $opts[CURLOPT_CAINFO] = $ca_bundle;
+    }
+    return $opts;
+}
+
+/**
+ * Single transport for every call to Movira's /api/v2/ API (BE-CORE-28): base URL, app-client headers,
+ * TLS options, JSON body, and JSON decoding. Used by SSO exchange and the pushed-content client.
+ *
+ * It does not pick the client-facing message. It returns the status and decoded body, or `error`:
+ *   'unreachable'   cURL failed (no response)           -> caller answers 502
+ *   'invalid_json'  response body is not a JSON object  -> caller answers 502
+ *   null            a JSON object came back; check http_code and decoded['success'] in the caller
+ * Upstream details are written to the request log only, never to the client (BE-CORE-14).
+ *
+ * @param string $method 'GET' or 'POST'
+ * @param string $path   Path under Movira's /api/v2/ base, e.g. 'app/content/pending' or 'sso/exchange'
+ * @param array  $query  Query string params
+ * @param array|null $body JSON body (POST)
+ * @return array{http_code:int, decoded:array, error:?string}
+ */
+function moviraRequest(string $method, string $path, array $query = [], ?array $body = null): array {
     $movira_api_url = $_ENV['SSO_MOVIRA_API_URL'] ?? '';
     $client_id      = $_ENV['SSO_CLIENT_ID'] ?? '';
     $client_secret  = $_ENV['SSO_CLIENT_SECRET'] ?? '';
@@ -40,63 +66,69 @@ function moviraContentRequest(string $method, string $path, array $query = [], ?
         $url .= '?' . http_build_query($query);
     }
 
-    $headers = [
-        'Content-Type: application/json',
-        'X-Client-Id: ' . $client_id,
-        'X-Client-Secret: ' . $client_secret,
-        'X-Request-ID: ' . requestId(),
-    ];
-
     $ch = curl_init($url);
     $opts = [
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_HTTPHEADER     => $headers,
+        CURLOPT_HTTPHEADER     => [
+            'Content-Type: application/json',
+            'X-Client-Id: ' . $client_id,
+            'X-Client-Secret: ' . $client_secret,
+            'X-Request-ID: ' . requestId(),
+        ],
         CURLOPT_TIMEOUT        => 15,
         CURLOPT_CONNECTTIMEOUT => 10,
-        CURLOPT_SSL_VERIFYPEER => APP_ENV === 'production',
     ];
-
     if ($method === 'POST') {
         $opts[CURLOPT_POST]       = true;
         $opts[CURLOPT_POSTFIELDS] = json_encode($body ?? []);
     }
-
-    curl_setopt_array($ch, $opts);
+    // `+`, not array_merge(): array_merge() renumbers integer keys, and CURLOPT_* constants are integers,
+    // which made curl_setopt_array() throw ValueError on every Movira call.
+    curl_setopt_array($ch, $opts + moviraTlsOptions());
 
     $response_body = curl_exec($ch);
-    $http_code     = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $http_code     = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $curl_error    = curl_error($ch);
     curl_close($ch);
 
     if ($response_body === false) {
-        $exception = new Exception("Movira content API cURL error ($path): $curl_error");
-        setRequestException($exception);
-        errorResponse(502, 'Unable to reach Movira. Please try again.', [
-            'curl_error' => $curl_error,
-        ]);
+        setRequestException(new Exception("Movira request ($method $path) cURL error: $curl_error"));
+        return ['http_code' => 0, 'decoded' => [], 'error' => 'unreachable'];
     }
 
     $decoded = json_decode($response_body, true);
     if (!is_array($decoded)) {
-        $exception = new Exception("Movira content API ($path) returned invalid JSON: " . substr($response_body, 0, 500));
-        setRequestException($exception);
-        errorResponse(502, 'Movira returned an invalid response. Please try again.', [
-            'raw_response' => APP_ENV === 'development' ? substr($response_body, 0, 500) : null,
-        ]);
+        setRequestException(new Exception("Movira request ($method $path) returned invalid JSON: " . substr($response_body, 0, 500)));
+        return ['http_code' => $http_code, 'decoded' => [], 'error' => 'invalid_json'];
     }
 
+    return ['http_code' => $http_code, 'decoded' => $decoded, 'error' => null];
+}
+
+/**
+ * Pushed-content call. Every failure becomes a generic 502 for the client (BE-CORE-14): a 401 from
+ * Movira means wrong client credentials, and the FE would read that as an expired session.
+ *
+ * @return array Decoded 'data' from Movira's response
+ */
+function moviraContentRequest(string $method, string $path, array $query = [], ?array $body = null): array {
+    $res = moviraRequest($method, $path, $query, $body);
+
+    if ($res['error'] === 'unreachable') {
+        errorResponse(502, 'Unable to reach Movira. Please try again.');
+    }
+    if ($res['error'] === 'invalid_json') {
+        errorResponse(502, 'Movira returned an invalid response. Please try again.');
+    }
+
+    $http_code = $res['http_code'];
+    $decoded   = $res['decoded'];
     if ($http_code < 200 || $http_code >= 300 || !isset($decoded['success']) || $decoded['success'] !== true) {
-        $error_code    = $decoded['error']['code'] ?? 'ERR_MOVIRA_CONTENT_UNKNOWN';
-        $error_message = $decoded['error']['message'] ?? 'Movira content request failed';
-        $error_details = $decoded['error']['details'] ?? [];
+        $error_code    = is_string($decoded['error']['code'] ?? null) ? $decoded['error']['code'] : 'ERR_MOVIRA_CONTENT_UNKNOWN';
+        $error_message = is_string($decoded['error']['message'] ?? null) ? $decoded['error']['message'] : 'Movira content request failed';
 
-        setRequestOutcome($http_code >= 400 && $http_code < 600 ? $http_code : 502, $error_code, $error_message);
-
-        errorResponse($http_code >= 400 && $http_code < 600 ? $http_code : 502, $error_message, [
-            'movira_error_code'    => $error_code,
-            'movira_error_message' => $error_message,
-            'details'              => $error_details,
-        ]);
+        setRequestException(new Exception("Movira content API ($path) HTTP $http_code, $error_code: $error_message"));
+        errorResponse(502, 'Movira is temporarily unavailable. Please try again.');
     }
 
     return $decoded['data'] ?? [];

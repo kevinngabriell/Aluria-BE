@@ -1,0 +1,128 @@
+<?php
+
+require_once __DIR__ . '/general_journal.php';
+require_once __DIR__ . '/sql_numeric.php';
+require_once __DIR__ . '/db.php';
+
+// ── Jurnal voucher kas/bank (D, C) ───────────────────────────────────────────
+// Nilai voucher (finance_transaction.amount dan finance_transaction_detail.amount) dinyatakan dalam
+// mata uang rekening bank. Buku besar dan laporan selalu IDR, jadi setiap baris dikonversi dengan
+// finance_transaction.exchange_rate (1 untuk rekening IDR) saat voucher di-approve dan diposting.
+//
+// Tanda mengikuti general_journal: amount positif = menambah saldo normal akun.
+//   - Sisi bank (asset): kas masuk (category_type 'debit') = +, kas keluar ('credit') = -.
+//   - Sisi lawan: selalu positif, karena detailnya sudah berupa nilai normal akun.
+// Pembulatan per baris ke sen. Selisih pembulatan dimasukkan ke sisi lawan terbesar, jadi tidak
+// perlu akun selisih kurs untuk voucher.
+
+class VoucherJournalException extends RuntimeException {}
+
+// Kurs voucher yang akan disimpan. Rekening IDR selalu 1. Rekening valas wajib kurs > 0.
+// Mengembalikan string desimal, atau null kalau input tidak valid.
+function financeTransactionRateSql(?string $currency_code, $input_rate): ?string {
+    if (strtoupper((string)$currency_code) === '' || strtoupper((string)$currency_code) === 'IDR') {
+        return '1';
+    }
+    if ($input_rate === null || $input_rate === '' || !isSqlDecimal($input_rate, false)) {
+        return null;
+    }
+    $rate = (string)$input_rate;
+    return bccomp($rate, '0', 6) > 0 ? $rate : null;
+}
+
+// $details: [['account_code_id' => ..., 'amount' => ..., 'account_type' => ...], ...]
+// Mengembalikan baris siap pakai untuk postGeneralJournalEntry().
+function buildVoucherJournalLines(string $bank_account_code_id, string $voucher_amount, string $exchange_rate, string $category_type, array $details): array {
+    if (!in_array($category_type, ['debit', 'credit'], true)) {
+        throw new VoucherJournalException("category_type tidak dikenal: $category_type");
+    }
+    if (bccomp($exchange_rate, '0', 6) <= 0) {
+        throw new VoucherJournalException('exchange_rate voucher harus lebih besar dari 0');
+    }
+    if (!$details) {
+        throw new VoucherJournalException('Voucher tidak punya detail akun');
+    }
+
+    $bank_idr  = roundMoneyHalfUp(bcmul($voucher_amount, $exchange_rate, 6), 2);
+    $bank_line = $category_type === 'debit' ? $bank_idr : bcmul($bank_idr, '-1', 2);
+
+    $counters = [];
+    foreach ($details as $detail) {
+        $counters[] = [
+            'account_code_id' => (string)$detail['account_code_id'],
+            'amount'          => roundMoneyHalfUp(bcmul((string)$detail['amount'], $exchange_rate, 6), 2),
+            'debit_normal'    => in_array($detail['account_type'], ['asset', 'expense'], true),
+        ];
+    }
+
+    // Jumlah dalam bentuk debit-equivalent harus nol. Selisihnya (sen) dibebankan ke sisi lawan terbesar.
+    $debit_sum = $bank_line;
+    foreach ($counters as $counter) {
+        $debit_sum = bcadd($debit_sum, $counter['debit_normal'] ? $counter['amount'] : bcmul($counter['amount'], '-1', 2), 2);
+    }
+    if (bccomp($debit_sum, '0', 2) !== 0) {
+        $largest = 0;
+        foreach ($counters as $i => $counter) {
+            if (bccomp($counter['amount'], $counters[$largest]['amount'], 2) > 0) $largest = $i;
+        }
+        $counter = &$counters[$largest];
+        $counter['amount'] = $counter['debit_normal']
+            ? bcsub($counter['amount'], $debit_sum, 2)
+            : bcadd($counter['amount'], $debit_sum, 2);
+        unset($counter);
+    }
+
+    $lines = [['account_code_id' => $bank_account_code_id, 'amount' => $bank_line]];
+    foreach ($counters as $counter) {
+        $lines[] = ['account_code_id' => $counter['account_code_id'], 'amount' => $counter['amount']];
+    }
+    return $lines;
+}
+
+// Memposting jurnal untuk satu voucher yang sudah posted. Idempoten: kalau sudah ada jurnal aktif
+// untuk voucher ini, tidak diposting ulang. Wajib dipanggil di dalam transaksi pemanggil.
+// Mengembalikan id jurnal, atau null kalau sudah pernah diposting.
+function postFinanceTransactionJournal($conn, string $company_id, string $finance_transaction_id, string $username): ?string {
+    $existing = dbOne($conn, "SELECT id FROM " . APP_SCHEMA . ".general_journal
+        WHERE company_id = ? AND source_module = 'finance_transaction' AND source_document_id = ? AND deleted_at IS NULL LIMIT 1",
+        [$company_id, $finance_transaction_id]);
+    if ($existing) return null;
+
+    $voucher = dbOne($conn, "SELECT ft.voucher_number, ft.transaction_date, ft.amount, ft.exchange_rate, ft.memo,
+            ba.account_code_id AS bank_account_code_id, fc.category_type, cur.currency_code
+        FROM " . APP_SCHEMA . ".finance_transaction ft
+        JOIN " . APP_SCHEMA . ".bank_account ba ON ba.id = ft.bank_account_id
+        LEFT JOIN " . APP_SCHEMA . ".finance_category fc ON fc.id = ft.finance_category_id
+        LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
+        WHERE ft.id = ? AND ft.company_id = ? AND ft.deleted_at IS NULL LIMIT 1", [$finance_transaction_id, $company_id]);
+    if (!$voucher) {
+        throw new VoucherJournalException('Voucher tidak ditemukan saat posting jurnal');
+    }
+    if (!$voucher['bank_account_code_id']) {
+        throw new VoucherJournalException('Rekening bank belum dipetakan ke akun GL (account_code_id), sehingga voucher tidak bisa diposting.');
+    }
+
+    $currency = strtoupper((string)($voucher['currency_code'] ?? 'IDR'));
+    if ($currency === '' || $currency === 'IDR') {
+        $rate = '1'; // rekening IDR: kurs yang tersimpan diabaikan
+    } else {
+        $rate = $voucher['exchange_rate'];
+        if ($rate === null || bccomp((string)$rate, '0', 6) <= 0) {
+            throw new VoucherJournalException("exchange_rate wajib diisi untuk voucher rekening $currency.");
+        }
+        $rate = (string)$rate;
+    }
+
+    $details = dbAll($conn, "SELECT ftd.account_code_id, ftd.amount, ac.account_type
+        FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
+        JOIN " . APP_SCHEMA . ".account_code ac ON ac.id = ftd.account_code_id
+        WHERE ftd.finance_transaction_id = ? AND ftd.deleted_at IS NULL", [$finance_transaction_id]);
+
+    $lines = buildVoucherJournalLines((string)$voucher['bank_account_code_id'], (string)$voucher['amount'], (string)$rate,
+        (string)$voucher['category_type'], $details);
+
+    $label = $voucher['voucher_number'] ?: $finance_transaction_id;
+    $memo  = "Voucher kas/bank $label" . ($currency !== 'IDR' ? " (valas $currency @ kurs $rate)" : '');
+    return postGeneralJournalEntry($conn, $company_id, substr((string)$voucher['transaction_date'], 0, 10), $memo,
+        'finance_transaction', $finance_transaction_id, $lines, $username);
+}

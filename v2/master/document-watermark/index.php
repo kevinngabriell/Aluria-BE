@@ -14,9 +14,10 @@ function isOwnedFileKey(string $key, string $company_id): bool {
 }
 
 function getAllDocumentWatermarks($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     $where = "dw.company_id = '$company_id' AND dw.deleted_at IS NULL";
 
@@ -28,10 +29,6 @@ function getAllDocumentWatermarks($conn, $company_id, $params) {
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
             FROM $from WHERE $where ORDER BY dw.created_at DESC LIMIT $limit OFFSET $offset");
-    if (!$result) {
-        jsonResponse(500, 'Failed to load document watermarks', safeDbError($conn));
-        return;
-    }
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".document_watermark dw WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
@@ -89,10 +86,6 @@ function createDocumentWatermark($conn, $input, $username, $company_id) {
     $stmt = $conn->prepare(
         "INSERT INTO " . APP_SCHEMA . ".document_watermark (id, company_id, watermark_name, watermark, file_key, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
     );
-    if (!$stmt) {
-        jsonResponse(500, 'Failed to create document watermark', safeDbError($conn));
-        return;
-    }
 
     $null = null;
     $stmt->bind_param('sssbsss', $document_watermark_id, $company_id, $watermark_name, $null, $file_key_value, $username, $now);
@@ -100,13 +93,9 @@ function createDocumentWatermark($conn, $input, $username, $company_id) {
         $stmt->send_long_data(3, $watermark);
     }
 
-    if ($stmt->execute()) {
-        $stmt->close();
-        jsonResponse(201, 'Document watermark created successfully', ['document_watermark_id' => $document_watermark_id]);
-    } else {
-        $stmt->close();
-        jsonResponse(500, 'Failed to create document watermark', safeDbError($conn));
-    }
+    $stmt->execute();
+    $stmt->close();
+    jsonResponse(201, 'Document watermark created successfully', ['document_watermark_id' => $document_watermark_id]);
 }
 
 function getDetailDocumentWatermark($conn, $document_watermark_id, $company_id) {
@@ -200,10 +189,6 @@ function updateDocumentWatermark($conn, $document_watermark_id, $input, $usernam
     $stmt = $conn->prepare(
         "UPDATE " . APP_SCHEMA . ".document_watermark SET " . implode(', ', $updates) . " WHERE id = ? AND company_id = ?"
     );
-    if (!$stmt) {
-        jsonResponse(500, 'Failed to update document watermark', safeDbError($conn));
-        return;
-    }
 
     $types = str_repeat('s', count($values));
     if ($watermark_index !== null) {
@@ -214,13 +199,9 @@ function updateDocumentWatermark($conn, $document_watermark_id, $input, $usernam
         $stmt->send_long_data($watermark_index, $watermark);
     }
 
-    if ($stmt->execute()) {
-        $stmt->close();
-        jsonResponse(200, 'Document watermark updated successfully');
-    } else {
-        $stmt->close();
-        jsonResponse(500, 'Failed to update document watermark', safeDbError($conn));
-    }
+    $stmt->execute();
+    $stmt->close();
+    jsonResponse(200, 'Document watermark updated successfully');
 }
 
 function deleteDocumentWatermark($conn, $document_watermark_id, $username, $company_id) {
@@ -234,19 +215,17 @@ function deleteDocumentWatermark($conn, $document_watermark_id, $username, $comp
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".document_watermark SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$document_watermark_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Document watermark deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete document watermark', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".document_watermark SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$document_watermark_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Document watermark deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.document_watermark.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -254,7 +233,7 @@ if (!$company_id) {
     exit;
 }
 
-$document_watermark_id = !empty($action) ? $action : null;
+$document_watermark_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();

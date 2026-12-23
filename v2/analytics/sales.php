@@ -1,8 +1,10 @@
 <?php
 
+require_once __DIR__ . '/../helpers/fx_rate.php'; // v77: omset dalam IDR
+
 function buildSalesSummary($conn, $company_id, $ytd_from, $ytd_to) {
     $result = mysqli_query($conn, "SELECT
-            COALESCE(SUM(sii.quantity * sii.unit_price), 0) AS revenue,
+            COALESCE(SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . "), 0) AS revenue,
             COUNT(DISTINCT si.sales_order_id) AS order_count
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
@@ -33,7 +35,7 @@ function buildSalesMonthly($conn, $company_id, $monthly_from, $monthly_to) {
     }
 
     $result = mysqli_query($conn, "SELECT DATE_FORMAT(si.invoice_date, '%Y-%m') AS ym,
-            SUM(sii.quantity * sii.unit_price) AS total
+            SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . ") AS total
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
         WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
@@ -48,7 +50,7 @@ function buildSalesMonthly($conn, $company_id, $monthly_from, $monthly_to) {
 
 function buildSalesTopProducts($conn, $company_id, $default_from, $default_to) {
     $result = mysqli_query($conn, "SELECT sii.product_name,
-            SUM(sii.quantity * sii.unit_price) AS total_sales
+            SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . ") AS total_sales
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
         WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL

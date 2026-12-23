@@ -5,9 +5,10 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllWarehouseLocations($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -71,11 +72,8 @@ function createWarehouseLocation($conn, $input, $username, $company_id) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".warehouse_location (id, company_id, location_name, address, created_by, created_at)
             VALUES ('$warehouse_location_id', '$company_id', '$location_name', $address_sql, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Warehouse location created successfully', ['warehouse_location_id' => $warehouse_location_id]);
-    } else {
-        jsonResponse(500, 'Failed to create warehouse location', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Warehouse location created successfully', ['warehouse_location_id' => $warehouse_location_id]);
 }
 
 function getDetailWarehouseLocation($conn, $warehouse_location_id, $company_id) {
@@ -134,11 +132,8 @@ function updateWarehouseLocation($conn, $warehouse_location_id, $input, $usernam
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_location SET " . implode(', ', $updates) . " WHERE id = '$warehouse_location_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Warehouse location updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update warehouse location', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_location SET " . implode(', ', $updates) . " WHERE id = '$warehouse_location_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Warehouse location updated successfully');
 }
 
 function deleteWarehouseLocation($conn, $warehouse_location_id, $username, $company_id) {
@@ -152,19 +147,17 @@ function deleteWarehouseLocation($conn, $warehouse_location_id, $username, $comp
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_location SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$warehouse_location_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Warehouse location deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete warehouse location', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_location SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$warehouse_location_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Warehouse location deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.warehouse_location.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -172,7 +165,7 @@ if (!$company_id) {
     exit;
 }
 
-$warehouse_location_id = !empty($action) ? $action : null;
+$warehouse_location_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();

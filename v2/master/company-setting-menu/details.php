@@ -1,4 +1,14 @@
 <?php
+// Included only from master/company-setting-menu/index.php, after requireAuth() has set $conn,
+// $method, $company_id, $username, $app_role_id and $company_setting_menu_id. Refuse a direct
+// request before anything loads, so this file never runs queries without an authenticated company
+// context (BE-MST-03). Plain output here: general.php opens the DB connection when it is loaded.
+if (!isset($conn, $method, $company_id, $username, $company_setting_menu_id)) {
+    http_response_code(404);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode(['status_code' => 404, 'status_message' => 'Route not found', 'data' => []]);
+    exit;
+}
 
 function verifySettingMenu($conn, $setting_menu_id, $company_id) {
     $setting_menu_id = mysqli_real_escape_string($conn, $setting_menu_id);
@@ -12,9 +22,13 @@ function getAllCompanySettingDetails($conn, $setting_menu_id, $company_id, $para
         return;
     }
 
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+
+    $page   = $paging['page'];
+
+    $limit  = $paging['limit'];
+
+    $offset = $paging['offset'];
 
     $setting_menu_id = mysqli_real_escape_string($conn, $setting_menu_id);
     $where = "csd.setting_menu_id = '$setting_menu_id' AND csd.deleted_at IS NULL";
@@ -81,11 +95,8 @@ function createCompanySettingDetail($conn, $setting_menu_id, $input, $username, 
             (id, setting_menu_id, is_tab, tab_count, is_data, data_url, is_can_new, created_by, created_at)
             VALUES ('$company_setting_detail_id', '$setting_menu_id', $is_tab, $tab_count, $is_data, '$data_url', $is_can_new, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Company setting detail created successfully', ['company_setting_detail_id' => $company_setting_detail_id]);
-    } else {
-        jsonResponse(500, 'Failed to create company setting detail', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Company setting detail created successfully', ['company_setting_detail_id' => $company_setting_detail_id]);
 }
 
 function getDetailCompanySettingDetail($conn, $setting_menu_id, $company_setting_detail_id, $company_id) {
@@ -169,11 +180,8 @@ function updateCompanySettingDetail($conn, $setting_menu_id, $company_setting_de
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".company_setting_detail SET " . implode(', ', $updates) . " WHERE id = '$company_setting_detail_id' AND setting_menu_id = '$setting_menu_id'")) {
-        jsonResponse(200, 'Company setting detail updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update company setting detail', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".company_setting_detail SET " . implode(', ', $updates) . " WHERE id = '$company_setting_detail_id' AND setting_menu_id = '$setting_menu_id'");
+    jsonResponse(200, 'Company setting detail updated successfully');
 }
 
 function deleteCompanySettingDetail($conn, $setting_menu_id, $company_setting_detail_id, $username, $company_id) {
@@ -193,18 +201,15 @@ function deleteCompanySettingDetail($conn, $setting_menu_id, $company_setting_de
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".company_setting_detail SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$company_setting_detail_id' AND setting_menu_id = '$setting_menu_id'")) {
-        jsonResponse(200, 'Company setting detail deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete company setting detail', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".company_setting_detail SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$company_setting_detail_id' AND setting_menu_id = '$setting_menu_id'");
+    jsonResponse(200, 'Company setting detail deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 // Reached via company-setting-menu/index.php as {module}/{setting_menu_id}/details[/{detail_id}]
 // $conn, $method, $company_setting_menu_id, $company_id, $username, $parts are inherited from index.php
 
-$company_setting_detail_id = $parts[5] ?? null;
+$company_setting_detail_id = route_param_or_null(5);
 
 if ($company_setting_detail_id) {
     switch ($method) {

@@ -5,9 +5,10 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllPaymentTerms($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -71,11 +72,8 @@ function createPaymentTerm($conn, $input, $username) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".payment_term (id, term_name, days, created_by, created_at)
             VALUES ('$payment_term_id', '$term_name', $days_sql, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Payment term created successfully', ['payment_term_id' => $payment_term_id]);
-    } else {
-        jsonResponse(500, 'Failed to create payment term', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Payment term created successfully', ['payment_term_id' => $payment_term_id]);
 }
 
 function getDetailPaymentTerm($conn, $payment_term_id) {
@@ -127,11 +125,8 @@ function updatePaymentTerm($conn, $payment_term_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".payment_term SET " . implode(', ', $updates) . " WHERE id = '$payment_term_id'")) {
-        jsonResponse(200, 'Payment term updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update payment term', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".payment_term SET " . implode(', ', $updates) . " WHERE id = '$payment_term_id'");
+    jsonResponse(200, 'Payment term updated successfully');
 }
 
 function deletePaymentTerm($conn, $payment_term_id, $username) {
@@ -145,19 +140,17 @@ function deletePaymentTerm($conn, $payment_term_id, $username) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".payment_term SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$payment_term_id'")) {
-        jsonResponse(200, 'Payment term deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete payment term', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".payment_term SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$payment_term_id'");
+    jsonResponse(200, 'Payment term deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.payment_term.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -165,7 +158,7 @@ if (!$company_id) {
     exit;
 }
 
-$payment_term_id = !empty($action) ? $action : null;
+$payment_term_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -178,14 +171,14 @@ try {
                 getDetailPaymentTerm($conn, $payment_term_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.payment_term.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updatePaymentTerm($conn, $payment_term_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.payment_term.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deletePaymentTerm($conn, $payment_term_id, $username);
@@ -199,7 +192,7 @@ try {
                 getAllPaymentTerms($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.payment_term.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

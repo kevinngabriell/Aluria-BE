@@ -1,31 +1,24 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/invoice_void.php';
+require_once __DIR__ . '/../../helpers/document_number.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/notification.php';
+require_once __DIR__ . '/../../helpers/ppn.php';
+require_once __DIR__ . '/../../helpers/invoice_tax_split.php';
+require_once __DIR__ . '/../../helpers/tax_accounts.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/finance_payment.php';
 require_once __DIR__ . '/../../helpers/general_journal.php';
+require_once __DIR__ . '/../../helpers/document_state.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
-
-function getSalesStatusIdByName($conn, $status_name) {
-    $status_name = mysqli_real_escape_string($conn, $status_name);
-    $result = mysqli_query($conn, "SELECT id FROM " . APP_SCHEMA . ".sales_status WHERE status_name = '$status_name' AND deleted_at IS NULL LIMIT 1");
-    $row = $result ? mysqli_fetch_assoc($result) : null;
-    return $row ? $row['id'] : null;
-}
-
-function getCompanyCode($conn, $company_id) {
-    $result = mysqli_query($conn, "SELECT company_code FROM " . CORE_SCHEMA . ".app_company WHERE company_id = '$company_id' LIMIT 1");
-    $row = $result ? mysqli_fetch_assoc($result) : null;
-    return $row ? strtoupper($row['company_code']) : null;
-}
 
 function generateSalesInvoiceNumber($conn, $company_id) {
     $company_code = getCompanyCode($conn, $company_id);
@@ -34,47 +27,101 @@ function generateSalesInvoiceNumber($conn, $company_id) {
         return;
     }
 
-    $roman_months = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
-    $roman_month  = $roman_months[(int)date('n') - 1];
-    $year         = date('Y');
-
-    $pattern      = mysqli_real_escape_string($conn, "%/$company_code-INV/$roman_month/$year");
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_invoice WHERE company_id = '$company_id' AND invoice_display_number LIKE '$pattern'");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
-
-    $sequence               = str_pad((string)($total + 1), 3, '0', STR_PAD_LEFT);
-    $invoice_display_number = "$sequence/$company_code-INV/$roman_month/$year";
+    // BE-TRX-10: hanya preview. Nomor final dialokasikan server saat create (lihat createSalesInvoice).
+    $template               = salesDocumentNumberTemplate($company_code, 'INV');
+    $invoice_display_number = previewDocumentNumber($conn, $company_id, 'sales_invoice', DOCUMENT_NUMBER_NO_TYPE, $template, DOCUMENT_NUMBER_SALES_DIGITS);
 
     jsonResponse(200, 'Sales invoice number generated successfully', ['invoice_display_number' => $invoice_display_number]);
 }
 
-function calculateSalesInvoiceTotal($conn, $sales_invoice_id) {
-    $sales_invoice_id = mysqli_real_escape_string($conn, $sales_invoice_id);
-    $result = mysqli_query($conn, "SELECT SUM(quantity * unit_price * (1 + tax / 100)) AS total_invoice
-            FROM " . APP_SCHEMA . ".sales_invoice_item WHERE sales_invoice_id = '$sales_invoice_id' AND deleted_at IS NULL");
-    return $result ? (string)(mysqli_fetch_assoc($result)['total_invoice'] ?? '0') : '0';
+// BE-TRX-29: metode pajak per perusahaan (sales_company_setting). Default 'item_tax' = perilaku lama.
+function calculateSalesInvoiceTotal($conn, $sales_invoice_id, $company_id) {
+    $method = getSalesInvoiceTaxMethod($conn, $company_id);
+    $so_ppn = getSalesInvoiceSoPpn($conn, $sales_invoice_id);
+    $sid    = mysqli_real_escape_string($conn, $sales_invoice_id);
+    $result = mysqli_query($conn, "SELECT quantity, unit_price, tax FROM " . APP_SCHEMA . ".sales_invoice_item
+            WHERE sales_invoice_id = '$sid' AND deleted_at IS NULL");
+    $total = '0';
+    foreach ($result ? mysqli_fetch_all($result, MYSQLI_ASSOC) : [] as $item) {
+        $total = bcadd($total, salesInvoiceLineTotal((string)$item['quantity'], (string)$item['unit_price'], (string)$item['tax'], $method, $so_ppn['percentage'], $so_ppn['name']), 6);
+    }
+    return roundMoneyHalfUp($total, 2);
+}
+
+// v77 (A): mata uang dan kurs faktur mengikuti order penjualan. Satu order hanya boleh satu mata uang
+// dan satu kurs, supaya nilai faktur di jurnal konsisten. Kurs NULL berarti IDR.
+// Mengembalikan ['currency_id' => ..., 'kurs' => ... | null, 'error' => ... | null].
+function resolveSalesInvoiceCurrency($conn, string $company_id, string $sales_order_id): array {
+    $rows = dbAll($conn, "SELECT soi.currency_id, soi.kurs, cur.currency_code
+        FROM " . APP_SCHEMA . ".sales_order_item soi
+        JOIN " . APP_SCHEMA . ".sales_order so ON so.id = soi.sales_order_id AND so.company_id = ?
+        LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = soi.currency_id
+        WHERE soi.sales_order_id = ? AND soi.deleted_at IS NULL", [$company_id, $sales_order_id]);
+
+    $currency_ids = array_values(array_unique(array_map(fn($r) => (string)$r['currency_id'], $rows)));
+    if (count($currency_ids) > 1) {
+        return ['currency_id' => null, 'kurs' => null, 'error' => 'Order penjualan memakai lebih dari satu mata uang; faktur tidak bisa dibuat'];
+    }
+    $currency_id   = $currency_ids[0] ?? null;
+    $currency_code = strtoupper((string)($rows[0]['currency_code'] ?? 'IDR'));
+    if ($currency_code === '' || $currency_code === 'IDR') {
+        return ['currency_id' => $currency_id, 'kurs' => null, 'error' => null];
+    }
+
+    $kurs_values = array_values(array_unique(array_map(fn($r) => bcadd((string)$r['kurs'], '0', 6), $rows)));
+    if (count($kurs_values) !== 1 || bccomp($kurs_values[0], '0', 6) <= 0) {
+        return ['currency_id' => $currency_id, 'kurs' => null, 'error' => 'Order penjualan valas harus memakai satu kurs yang lebih dari 0'];
+    }
+    return ['currency_id' => $currency_id, 'kurs' => $kurs_values[0], 'error' => null];
+}
+
+// Nilai faktur dalam IDR untuk jurnal pengakuan. Baseline piutang (finance_payment) tetap valas.
+function salesInvoiceTotalIdr(string $total_valas, $kurs): string {
+    if ($kurs === null || $kurs === '' || bccomp((string)$kurs, '0', 6) <= 0) {
+        return roundMoneyHalfUp($total_valas, 2);
+    }
+    return roundMoneyHalfUp(bcmul($total_valas, (string)$kurs, 6), 2);
 }
 
 // Recognizes Piutang Usaha + Revenue in the General Journal when a sales invoice is
-// approved. Skips (never blocks the approval, never guesses an account) if the
-// company hasn't configured its default receivable/sales-revenue accounts yet.
-function postSalesInvoiceRecognition($conn, $company_id, $sales_invoice_id, $total_invoice, $transaction_date, $username) {
-    if ($total_invoice <= 0) return;
+// approved. The caller checks the default receivable/sales-revenue accounts first
+// (BE-TRX-13: approval is rejected with 422 instead of skipping silently).
+// $transaction_date harus tanggal dokumen (invoice_date), bukan tanggal approval.
+// BE-TRX-21 (PPN): $total_idr = piutang termasuk PPN; $net_idr = pendapatan sebelum PPN (keduanya IDR).
+// Dr Piutang (total) / Cr Pendapatan (net) / Cr PPN Keluaran (total - net).
+function postSalesInvoiceRecognition($conn, $company_id, $sales_invoice_id, $total_idr, $net_idr, $transaction_date, $username) {
+    if (bccomp((string)$total_idr, '0', MONEY_SCALE) <= 0) return;
 
     $receivable_account = getDefaultAccountCode($conn, $company_id, 'is_default_receivable');
     $revenue_account     = getDefaultAccountCode($conn, $company_id, 'is_default_sales_revenue');
-
     if (!$receivable_account || !$revenue_account) {
-        $missing = !$receivable_account ? 'is_default_receivable' : 'is_default_sales_revenue';
-        insertAuditLog($conn, $company_id, 'general_journal', $sales_invoice_id, 'gl_posting_skipped', $username, "missing default account: $missing");
-        return;
+        throw new RuntimeException('Default account belum diatur: is_default_receivable / is_default_sales_revenue');
+    }
+
+    $total = roundMoneyHalfUp((string)$total_idr, MONEY_SCALE);
+    $net   = roundMoneyHalfUp((string)$net_idr, MONEY_SCALE);
+    $ppn   = bcsub($total, $net, MONEY_SCALE);
+
+    $lines = [
+        journalDebitLine($conn, $company_id, $receivable_account['id'], $total),
+        journalDebitLine($conn, $company_id, $revenue_account['id'], bcmul($net, '-1', MONEY_SCALE)),
+    ];
+    if (bccomp($ppn, '0', MONEY_SCALE) !== 0) {
+        $ppn_output = ensureAccountByRole($conn, $company_id, 'ppn_output', $username);
+        $lines[] = journalDebitLine($conn, $company_id, $ppn_output['id'], bcmul($ppn, '-1', MONEY_SCALE));
     }
 
     postGeneralJournalEntry($conn, $company_id, substr($transaction_date, 0, 10), "Pengakuan piutang - sales_invoice $sales_invoice_id",
-        'sales_invoice', $sales_invoice_id, [
-            ['account_code_id' => $receivable_account['id'], 'amount' => $total_invoice],
-            ['account_code_id' => $revenue_account['id'], 'amount' => $total_invoice],
-        ], $username);
+        'sales_invoice', $sales_invoice_id, $lines, $username);
+}
+
+/** Pendapatan sebelum PPN untuk seluruh faktur, dalam mata uang faktur. */
+function salesInvoiceNetTotal($conn, string $company_id, string $sales_invoice_id): string {
+    $net = bcadd('0', '0', MONEY_SCALE);
+    foreach (salesInvoiceItemSplits($conn, $company_id, $sales_invoice_id) as $split) {
+        $net = bcadd($net, $split['net'], MONEY_SCALE);
+    }
+    return $net;
 }
 
 function getAllSalesInvoices($conn, $company_id, $params) {
@@ -84,7 +131,7 @@ function getAllSalesInvoices($conn, $company_id, $params) {
 
     $where = "si.company_id = '$company_id' AND si.deleted_at IS NULL";
     if ($search) {
-        $where .= " AND si.invoice_display_number LIKE '%$search%'";
+        $where .= " AND si.invoice_display_number LIKE '$search%'";
     }
     if (isset($params['status_id']) && trim($params['status_id']) !== '') {
         $status_id = mysqli_real_escape_string($conn, $params['status_id']);
@@ -108,8 +155,8 @@ function getAllSalesInvoices($conn, $company_id, $params) {
     }
 
     $from = APP_SCHEMA . ".sales_invoice si
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = si.sales_order_id
+            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id AND c.company_id = si.company_id
+            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = si.sales_order_id AND so.company_id = si.company_id
             LEFT JOIN " . APP_SCHEMA . ".sales_delivery sdel ON sdel.id = si.sales_delivery_id
             LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = si.created_by
@@ -121,7 +168,8 @@ function getAllSalesInvoices($conn, $company_id, $params) {
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
             CONCAT(au.first_name, ' ', au.last_name) AS approved_by
             FROM $from WHERE $where ORDER BY si.created_at DESC" . sqlLimitClause($paging));
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $from WHERE $where");
+    // BE-TRX-22: all WHERE conditions are on the base table, so COUNT does not need the joins.
+    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_invoice si WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
     if ($result && mysqli_num_rows($result) > 0) {
@@ -130,7 +178,7 @@ function getAllSalesInvoices($conn, $company_id, $params) {
             'pagination' => buildPagination($paging, $total),
         ]);
     } else {
-        jsonResponse(200, 'No sales invoices found', [
+        jsonResponse(200, 'Sales invoices found', [
             'data'       => [],
             'pagination' => buildPagination($paging, $total),
         ]);
@@ -138,7 +186,8 @@ function getAllSalesInvoices($conn, $company_id, $params) {
 }
 
 function createSalesInvoice($conn, $input, $username, $company_id) {
-    $required = ['invoice_display_number', 'customer_id', 'sales_order_id', 'invoice_date', 'ship_to_address', 'bill_to_address', 'items'];
+    // BE-TRX-10: nomor invoice tidak lagi dikirim client; server mengalokasikannya saat create.
+    $required = ['customer_id', 'sales_order_id', 'invoice_date', 'ship_to_address', 'bill_to_address', 'items'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
             jsonResponse(400, "$field is required");
@@ -151,6 +200,7 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
         return;
     }
 
+    $product_names = loadProductNamesByIds($conn, $company_id, array_map(fn($i) => is_array($i) ? ($i['product_id'] ?? '') : '', (array)$input['items']));
     foreach ($input['items'] as $item) {
         $item_required = ['product_name', 'quantity', 'unit_price'];
         foreach ($item_required as $field) {
@@ -160,27 +210,20 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
             }
         }
         if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
-            $product_id_check = mysqli_real_escape_string($conn, $item['product_id']);
-            $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_check' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-            if (mysqli_num_rows($product_check) === 0) {
+            if (!isset($product_names[strtolower(trim((string)$item['product_id']))])) {
                 jsonResponse(404, 'Product not found');
                 return;
             }
         }
     }
 
-    $invoice_display_number = trim(mysqli_real_escape_string($conn, $input['invoice_display_number']));
     $customer_id             = mysqli_real_escape_string($conn, $input['customer_id']);
     $sales_order_id          = mysqli_real_escape_string($conn, $input['sales_order_id']);
-    $invoice_date            = mysqli_real_escape_string($conn, $input['invoice_date']);
+    // BE-TRX-21: draft tidak boleh dibuat dengan tanggal di periode yang sudah ditutup.
+    assertAccountingPeriodOpen($conn, $company_id, sqlDate($input['invoice_date'], 'invoice_date'));
+    $invoice_date            = mysqli_real_escape_string($conn, sqlDate($input['invoice_date'], 'invoice_date'));
     $ship_to_address         = mysqli_real_escape_string($conn, $input['ship_to_address']);
     $bill_to_address         = mysqli_real_escape_string($conn, $input['bill_to_address']);
-
-    $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_invoice WHERE company_id = '$company_id' AND invoice_display_number = '$invoice_display_number' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($dup) > 0) {
-        jsonResponse(409, 'Sales invoice already exists');
-        return;
-    }
 
     $so_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_order WHERE id = '$sales_order_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($so_check) === 0) {
@@ -209,17 +252,34 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
         return;
     }
 
+    $currency = resolveSalesInvoiceCurrency($conn, $company_id, $sales_order_id);
+    if ($currency['error'] !== null) {
+        jsonResponse(422, $currency['error']);
+        return;
+    }
+    $currency_id_sql = $currency['currency_id'] !== null ? "'" . mysqli_real_escape_string($conn, $currency['currency_id']) . "'" : 'NULL';
+    $kurs_sql        = $currency['kurs'] !== null ? $currency['kurs'] : 'NULL';
+
     $sales_invoice_id = generateUUID();
     $now              = date('Y-m-d H:i:s');
 
+    $company_code = getCompanyCode($conn, $company_id);
+    if (!$company_code) {
+        jsonResponse(404, 'Company not found');
+        return;
+    }
+
     $conn->begin_transaction();
     try {
+        $invoice_display_number = allocateDocumentNumber($conn, $company_id, 'sales_invoice', DOCUMENT_NUMBER_NO_TYPE,
+            salesDocumentNumberTemplate($company_code, 'INV'), DOCUMENT_NUMBER_SALES_DIGITS, $username);
+
         $sql = "INSERT INTO " . APP_SCHEMA . ".sales_invoice
                 (id, company_id, invoice_display_number, customer_id, sales_order_id, sales_delivery_id, invoice_date, tax_invoice_number,
-                 ship_to_address, bill_to_address, status_id, created_by, created_at)
+                 ship_to_address, bill_to_address, currency_id, kurs, status_id, created_by, created_at)
                 VALUES
                 ('$sales_invoice_id', '$company_id', '$invoice_display_number', '$customer_id', '$sales_order_id', $sales_delivery_id_sql, '$invoice_date', $tax_invoice_number_sql,
-                 '$ship_to_address', '$bill_to_address', '$status_id', '$username', '$now')";
+                 '$ship_to_address', '$bill_to_address', $currency_id_sql, $kurs_sql, '$status_id', '$username', '$now')";
 
         if (!mysqli_query($conn, $sql)) {
             throw new Exception(mysqli_error($conn));
@@ -228,9 +288,10 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
         foreach ($input['items'] as $item) {
             $item_id      = generateUUID();
             $product_name = mysqli_real_escape_string($conn, $item['product_name']);
-            $quantity     = mysqli_real_escape_string($conn, (string)$item['quantity']);
-            $unit_price   = mysqli_real_escape_string($conn, (string)$item['unit_price']);
-            $tax          = isset($item['tax']) && $item['tax'] !== '' ? mysqli_real_escape_string($conn, (string)$item['tax']) : '0';
+            $quantity     = sqlPositiveDecimal($item['quantity'], 'quantity');
+            $unit_price   = sqlDecimal($item['unit_price'], 'unit_price', false);
+            $tax          = isset($item['tax']) && $item['tax'] !== '' ? sqlDecimal($item['tax'], 'tax', false) : '0';
+            assertTaxPercentageAllowed($conn, $tax); // BE-TRX-17: pajak harus dari master ppn_type
 
             // product_id is optional; when provided it was already validated against
             // this company's product master above, and the item's product_name is
@@ -239,10 +300,9 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
             $product_id_sql = 'NULL';
             if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
                 $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
-                $product_row = mysqli_query($conn, "SELECT product_name FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_val' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-                $product_row = $product_row ? mysqli_fetch_assoc($product_row) : null;
-                if ($product_row) {
-                    $product_name    = mysqli_real_escape_string($conn, $product_row['product_name']);
+                $master_key = strtolower(trim((string)$item['product_id']));
+                if (isset($product_names[$master_key])) {
+                    $product_name   = mysqli_real_escape_string($conn, $product_names[$master_key]);
                     $product_id_sql  = "'$product_id_val'";
                 }
             }
@@ -256,12 +316,22 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
             }
         }
 
+        // BE-TRX-16: SO harus Approved, customer sama, dan qty tidak melebihi sisa SO.
+        assertDocumentLinks($conn, $company_id, 'sales_invoice', $sales_invoice_id);
+
         insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'created', $username);
 
         $conn->commit();
-        jsonResponse(201, 'Sales invoice created successfully', ['sales_invoice_id' => $sales_invoice_id]);
+        jsonResponse(201, 'Sales invoice created successfully', ['sales_invoice_id' => $sales_invoice_id, 'invoice_display_number' => $invoice_display_number]);
+    } catch (BusinessRuleException $e) {
+        $conn->rollback();
+        jsonResponse($e->getCode() ?: 409, $e->getMessage());
     } catch (Exception $e) {
         $conn->rollback();
+        if (isDuplicateKeyException($e)) {
+            jsonResponse(409, 'Sales invoice number already used, please try again');
+            return;
+        }
         jsonResponse(500, 'Failed to create sales invoice', safeErrorResponse($e));
     }
 }
@@ -270,8 +340,8 @@ function getDetailSalesInvoice($conn, $sales_invoice_id, $company_id) {
     $sales_invoice_id = mysqli_real_escape_string($conn, $sales_invoice_id);
 
     $from   = APP_SCHEMA . ".sales_invoice si
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = si.sales_order_id
+            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id AND c.company_id = si.company_id
+            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = si.sales_order_id AND so.company_id = si.company_id
             LEFT JOIN " . APP_SCHEMA . ".sales_delivery sdel ON sdel.id = si.sales_delivery_id
             LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = si.created_by
@@ -302,14 +372,6 @@ function getDetailSalesInvoice($conn, $sales_invoice_id, $company_id) {
 }
 
 function updateSalesInvoice($conn, $sales_invoice_id, $input, $username, $company_id) {
-    $sales_invoice_id = mysqli_real_escape_string($conn, $sales_invoice_id);
-
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_invoice WHERE id = '$sales_invoice_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales invoice not found');
-        return;
-    }
-
     $updates = [];
 
     $string_fields = ['invoice_display_number', 'customer_id', 'tax_invoice_number', 'ship_to_address', 'bill_to_address'];
@@ -322,7 +384,7 @@ function updateSalesInvoice($conn, $sales_invoice_id, $input, $username, $compan
     }
 
     if (isset($input['invoice_date'])) {
-        $val = mysqli_real_escape_string($conn, $input['invoice_date']);
+        $val = mysqli_real_escape_string($conn, sqlDate($input['invoice_date'], 'invoice_date'));
         $updates[] = "invoice_date = '$val'";
     }
 
@@ -332,197 +394,226 @@ function updateSalesInvoice($conn, $sales_invoice_id, $input, $username, $compan
     }
 
     $now = date('Y-m-d H:i:s');
-    $updates[] = "updated_by = '$username'";
+    $updates[] = "updated_by = '" . mysqli_real_escape_string($conn, $username) . "'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice SET " . implode(', ', $updates) . " WHERE id = '$sales_invoice_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'updated', $username);
-        jsonResponse(200, 'Sales invoice updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update sales invoice', safeDbError($conn));
+    // BE-TRX-21: tanggal lama dan tanggal baru harus sama-sama di periode terbuka.
+    $current_si = dbOne($conn, "SELECT invoice_date FROM " . APP_SCHEMA . ".sales_invoice
+        WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$sales_invoice_id, $company_id]);
+    if ($current_si) {
+        assertAccountingPeriodOpen($conn, $company_id, substr((string)$current_si['invoice_date'], 0, 10));
     }
+    if (isset($input['invoice_date'])) {
+        assertAccountingPeriodOpen($conn, $company_id, sqlDate($input['invoice_date'], 'invoice_date'));
+    }
+
+    withDocumentLock($conn, APP_SCHEMA . '.sales_invoice', APP_SCHEMA . '.sales_status', $sales_invoice_id, $company_id, ['Draft'], 'Sales invoice', 'update',
+        function () use ($conn, $sales_invoice_id, $company_id, $username, $updates) {
+            $id_sql  = mysqli_real_escape_string($conn, $sales_invoice_id);
+            $cid_sql = mysqli_real_escape_string($conn, $company_id);
+            try {
+                if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice SET " . implode(', ', $updates) . " WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                    throw new Exception(mysqli_error($conn));
+                }
+            } catch (mysqli_sql_exception $e) {
+                // BE-TRX-10: nomor invoice yang diedit bentrok dengan dokumen lain = 409, bukan 500.
+                if (isDuplicateKeyException($e)) {
+                    return ['code' => 409, 'message' => 'Sales invoice number already used'];
+                }
+                throw $e;
+            }
+            // BE-TRX-16: customer baru harus sama dengan SO.
+            assertDocumentLinks($conn, $company_id, 'sales_invoice', $sales_invoice_id);
+            insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'updated', $username);
+            return ['code' => 200, 'message' => 'Sales invoice updated successfully'];
+        });
 }
 
 function deleteSalesInvoice($conn, $sales_invoice_id, $username, $company_id) {
-    $sales_invoice_id = mysqli_real_escape_string($conn, $sales_invoice_id);
+    withDocumentLock($conn, APP_SCHEMA . '.sales_invoice', APP_SCHEMA . '.sales_status', $sales_invoice_id, $company_id, ['Draft', 'Rejected'], 'Sales invoice', 'delete',
+        function () use ($conn, $sales_invoice_id, $company_id, $username) {
+            $id_sql   = mysqli_real_escape_string($conn, $sales_invoice_id);
+            $cid_sql  = mysqli_real_escape_string($conn, $company_id);
+            $user_sql = mysqli_real_escape_string($conn, $username);
+            $now      = date('Y-m-d H:i:s');
 
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_invoice WHERE id = '$sales_invoice_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales invoice not found');
-        return;
-    }
+            mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice_item
+                SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now'
+                WHERE sales_invoice_id = '$id_sql' AND deleted_at IS NULL");
 
-    $now = date('Y-m-d H:i:s');
-
-    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice_item
-        SET deleted_at = '$now', updated_by = '$username', updated_at = '$now'
-        WHERE sales_invoice_id = '$sales_invoice_id' AND deleted_at IS NULL");
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$sales_invoice_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'deleted', $username);
-        jsonResponse(200, 'Sales invoice deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete sales invoice', safeDbError($conn));
-    }
+            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now' WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                throw new Exception(mysqli_error($conn));
+            }
+            insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'deleted', $username);
+            return ['code' => 200, 'message' => 'Sales invoice deleted successfully'];
+        });
 }
 
 function approveSalesInvoice($conn, $sales_invoice_id, $input, $username, $company_id) {
-    $sales_invoice_id = mysqli_real_escape_string($conn, $sales_invoice_id);
-    $check = mysqli_query($conn, "SELECT si.created_by, si.invoice_display_number, si.customer_id, c.customer_name, ss.status_name
-            FROM " . APP_SCHEMA . ".sales_invoice si
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id
-            WHERE si.id = '$sales_invoice_id' AND si.company_id = '$company_id' AND si.deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales invoice not found');
-        return;
-    }
-    $sales_invoice = mysqli_fetch_assoc($check);
-    if ($sales_invoice['status_name'] !== 'Draft') {
-        jsonResponse(400, 'Only draft sales invoices can be approved');
-        return;
-    }
-
-    $status_id = getSalesStatusIdByName($conn, 'Approved');
-    if (!$status_id) {
-        jsonResponse(500, 'Sales status "Approved" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+    $total = 0;
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_invoice',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Sales',
+        'label'        => 'Sales invoice',
+        'action'       => 'approve',
+        'allowed'      => ['Draft'],
+        'target'       => 'Approved',
+        'stamp'        => 'approved',
+        'success'      => 'Sales invoice approved successfully',
+        'pre'          => function (array &$ctx) use ($conn, $company_id, $sales_invoice_id) {
+            // BE-TRX-16: cek ulang saat approve (SO masih Approved, qty masih dalam sisa SO).
+            assertDocumentLinks($conn, $company_id, 'sales_invoice', $sales_invoice_id);
 
-    $conn->begin_transaction();
-    try {
-        if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice
-                SET status_id = '$status_id', approved_by = '$username', approved_at = '$now', updated_by = '$username', updated_at = '$now'
-                WHERE id = '$sales_invoice_id' AND company_id = '$company_id'")) {
-            throw new Exception(mysqli_error($conn));
-        }
-        insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'approved', $username, $notes);
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT si.created_by, si.invoice_display_number, si.customer_id, si.invoice_date, si.kurs, c.customer_name
+                FROM " . APP_SCHEMA . ".sales_invoice si
+                LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id AND c.company_id = si.company_id
+                WHERE si.id = '{$ctx['id_sql']}' AND si.company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
 
-        $total_invoice = calculateSalesInvoiceTotal($conn, $sales_invoice_id);
-        seedFinancePaymentBaseline($conn, $company_id, $sales_invoice['invoice_display_number'], $total_invoice, $sales_invoice['customer_id'], null, $username);
-        postSalesInvoiceRecognition($conn, $company_id, $sales_invoice_id, $total_invoice, $now, $username);
-
-        $conn->commit();
-
-        $approver_name = resolveDisplayName($conn, $username);
-        $detail_link   = rtrim(APPROVAL_BASE_URL, '/') . '/sales/sales-invoice/' . $sales_invoice_id;
-
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_approved',
-            'source_module'      => 'sales_invoice',
-            'source_document_id' => $sales_invoice_id,
-            'title'              => 'Sales Invoice Disetujui',
-            'body'               => "Dokumen Sales Invoice *{$sales_invoice['invoice_display_number']}* telah *disetujui* oleh $approver_name pada " . formatIndonesianDate($now) . ', ' . date('H:i', strtotime($now)) . " WIB.\n\n" .
-                                     "Customer: {$sales_invoice['customer_name']}\n" .
-                                     'Total: Rp ' . number_format($total_invoice, 0, ',', '.') . "\n\n" .
-                                     "Lihat detail dokumen pada link berikut:\n$detail_link",
-            'created_by'         => $username,
-            'recipients'         => [$sales_invoice['created_by']],
-        ]);
-
-        jsonResponse(200, 'Sales invoice approved successfully');
-    } catch (Exception $e) {
-        $conn->rollback();
-        error_log('Sales invoice approval failed: ' . $e->getMessage());
-        jsonResponse(500, 'Failed to process approval');
-        return;
-    }
+            // BE-TRX-13: jurnal pengakuan wajib terbentuk; tanpa akun default, approval ditolak (422).
+            $missing_accounts = findMissingDefaultAccounts($conn, $company_id, ['is_default_receivable', 'is_default_sales_revenue']);
+            if (!empty($missing_accounts)) {
+                return ['code' => 422, 'message' => 'Configure default AR and sales-revenue accounts first (' . implode(', ', $missing_accounts) . ')'];
+            }
+            return null;
+        },
+        'post'         => function (array $ctx) use ($conn, $sales_invoice_id, $company_id, $username, $notes, &$total) {
+            $doc = $ctx['doc'];
+            insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'approved', $username, $notes);
+            $total = calculateSalesInvoiceTotal($conn, $sales_invoice_id, $company_id);
+            // Baseline piutang tetap valas (sama dengan hutang pembelian). Jurnal pengakuan dalam IDR.
+            seedFinancePaymentBaseline($conn, $company_id, $doc['invoice_display_number'], $total, $doc['customer_id'], null, $username);
+            $total_idr = salesInvoiceTotalIdr($total, $doc['kurs'] ?? null);
+            $net_idr   = salesInvoiceTotalIdr(salesInvoiceNetTotal($conn, $company_id, $sales_invoice_id), $doc['kurs'] ?? null);
+            postSalesInvoiceRecognition($conn, $company_id, $sales_invoice_id, $total_idr, $net_idr, $doc['invoice_date'], $username);
+        },
+        'after'        => function (array $ctx) use ($conn, $sales_invoice_id, $company_id, $username, &$total) {
+            $doc = $ctx['doc'];
+            $now = $ctx['now'];
+            $approver_name = resolveDisplayName($conn, $username);
+            $detail_link   = rtrim(APPROVAL_BASE_URL, '/') . '/sales/sales-invoice/' . $sales_invoice_id;
+            notify($conn, [
+                'company_id'         => $company_id,
+                'type'               => 'approval_approved',
+                'source_module'      => 'sales_invoice',
+                'source_document_id' => $sales_invoice_id,
+                'title'              => 'Sales Invoice Disetujui',
+                        'body'               => "Dokumen Sales Invoice *{$doc['invoice_display_number']}* telah *disetujui* oleh $approver_name pada " . formatIndonesianDate($now) . ', ' . date('H:i', strtotime($now)) . " WIB.\n\n" .
+                                                 "Customer: {$doc['customer_name']}\n" .
+                                                 'Total: Rp ' . number_format((float)salesInvoiceTotalIdr($total, $doc['kurs'] ?? null), 0, ',', '.') . "\n\n" .
+                                                 "Lihat detail dokumen pada link berikut:\n$detail_link",
+                'created_by'         => $username,
+                'recipients'         => [$doc['created_by']],
+            ]);
+        },
+    ], $sales_invoice_id, $company_id, $username, $notes);
 }
 
 function rejectSalesInvoice($conn, $sales_invoice_id, $input, $username, $company_id) {
-    $sales_invoice_id = mysqli_real_escape_string($conn, $sales_invoice_id);
-    $check = mysqli_query($conn, "SELECT si.created_by, si.invoice_display_number, ss.status_name
-            FROM " . APP_SCHEMA . ".sales_invoice si
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id
-            WHERE si.id = '$sales_invoice_id' AND si.company_id = '$company_id' AND si.deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales invoice not found');
-        return;
-    }
-    $sales_invoice = mysqli_fetch_assoc($check);
-    if ($sales_invoice['status_name'] !== 'Draft') {
-        jsonResponse(400, 'Only draft sales invoices can be rejected');
-        return;
-    }
-
-    $status_id = getSalesStatusIdByName($conn, 'Rejected');
-    if (!$status_id) {
-        jsonResponse(500, 'Sales status "Rejected" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_invoice',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Sales',
+        'label'        => 'Sales invoice',
+        'action'       => 'reject',
+        'allowed'      => ['Draft'],
+        'target'       => 'Rejected',
+        'stamp'        => null,
+        'success'      => 'Sales invoice rejected successfully',
+        'pre'          => function (array &$ctx) use ($conn) {
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT created_by, invoice_display_number FROM " . APP_SCHEMA . ".sales_invoice WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
+            return null;
+        },
+        'after'        => function (array $ctx) use ($conn, $sales_invoice_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
+            insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'rejected', $username, $notes);
+            invalidateApprovalTokens($conn, 'sales_invoice', $sales_invoice_id);
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice
-            SET status_id = '$status_id', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_invoice_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'rejected', $username, $notes);
+            $rejector_name = resolveDisplayName($conn, $username);
+            $reason_text   = $notes ? " Alasan: $notes" : '';
+            notify($conn, [
+                'company_id'         => $company_id,
+                'type'               => 'approval_rejected',
+                'source_module'      => 'sales_invoice',
+                'source_document_id' => $sales_invoice_id,
+                'title'              => 'Sales Invoice Ditolak',
+                'body'               => "Dokumen Sales Invoice *{$doc['invoice_display_number']}* *ditolak* oleh $rejector_name.$reason_text",
+                'created_by'         => $username,
+                'recipients'         => [$doc['created_by']],
+            ]);
+        },
+    ], $sales_invoice_id, $company_id, $username, $notes);
+}
 
-        $rejector_name = resolveDisplayName($conn, $username);
-        $reason_text   = $notes ? " Alasan: $notes" : '';
+// BE-TRX-21: void = status Voided + jurnal pembalik. Hanya dari Approved, dan ditolak bila sudah ada pembayaran.
 
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_rejected',
-            'source_module'      => 'sales_invoice',
-            'source_document_id' => $sales_invoice_id,
-            'title'              => 'Sales Invoice Ditolak',
-            'body'               => "Dokumen Sales Invoice *{$sales_invoice['invoice_display_number']}* *ditolak* oleh $rejector_name.$reason_text",
-            'created_by'         => $username,
-            'recipients'         => [$sales_invoice['created_by']],
-        ]);
-
-        jsonResponse(200, 'Sales invoice rejected successfully');
-    } else {
-        jsonResponse(500, 'Failed to reject sales invoice', safeDbError($conn));
+// BE-TRX-21: void = status Voided + jurnal pembalik. Hanya dari Approved, dan ditolak bila sudah ada pembayaran.
+function voidSalesInvoice($conn, $sales_invoice_id, $input, $username, $company_id) {
+    $reason = trim((string)($input['reason'] ?? ''));
+    if ($reason === '') {
+        jsonResponse(400, 'reason wajib diisi untuk membatalkan faktur');
+        return;
     }
+
+    withDocumentLock($conn, APP_SCHEMA . '.sales_invoice', APP_SCHEMA . '.sales_status', $sales_invoice_id, $company_id, ['Approved'], 'Sales invoice', 'void',
+        function () use ($conn, $sales_invoice_id, $company_id, $username, $reason) {
+            $status_id = getSalesStatusIdByName($conn, 'Voided');
+            if (!$status_id) {
+                return ['code' => 500, 'message' => 'Sales status "Voided" is not configured'];
+            }
+
+            $si = dbOne($conn, "SELECT invoice_display_number FROM " . APP_SCHEMA . ".sales_invoice
+                WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$sales_invoice_id, $company_id]);
+            if (!$si) {
+                return ['code' => 404, 'message' => 'Sales invoice not found'];
+            }
+
+            assertNoPaymentsForInvoice($conn, $company_id, $si['invoice_display_number'], 'Faktur penjualan');
+
+            $now = date('Y-m-d H:i:s');
+            dbExec($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice
+                SET status_id = ?, voided_at = ?, voided_by = ?, void_reason = ?, updated_by = ?, updated_at = ?
+                WHERE id = ? AND company_id = ?",
+                [$status_id, $now, $username, $reason, $username, $now, $sales_invoice_id, $company_id]);
+
+            removeBaselinePayment($conn, $company_id, $si['invoice_display_number'], $username);
+            reverseJournalForDocument($conn, $company_id, 'sales_invoice', $sales_invoice_id, $username);
+
+            return [
+                'code'    => 200,
+                'message' => 'Sales invoice voided successfully',
+                'after_commit' => function () use ($conn, $sales_invoice_id, $company_id, $username, $reason) {
+                    insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'voided', $username, $reason);
+                },
+            ];
+        }, $username);
 }
 
 function reviseSalesInvoice($conn, $sales_invoice_id, $input, $username, $company_id) {
-    $sales_invoice_id = mysqli_real_escape_string($conn, $sales_invoice_id);
-    $check = mysqli_query($conn, "SELECT ss.status_name FROM " . APP_SCHEMA . ".sales_invoice si
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id
-            WHERE si.id = '$sales_invoice_id' AND si.company_id = '$company_id' AND si.deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales invoice not found');
-        return;
-    }
-
-    $sales_invoice = mysqli_fetch_assoc($check);
-    if ($sales_invoice['status_name'] !== 'Rejected') {
-        jsonResponse(400, 'Only rejected sales invoices can be revised');
-        return;
-    }
-
-    $status_id = getSalesStatusIdByName($conn, 'Draft');
-    if (!$status_id) {
-        jsonResponse(500, 'Default sales status "Draft" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice
-            SET status_id = '$status_id', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_invoice_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'revised', $username, $notes);
-        jsonResponse(200, 'Sales invoice revised successfully');
-    } else {
-        jsonResponse(500, 'Failed to revise sales invoice', safeDbError($conn));
-    }
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_invoice',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Default sales',
+        'label'        => 'Sales invoice',
+        'action'       => 'revise',
+        'allowed'      => ['Rejected'],
+        'target'       => 'Draft',
+        'stamp'        => null,
+        'success'      => 'Sales invoice revised successfully',
+        'after'        => function (array $ctx) use ($conn, $sales_invoice_id, $company_id, $username, $notes) {
+            insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'revised', $username, $notes);
+        },
+    ], $sales_invoice_id, $company_id, $username, $notes);
 }
 
 function exportSalesInvoice($conn, $sales_invoice_id, $company_id) {
     $sales_invoice_id = mysqli_real_escape_string($conn, $sales_invoice_id);
 
     $from   = APP_SCHEMA . ".sales_invoice si
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id
+            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id AND c.company_id = si.company_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = si.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = si.approved_by";
     $result = mysqli_query($conn, "SELECT si.*, c.customer_name,
@@ -567,12 +658,15 @@ function exportSalesInvoice($conn, $sales_invoice_id, $company_id) {
     $row          = 10;
     $no           = 1;
     $total_amount = '0';
+    // BE-TRX-29: ekspor memakai metode yang sama dengan total approval.
+    $export_method = getSalesInvoiceTaxMethod($conn, $company_id);
+    $export_so_ppn = getSalesInvoiceSoPpn($conn, $sales_invoice_id);
 
     foreach ($items as $item) {
         $quantity   = (string)$item['quantity'];
         $unit_price = (string)$item['unit_price'];
         $tax        = (string)$item['tax'];
-        $subtotal   = roundMoneyHalfUp(bcmul($quantity, bcmul($unit_price, bcadd('1', bcdiv($tax, '100', 4), 4), 6), 6), 2);
+        $subtotal   = roundMoneyHalfUp(salesInvoiceLineTotal($quantity, $unit_price, $tax, $export_method, $export_so_ppn['percentage'], $export_so_ppn['name']), 2);
 
         $sheet->setCellValue("A$row", $no);
         $sheet->setCellValue("B$row", $item['product_name']);
@@ -611,7 +705,8 @@ function exportSalesInvoice($conn, $sales_invoice_id, $company_id) {
 $authUser   = requireAuth();
 $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
-$username   = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username   = currentActorId($authUser);
+requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'sales_invoice', $method);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -619,8 +714,8 @@ if (!$company_id) {
     exit;
 }
 
-$sales_invoice_id = !empty($action) ? $action : null;
-$sub_action        = $parts[4] ?? '';
+$sales_invoice_id = !empty(route_action()) ? route_action() : null;
+$sub_action        = route_param(4);
 
 try {
     $conn = getConn();
@@ -661,6 +756,13 @@ try {
                     jsonResponse(403, 'You do not have permission to revise sales invoices');
                 }
                 reviseSalesInvoice($conn, $sales_invoice_id, $input, $username, $company_id);
+                break;
+            case 'void':
+                if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $app_role_id, 'sales_invoice.approve')) {
+                    jsonResponse(403, 'You do not have permission to void sales invoices');
+                }
+                voidSalesInvoice($conn, $sales_invoice_id, $input, $username, $company_id);
                 break;
             default:
                 jsonResponse(404, 'Route not found');

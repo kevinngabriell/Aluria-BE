@@ -15,6 +15,32 @@ function addBillingCycle(string $date, string $billing_cycle): string {
     return $base->format('Y-m-d');
 }
 
+// BE-CORE-21: schema-feature probes (information_schema lookups) were run again on every request that
+// needed them. Results are cached per request and, when APCu is available, across requests for a short
+// TTL, so a migration applied at deploy time is still picked up within minutes. A failed probe (null)
+// is never cached.
+const CORE_SCHEMA_PROBE_TTL_SECONDS = 300;
+
+function coreSchemaProbe(string $key, callable $probe): bool {
+    static $local = [];
+    if (isset($local[$key])) return $local[$key];
+
+    $apcu_key = 'aluria:core_schema:' . CORE_SCHEMA . ':' . $key;
+    if (function_exists('apcu_fetch')) {
+        $hit = false;
+        $cached = apcu_fetch($apcu_key, $hit);
+        if ($hit) return $local[$key] = (bool)$cached;
+    }
+
+    $result = $probe();
+    if ($result === null) return false; // not cached: the next call may succeed
+
+    if (function_exists('apcu_store')) {
+        apcu_store($apcu_key, $result, CORE_SCHEMA_PROBE_TTL_SECONDS);
+    }
+    return $local[$key] = $result;
+}
+
 // Caller owns the transaction. Core stays the source of truth for access:
 // login reads app_subscription.next_billing_date, app_company.expired_at mirrors current_period_end.
 function activateSubscriptionFromPayment($conn, array $payment, string $now): string {
@@ -132,42 +158,36 @@ function isTrialLapsed($conn, string $company_id): bool {
 // plain service_price when a core DB doesn't have them yet.
 
 function corePricingExtensionsAvailable($conn): bool {
-    static $available = null;
-    if ($available === null) {
+    return coreSchemaProbe('pricing_extensions', function () use ($conn) {
         $result = mysqli_query($conn, "SELECT
                 (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '" . CORE_SCHEMA . "' AND TABLE_NAME = 'app_services' AND COLUMN_NAME = 'list_price')
               + (SELECT COUNT(*) FROM information_schema.TABLES  WHERE TABLE_SCHEMA = '" . CORE_SCHEMA . "' AND TABLE_NAME = 'app_service_campaign') AS n");
         $row = $result ? mysqli_fetch_assoc($result) : null;
-        $available = $row && (int)$row['n'] === 2;
-    }
-    return $available;
+        return $row ? (int)$row['n'] === 2 : null;
+    });
 }
 
 // Free trial (movira_api migration 2026_11_22): app_services.trial_days is the length Movira configures
 // per package, app_subscription.is_trial marks a subscription that has not been paid yet. Without the
 // columns every package simply has no trial and sign-up stays pay-first.
 function coreTrialSupportAvailable($conn): bool {
-    static $available = null;
-    if ($available === null) {
+    return coreSchemaProbe('trial', function () use ($conn) {
         $result = mysqli_query($conn, "SELECT
                 (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '" . CORE_SCHEMA . "' AND TABLE_NAME = 'app_services' AND COLUMN_NAME = 'trial_days')
               + (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '" . CORE_SCHEMA . "' AND TABLE_NAME = 'app_subscription' AND COLUMN_NAME = 'is_trial') AS n");
         $row = $result ? mysqli_fetch_assoc($result) : null;
-        $available = $row && (int)$row['n'] === 2;
-    }
-    return $available;
+        return $row ? (int)$row['n'] === 2 : null;
+    });
 }
 
 // Card label (movira_api migration 2026_11_23): app_services.badge, e.g. "Paling populer".
 function coreBadgeSupportAvailable($conn): bool {
-    static $available = null;
-    if ($available === null) {
+    return coreSchemaProbe('badge', function () use ($conn) {
         $result = mysqli_query($conn, "SELECT COUNT(*) AS n FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA = '" . CORE_SCHEMA . "' AND TABLE_NAME = 'app_services' AND COLUMN_NAME = 'badge'");
         $row = $result ? mysqli_fetch_assoc($result) : null;
-        $available = $row && (int)$row['n'] === 1;
-    }
-    return $available;
+        return $row ? (int)$row['n'] === 1 : null;
+    });
 }
 
 // Same rule as Booku: a running campaign only applies when cheaper than the base price; the strike
@@ -270,8 +290,10 @@ function startSubscriptionPayment($conn, string $company_id, array $package, ?st
     expireStaleSubscriptionPayments($conn, $company_id);
 
     $now        = date('Y-m-d H:i:s');
-    $payment_id = 'spy_' . uniqid();
-    $order_id   = 'ALU-SUB-' . strtoupper(uniqid());
+    // random_bytes, not uniqid(): uniqid() collides across parallel PHP-FPM workers and is guessable.
+    // The ALU-SUB- prefix stays: Movira's webhook forwarder routes on it.
+    $payment_id = 'spy_' . bin2hex(random_bytes(10));
+    $order_id   = 'ALU-SUB-' . strtoupper(bin2hex(random_bytes(10)));
 
     $conn->begin_transaction();
     try {

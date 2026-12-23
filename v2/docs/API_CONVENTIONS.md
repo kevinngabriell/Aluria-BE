@@ -1,0 +1,55 @@
+# Konvensi API (v2)
+
+Aturan kecil supaya semua modul memberi respons yang sama. Tindak lanjut BE-TRX-28 di
+`CODE_REVIEW_2026-12-22.md`. Kalau ada modul yang menyimpang, perbaiki modulnya, bukan
+konvensinya.
+
+## Kode HTTP
+
+| Kode | Dipakai untuk |
+|------|----------------|
+| 400  | Input tidak valid: field wajib kosong, format salah, nilai di luar pilihan |
+| 404  | Data tidak ditemukan, atau milik company lain (`isTenantRefValid`) |
+| 409  | Konflik state atau aturan bisnis yang bergantung pada state: status tidak sesuai, sudah di-approve/diposting, stok tidak cukup |
+| 500  | Error server. Detail hanya tampil saat `APP_ENV=development` (`safeErrorResponse`) |
+
+Keputusan: **422 tidak dipakai.** Aturan bisnis yang sudah ada memakai `BusinessRuleException`
+dengan default 409 (lihat `helpers/business_rule.php`). Mengganti ke 422 berarti mengubah
+banyak pemanggil dan kontrak FE, dan manfaatnya kecil.
+
+## Error
+
+- Error approve/reject/update lewat `withDocumentLock()` memakai `safeErrorResponse($e)`.
+  Modul create sudah memakai cara yang sama.
+- Konflik "sudah diposting" dilempar sebagai `BusinessRuleException(..., 409)`, bukan `Exception`
+  biasa. `Exception` biasa jatuh ke 500.
+- Jangan tampilkan `mysqli_error` mentah ke client. Pakai `safeDbError()` atau `safeErrorResponse()`.
+
+## Daftar dan paging
+
+- Setiap endpoint daftar memakai `resolveListPaging($params)` (helpers/pagination.php). Default
+  dan maksimum per halaman 15. `limit=all` dibatasi `LIST_ALL_MAX_ROWS`.
+- Respons paging memakai `buildPagination()`.
+- Status: `finance-transaction` dan `warehouse-transaction` sudah pindah. Sekitar 40 endpoint
+  lain (master, reports, items.php) masih menulis `min(15, ...)` sendiri. Pindahkan saat
+  menyentuh file itu.
+
+## Penamaan
+
+- Field baru memakai bahasa Inggris (`exchange_rate`, `location_id`, `shortfall_policy`).
+- Field lama yang sudah dipakai FE tetap apa adanya (`kurs` di SO/PI/SI). Jangan di-rename
+  tanpa koordinasi FE.
+- Catatan audit (`insertAuditLog`) boleh berbahasa Indonesia. Itu teks yang dibaca user.
+
+## Pesan respons
+
+- Pesan list kosong dan sukses memakai pola `<Entitas> found` / `No <entitas> found`. Belum
+  diseragamkan karena FE mungkin mencocokkan teks. Ubah bersama FE.
+
+## Pajak (PPN)
+
+- Tarif dan metode 11/12 dihitung lewat `helpers/ppn.php`:
+  `calculatePpnAmount()`, `ppnEffectiveRate()`. Dipakai oleh total SO, ekspor SO, dan notifikasi.
+- Sales Invoice memakai metode per perusahaan (`sales_company_setting.sales_invoice_tax_method`,
+  migrasi v74): `item_tax` (default, perilaku lama) atau `ppn_master` (lewat helper). Perusahaan
+  tidak dipaksa sama karena jurnal lamanya sudah diposting dengan rumus lama.

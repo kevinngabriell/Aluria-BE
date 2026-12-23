@@ -5,9 +5,10 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllProducts($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -85,11 +86,8 @@ function createProduct($conn, $input, $username, $company_id) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".product (id, company_id, product_name, product_code, product_desc, hs_code, created_by, created_at)
             VALUES ('$product_id', '$company_id', '$product_name', $product_code_sql, $product_desc_sql, $hs_code_sql, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Product created successfully', ['product_id' => $product_id]);
-    } else {
-        jsonResponse(500, 'Failed to create product', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Product created successfully', ['product_id' => $product_id]);
 }
 
 function getDetailProduct($conn, $product_id, $company_id) {
@@ -169,11 +167,8 @@ function updateProduct($conn, $product_id, $input, $username, $company_id) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".product SET " . implode(', ', $updates) . " WHERE id = '$product_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Product updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update product', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".product SET " . implode(', ', $updates) . " WHERE id = '$product_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Product updated successfully');
 }
 
 function deleteProduct($conn, $product_id, $username, $company_id) {
@@ -187,19 +182,17 @@ function deleteProduct($conn, $product_id, $username, $company_id) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".product SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$product_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Product deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete product', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".product SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$product_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Product deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.product.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -207,7 +200,7 @@ if (!$company_id) {
     exit;
 }
 
-$product_id = !empty($action) ? $action : null;
+$product_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();

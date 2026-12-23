@@ -12,34 +12,39 @@ function getWarehouseSetting($conn, $company_id) {
 }
 
 function updateWarehouseSetting($conn, $input, $username, $company_id) {
-    $fields = ['qc_hold_enabled', 'fifo_enabled', 'auto_stock_in_enabled'];
+    $fields = ['qc_hold_enabled', 'fifo_enabled', 'auto_stock_in_enabled', 'shortfall_policy'];
     if (!array_intersect($fields, array_keys($input))) {
-        jsonResponse(400, 'qc_hold_enabled, fifo_enabled or auto_stock_in_enabled is required');
+        jsonResponse(400, 'qc_hold_enabled, fifo_enabled, auto_stock_in_enabled or shortfall_policy is required');
+        return;
+    }
+
+    if (array_key_exists('shortfall_policy', $input) && !in_array($input['shortfall_policy'], WAREHOUSE_SHORTFALL_POLICIES, true)) {
+        jsonResponse(400, 'shortfall_policy must be one of: ' . implode(', ', WAREHOUSE_SHORTFALL_POLICIES));
         return;
     }
 
     $qc_hold_enabled       = array_key_exists('qc_hold_enabled', $input) ? (int)(bool)$input['qc_hold_enabled'] : 1;
     $fifo_enabled          = array_key_exists('fifo_enabled', $input) ? (int)(bool)$input['fifo_enabled'] : 1;
     $auto_stock_in_enabled = array_key_exists('auto_stock_in_enabled', $input) ? (int)(bool)$input['auto_stock_in_enabled'] : 1;
+    $shortfall_policy      = array_key_exists('shortfall_policy', $input) ? $input['shortfall_policy'] : 'block';
+    $shortfall_policy_sql  = "'" . mysqli_real_escape_string($conn, $shortfall_policy) . "'";
     $now                   = date('Y-m-d H:i:s');
 
     $updates = [];
     foreach (['qc_hold_enabled' => $qc_hold_enabled, 'fifo_enabled' => $fifo_enabled, 'auto_stock_in_enabled' => $auto_stock_in_enabled] as $field => $value) {
         if (array_key_exists($field, $input)) $updates[] = "$field = $value";
     }
+    if (array_key_exists('shortfall_policy', $input)) $updates[] = "shortfall_policy = $shortfall_policy_sql";
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
     $sql = "INSERT INTO " . APP_SCHEMA . ".warehouse_company_setting
-            (company_id, qc_hold_enabled, fifo_enabled, auto_stock_in_enabled, created_by, created_at)
-            VALUES ('$company_id', $qc_hold_enabled, $fifo_enabled, $auto_stock_in_enabled, '$username', '$now')
+            (company_id, qc_hold_enabled, fifo_enabled, auto_stock_in_enabled, shortfall_policy, created_by, created_at)
+            VALUES ('$company_id', $qc_hold_enabled, $fifo_enabled, $auto_stock_in_enabled, $shortfall_policy_sql, '$username', '$now')
             ON DUPLICATE KEY UPDATE " . implode(', ', $updates);
 
-    if (mysqli_query($conn, $sql)) {
-        getWarehouseSetting($conn, $company_id);
-    } else {
-        jsonResponse(500, 'Failed to update warehouse setting', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    getWarehouseSetting($conn, $company_id);
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -47,7 +52,7 @@ function updateWarehouseSetting($conn, $input, $username, $company_id) {
 $authUser    = requireAuth();
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {

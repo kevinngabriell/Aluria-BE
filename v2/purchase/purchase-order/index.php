@@ -5,56 +5,41 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
 require_once __DIR__ . '/../../helpers/notification.php';
+require_once __DIR__ . '/../../helpers/document_state.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/word_export.php';
+require_once __DIR__ . '/../../helpers/document_number.php';
 
 use PhpOffice\PhpWord\TemplateProcessor;
 
 const PURCHASE_ORDER_SHIPMENT_METHODS = ['FOB', 'CIF', 'EXW', 'CFR', 'CIP', 'DAP', 'DDP', 'FCA'];
 const PURCHASE_ORDER_SHIPPING_MARKS_KEY = 'purchase_order.shipping_marks_default';
 
-function getPurchaseStatusIdByName($conn, $status_name) {
-    $status_name = mysqli_real_escape_string($conn, $status_name);
-    $result = mysqli_query($conn, "SELECT id FROM " . APP_SCHEMA . ".purchase_status WHERE status_name = '$status_name' AND deleted_at IS NULL LIMIT 1");
-    $row = $result ? mysqli_fetch_assoc($result) : null;
-    return $row ? $row['id'] : null;
-}
-
-function getCompanyCode($conn, $company_id) {
-    $result = mysqli_query($conn, "SELECT company_code FROM " . CORE_SCHEMA . ".app_company WHERE company_id = '$company_id' LIMIT 1");
-    $row = $result ? mysqli_fetch_assoc($result) : null;
-    return $row ? strtoupper($row['company_code']) : null;
-}
-
-function generatePurchaseOrderNumber($conn, $company_id, $params) {
-    $type_id = trim($params['type_id'] ?? '');
-    if ($type_id === '') {
-        jsonResponse(400, 'type_id is required');
-        return;
-    }
-
+// Template nomor PO dari format purchase_type (BE-TRX-10). Token perusahaan dan periode sudah diisi,
+// {seq} dibiarkan supaya dipakai sebagai scope counter (document_sequence). Null kalau gagal;
+// response error sudah dikirim.
+function purchaseOrderNumberTemplate($conn, $company_id, string $type_id): ?array {
     $type_id_escaped = mysqli_real_escape_string($conn, $type_id);
     $result = mysqli_query($conn, "SELECT type_name, number_format, sequence_digits FROM " . APP_SCHEMA . ".purchase_type WHERE id = '$type_id_escaped' AND deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Purchase type not found');
-        return;
+        return null;
     }
     $purchase_type = mysqli_fetch_assoc($result);
 
     $number_format = $purchase_type['number_format'];
     if (!$number_format || !str_contains($number_format, '{seq}')) {
         jsonResponse(500, "Purchase type \"{$purchase_type['type_name']}\" has no number_format configured");
-        return;
+        return null;
     }
 
     $company_code = getCompanyCode($conn, $company_id);
     if (!$company_code) {
         jsonResponse(404, 'Company not found');
-        return;
+        return null;
     }
 
-    $roman_months = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
-    $roman_month  = $roman_months[(int)date('n') - 1];
+    $roman_month  = romanMonthLabel((int)date('n'));
 
     $tokens = [
         '{company_code}' => $company_code,
@@ -63,15 +48,26 @@ function generatePurchaseOrderNumber($conn, $company_id, $params) {
         '{yy}'           => date('y'),
     ];
 
-    $sequence_digits = (int)($purchase_type['sequence_digits'] ?? 4);
-    $pattern          = mysqli_real_escape_string($conn, strtr($number_format, $tokens + ['{seq}' => '%']));
+    return [
+        'template' => strtr($number_format, $tokens),
+        'digits'   => (int)($purchase_type['sequence_digits'] ?? 4),
+    ];
+}
 
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".purchase_order WHERE company_id = '$company_id' AND type_id = '$type_id_escaped' AND po_display_number LIKE '$pattern'");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
+// Pratinjau saja. Nomor yang benar-benar dipakai dialokasikan saat create (createPurchaseOrder).
+function generatePurchaseOrderNumber($conn, $company_id, $params) {
+    $type_id = trim($params['type_id'] ?? '');
+    if ($type_id === '') {
+        jsonResponse(400, 'type_id is required');
+        return;
+    }
 
-    $sequence           = str_pad((string)($total + 1), $sequence_digits, '0', STR_PAD_LEFT);
-    $po_display_number = strtr($number_format, $tokens + ['{seq}' => $sequence]);
+    $format = purchaseOrderNumberTemplate($conn, $company_id, $type_id);
+    if ($format === null) {
+        return;
+    }
 
+    $po_display_number = previewDocumentNumber($conn, $company_id, 'purchase_order', $type_id, $format['template'], $format['digits']);
     jsonResponse(200, 'Purchase order number generated successfully', ['po_display_number' => $po_display_number]);
 }
 
@@ -115,7 +111,7 @@ function getAllPurchaseOrders($conn, $company_id, $params) {
 
     $where = "po.company_id = '$company_id' AND po.deleted_at IS NULL";
     if ($search) {
-        $where .= " AND (po.po_display_number LIKE '%$search%' ESCAPE '\\\\'
+        $where .= " AND (po.po_display_number LIKE '$search%' ESCAPE '\\\\'
                       OR s.supplier_name LIKE '%$search%' ESCAPE '\\\\'
                       OR o.origin_name LIKE '%$search%' ESCAPE '\\\\')";
     }
@@ -141,7 +137,7 @@ function getAllPurchaseOrders($conn, $company_id, $params) {
     }
 
     $from = APP_SCHEMA . ".purchase_order po
-            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id
+            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id AND s.company_id = po.company_id
             LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = po.status_id
             LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = po.term_id
             LEFT JOIN " . APP_SCHEMA . ".payment_method pm ON pm.id = po.payment_method_id
@@ -160,7 +156,12 @@ function getAllPurchaseOrders($conn, $company_id, $params) {
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
             CONCAT(au.first_name, ' ', au.last_name) AS approved_by
             FROM $from WHERE $where ORDER BY po.created_at DESC " . sqlLimitClause($paging));
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $from WHERE $where");
+    // BE-TRX-22: COUNT only joins what WHERE uses (search on supplier and origin). The other joins are
+    // many-to-one on id and do not change the row count, so they are skipped.
+    $count_from   = APP_SCHEMA . ".purchase_order po
+            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id AND s.company_id = po.company_id
+            LEFT JOIN " . APP_SCHEMA . ".origin o ON o.id = po.origin_id";
+    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $count_from WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
     if ($result && mysqli_num_rows($result) > 0) {
@@ -177,7 +178,8 @@ function getAllPurchaseOrders($conn, $company_id, $params) {
 }
 
 function createPurchaseOrder($conn, $input, $username, $company_id) {
-    $required = ['po_display_number', 'po_date', 'supplier_id', 'items'];
+    // BE-TRX-10: nomor PO tidak lagi dikirim client; server mengalokasikannya saat create.
+    $required = ['type_id', 'po_date', 'supplier_id', 'items'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
             jsonResponse(400, "$field is required");
@@ -199,6 +201,7 @@ function createPurchaseOrder($conn, $input, $username, $company_id) {
         }
     }
 
+    $product_names = loadProductNamesByIds($conn, $company_id, array_map(fn($i) => is_array($i) ? ($i['product_id'] ?? '') : '', $input['items']));
     foreach ($input['items'] as $item) {
         $item_required = ['product_name', 'quantity', 'packaging_size', 'unit_price'];
         foreach ($item_required as $field) {
@@ -208,22 +211,23 @@ function createPurchaseOrder($conn, $input, $username, $company_id) {
             }
         }
         if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
-            $product_id_check = mysqli_real_escape_string($conn, $item['product_id']);
-            $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_check' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-            if (mysqli_num_rows($product_check) === 0) {
+            if (!isset($product_names[strtolower(trim((string)$item['product_id']))])) {
                 jsonResponse(404, 'Product not found');
                 return;
             }
         }
     }
 
-    $po_display_number = trim(mysqli_real_escape_string($conn, $input['po_display_number']));
-    $po_date            = mysqli_real_escape_string($conn, $input['po_date']);
+    $type_id            = trim($input['type_id']);
+    $po_date            = mysqli_real_escape_string($conn, sqlDate($input['po_date'], 'po_date'));
     $supplier_id        = mysqli_real_escape_string($conn, $input['supplier_id']);
+    if (!isTenantRefValid($conn, 'supplier', $input['supplier_id'], $company_id)) {
+        jsonResponse(404, 'Supplier not found');
+        return;
+    }
 
-    $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_order WHERE company_id = '$company_id' AND po_display_number = '$po_display_number' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($dup) > 0) {
-        jsonResponse(409, 'Purchase order already exists');
+    $number_format = purchaseOrderNumberTemplate($conn, $company_id, $type_id);
+    if ($number_format === null) {
         return;
     }
 
@@ -254,6 +258,10 @@ function createPurchaseOrder($conn, $input, $username, $company_id) {
 
     $conn->begin_transaction();
     try {
+        // Nomor dialokasikan dalam transaksi yang sama dengan INSERT: kalau gagal, counter ikut rollback.
+        $po_display_number = allocateDocumentNumber($conn, $company_id, 'purchase_order', $type_id,
+            $number_format['template'], $number_format['digits'], $username);
+
         $sql = "INSERT INTO " . APP_SCHEMA . ".purchase_order
                 (id, company_id, po_display_number, po_date, supplier_id, shipment_method, shipment_period_id,
                  term_id, payment_method_id, origin_id, shipping_marks, remarks, status_id, type_id,
@@ -272,11 +280,11 @@ function createPurchaseOrder($conn, $input, $username, $company_id) {
         foreach ($input['items'] as $item) {
             $item_id        = generateUUID();
             $product_name   = mysqli_real_escape_string($conn, $item['product_name']);
-            $quantity       = mysqli_real_escape_string($conn, (string)$item['quantity']);
-            $packaging_size = mysqli_real_escape_string($conn, (string)$item['packaging_size']);
-            $unit_price     = mysqli_real_escape_string($conn, (string)$item['unit_price']);
-            $vat            = isset($item['vat']) && $item['vat'] !== '' ? mysqli_real_escape_string($conn, (string)$item['vat']) : '0';
-            $total          = isset($item['total']) && $item['total'] !== '' ? mysqli_real_escape_string($conn, (string)$item['total']) : bcadd(roundMoneyHalfUp(bcmul($quantity, $unit_price, 6), 2), $vat, 2);
+            $quantity       = sqlPositiveDecimal($item['quantity'], 'quantity');
+            $packaging_size = sqlDecimal($item['packaging_size'], 'packaging_size');
+            $unit_price     = sqlDecimal($item['unit_price'], 'unit_price', false);
+            $vat            = isset($item['vat']) && $item['vat'] !== '' ? sqlDecimal($item['vat'], 'vat') : '0';
+            $total          = isset($item['total']) && $item['total'] !== '' ? sqlDecimal($item['total'], 'total') : bcadd(roundMoneyHalfUp(bcmul($quantity, $unit_price, 6), 2), $vat, 2);
 
             // product_id is optional; when provided it was already validated against
             // this company's product master above, and the item's product_name is
@@ -285,10 +293,9 @@ function createPurchaseOrder($conn, $input, $username, $company_id) {
             $product_id_sql = 'NULL';
             if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
                 $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
-                $product_row = mysqli_query($conn, "SELECT product_name FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_val' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-                $product_row = $product_row ? mysqli_fetch_assoc($product_row) : null;
-                if ($product_row) {
-                    $product_name    = mysqli_real_escape_string($conn, $product_row['product_name']);
+                $master_key = strtolower(trim((string)$item['product_id']));
+                if (isset($product_names[$master_key])) {
+                    $product_name   = mysqli_real_escape_string($conn, $product_names[$master_key]);
                     $product_id_sql  = "'$product_id_val'";
                 }
             }
@@ -317,9 +324,13 @@ function createPurchaseOrder($conn, $input, $username, $company_id) {
             'recipients'         => resolveApprovalRecipients($conn, $company_id, 'purchase_order'),
         ]);
 
-        jsonResponse(201, 'Purchase order created successfully', ['purchase_order_id' => $po_id]);
+        jsonResponse(201, 'Purchase order created successfully', ['purchase_order_id' => $po_id, 'po_display_number' => $po_display_number]);
     } catch (Exception $e) {
         $conn->rollback();
+        if (isDuplicateKeyException($e)) {
+            jsonResponse(409, 'Purchase order number already used, please try again');
+            return;
+        }
         jsonResponse(500, 'Failed to create purchase order', safeErrorResponse($e));
     }
 }
@@ -328,7 +339,7 @@ function getDetailPurchaseOrder($conn, $purchase_order_id, $company_id) {
     $purchase_order_id = mysqli_real_escape_string($conn, $purchase_order_id);
 
     $from   = APP_SCHEMA . ".purchase_order po
-            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id
+            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id AND s.company_id = po.company_id
             LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = po.status_id
             LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = po.term_id
             LEFT JOIN " . APP_SCHEMA . ".payment_method pm ON pm.id = po.payment_method_id
@@ -366,15 +377,13 @@ function getDetailPurchaseOrder($conn, $purchase_order_id, $company_id) {
 }
 
 function updatePurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id) {
-    $purchase_order_id = mysqli_real_escape_string($conn, $purchase_order_id);
+    $updates = [];
 
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_order WHERE id = '$purchase_order_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Purchase order not found');
+    // BE-TRX-15: supplier harus milik company ini (tidak boleh id tenant lain).
+    if (isset($input['supplier_id']) && !isTenantRefValid($conn, 'supplier', $input['supplier_id'], $company_id)) {
+        jsonResponse(404, 'Supplier not found');
         return;
     }
-
-    $updates = [];
 
     $string_fields = [
         'po_display_number', 'supplier_id', 'term_id', 'payment_method_id', 'origin_id',
@@ -397,10 +406,15 @@ function updatePurchaseOrder($conn, $purchase_order_id, $input, $username, $comp
         }
     }
 
+    // etd/eta opsional: string kosong mengosongkan nilai (sama seperti create). po_date wajib.
     $date_fields = ['po_date', 'etd_date', 'eta_date'];
     foreach ($date_fields as $field) {
         if (isset($input[$field])) {
-            $val = mysqli_real_escape_string($conn, $input[$field]);
+            if ($field !== 'po_date' && trim((string)$input[$field]) === '') {
+                $updates[] = "$field = NULL";
+                continue;
+            }
+            $val = mysqli_real_escape_string($conn, sqlDate($input[$field], $field));
             $updates[] = "$field = '$val'";
         }
     }
@@ -420,167 +434,161 @@ function updatePurchaseOrder($conn, $purchase_order_id, $input, $username, $comp
     }
 
     $now = date('Y-m-d H:i:s');
-    $updates[] = "updated_by = '$username'";
+    $updates[] = "updated_by = '" . mysqli_real_escape_string($conn, $username) . "'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_order SET " . implode(', ', $updates) . " WHERE id = '$purchase_order_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'updated', $username);
-        jsonResponse(200, 'Purchase order updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update purchase order', safeDbError($conn));
-    }
+    withDocumentLock($conn, APP_SCHEMA . '.purchase_order', APP_SCHEMA . '.purchase_status', $purchase_order_id, $company_id, ['Draft'], 'Purchase order', 'update',
+        function () use ($conn, $purchase_order_id, $company_id, $username, $updates) {
+            $id_sql  = mysqli_real_escape_string($conn, $purchase_order_id);
+            $cid_sql = mysqli_real_escape_string($conn, $company_id);
+            // BE-TRX-20: field bernilai dicatat before/after di audit log.
+            $audit_fields = ['po_display_number', 'supplier_id', 'term_id', 'payment_method_id', 'origin_id', 'type_id',
+                'currency_id', 'ppn_type_id', 'po_date', 'etd_date', 'eta_date', 'shipment_method', 'container_number', 'bl_number', 'vessel_name'];
+            $before = readAuditFields($conn, 'purchase_order', $purchase_order_id, $company_id, $audit_fields);
+            try {
+                if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_order SET " . implode(', ', $updates) . " WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                    throw new Exception(mysqli_error($conn));
+                }
+            } catch (mysqli_sql_exception $e) {
+                // BE-TRX-10: nomor PO yang diedit bentrok dengan dokumen lain = 409, bukan 500.
+                if (isDuplicateKeyException($e)) {
+                    return ['code' => 409, 'message' => 'Purchase order number already used'];
+                }
+                throw $e;
+            }
+            $after = readAuditFields($conn, 'purchase_order', $purchase_order_id, $company_id, $audit_fields);
+            insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'updated', $username, null, auditFieldDiff($before, $after));
+            return ['code' => 200, 'message' => 'Purchase order updated successfully'];
+        });
 }
 
 function deletePurchaseOrder($conn, $purchase_order_id, $username, $company_id) {
-    $purchase_order_id = mysqli_real_escape_string($conn, $purchase_order_id);
+    withDocumentLock($conn, APP_SCHEMA . '.purchase_order', APP_SCHEMA . '.purchase_status', $purchase_order_id, $company_id, ['Draft', 'Rejected'], 'Purchase order', 'delete',
+        function () use ($conn, $purchase_order_id, $company_id, $username) {
+            $id_sql   = mysqli_real_escape_string($conn, $purchase_order_id);
+            $cid_sql  = mysqli_real_escape_string($conn, $company_id);
+            $user_sql = mysqli_real_escape_string($conn, $username);
+            $now      = date('Y-m-d H:i:s');
 
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_order WHERE id = '$purchase_order_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Purchase order not found');
-        return;
-    }
+            // BE-TRX-20: PO yang sudah dipakai penerimaan atau faktur tidak boleh dihapus (referensi menggantung).
+            $in_use = dbOne($conn, "SELECT
+                    (SELECT COUNT(*) FROM " . APP_SCHEMA . ".purchase_receive WHERE purchase_order_id = ? AND deleted_at IS NULL) +
+                    (SELECT COUNT(*) FROM " . APP_SCHEMA . ".purchase_invoice WHERE purchase_order_id = ? AND deleted_at IS NULL) AS total",
+                [$purchase_order_id, $purchase_order_id]);
+            if ((int)($in_use['total'] ?? 0) > 0) {
+                return ['code' => 409, 'message' => 'Purchase order sudah dipakai penerimaan barang atau faktur pembelian, tidak bisa dihapus'];
+            }
 
-    $now = date('Y-m-d H:i:s');
+            mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_order_item
+                SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now'
+                WHERE purchase_order_id = '$id_sql' AND deleted_at IS NULL");
 
-    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_order_item 
-        SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' 
-        WHERE purchase_order_id = '$purchase_order_id' AND deleted_at IS NULL");
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_order 
-        SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' 
-        WHERE id = '$purchase_order_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'deleted', $username);
-        jsonResponse(200, 'Purchase order deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete purchase order', safeDbError($conn));
-    }
+            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_order
+                SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now'
+                WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                throw new Exception(mysqli_error($conn));
+            }
+            insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'deleted', $username);
+            return ['code' => 200, 'message' => 'Purchase order deleted successfully'];
+        });
 }
 
 function approvePurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id) {
-    $purchase_order_id = mysqli_real_escape_string($conn, $purchase_order_id);
-    $check = mysqli_query($conn, "SELECT po_display_number, created_by FROM " . APP_SCHEMA . ".purchase_order WHERE id = '$purchase_order_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Purchase order not found');
-        return;
-    }
-    $purchase_order = mysqli_fetch_assoc($check);
-
-    $status_id = getPurchaseStatusIdByName($conn, 'Approved');
-    if (!$status_id) {
-        jsonResponse(500, 'Purchase status "Approved" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+    transitionDocumentStatus($conn, [
+        'table'        => 'purchase_order',
+        'status_table' => 'purchase_status',
+        'status_word'  => 'Purchase',
+        'label'        => 'Purchase order',
+        'action'       => 'approve',
+        'allowed'      => ['Draft'],
+        'target'       => 'Approved',
+        'stamp'        => 'approved',
+        'success'      => 'Purchase order approved successfully',
+        'pre'          => function (array &$ctx) use ($conn, $company_id) {
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT po_display_number, created_by FROM " . APP_SCHEMA . ".purchase_order WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
+            return null;
+        },
+        'after'        => function (array $ctx) use ($conn, $purchase_order_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
+            insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'approved', $username, $notes);
+            invalidateApprovalTokens($conn, 'purchase_order', $purchase_order_id);
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_order
-            SET status_id = '$status_id', approved_by = '$username', approved_at = '$now', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$purchase_order_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'approved', $username, $notes);
-        invalidateApprovalTokens($conn, 'purchase_order', $purchase_order_id);
-
-        $approver_name = resolveDisplayName($conn, $username);
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_approved',
-            'source_module'      => 'purchase_order',
-            'source_document_id' => $purchase_order_id,
-            'title'              => 'Purchase Order Disetujui',
-            'body'               => "Dokumen Purchase Order *{$purchase_order['po_display_number']}* telah *disetujui* oleh $approver_name.",
-            'created_by'         => $username,
-            'recipients'         => [$purchase_order['created_by']],
-        ]);
-
-        jsonResponse(200, 'Purchase order approved successfully');
-    } else {
-        jsonResponse(500, 'Failed to approve purchase order', safeDbError($conn));
-    }
+            $approver_name = resolveDisplayName($conn, $username);
+            notify($conn, [
+                'company_id'         => $company_id,
+                'type'               => 'approval_approved',
+                'source_module'      => 'purchase_order',
+                'source_document_id' => $purchase_order_id,
+                'title'              => 'Purchase Order Disetujui',
+                'body'               => "Dokumen Purchase Order *{$doc['po_display_number']}* telah *disetujui* oleh $approver_name.",
+                'created_by'         => $username,
+                'recipients'         => [$doc['created_by']],
+            ]);
+        },
+    ], $purchase_order_id, $company_id, $username, $notes);
 }
 
 function rejectPurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id) {
-    $purchase_order_id = mysqli_real_escape_string($conn, $purchase_order_id);
-    $check = mysqli_query($conn, "SELECT po_display_number, created_by FROM " . APP_SCHEMA . ".purchase_order WHERE id = '$purchase_order_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Purchase order not found');
-        return;
-    }
-    $purchase_order = mysqli_fetch_assoc($check);
-
-    $status_id = getPurchaseStatusIdByName($conn, 'Rejected');
-    if (!$status_id) {
-        jsonResponse(500, 'Purchase status "Rejected" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+    transitionDocumentStatus($conn, [
+        'table'        => 'purchase_order',
+        'status_table' => 'purchase_status',
+        'status_word'  => 'Purchase',
+        'label'        => 'Purchase order',
+        'action'       => 'reject',
+        'allowed'      => ['Draft'],
+        'target'       => 'Rejected',
+        'stamp'        => null,
+        'success'      => 'Purchase order rejected successfully',
+        'pre'          => function (array &$ctx) use ($conn, $company_id) {
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT po_display_number, created_by FROM " . APP_SCHEMA . ".purchase_order WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
+            return null;
+        },
+        'after'        => function (array $ctx) use ($conn, $purchase_order_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
+            insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'rejected', $username, $notes);
+            invalidateApprovalTokens($conn, 'purchase_order', $purchase_order_id);
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_order
-            SET status_id = '$status_id', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$purchase_order_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'rejected', $username, $notes);
-        invalidateApprovalTokens($conn, 'purchase_order', $purchase_order_id);
-
-        $rejector_name = resolveDisplayName($conn, $username);
-        $reason_text   = $notes ? " Alasan: $notes." : '';
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_rejected',
-            'source_module'      => 'purchase_order',
-            'source_document_id' => $purchase_order_id,
-            'title'              => 'Purchase Order Ditolak',
-            'body'               => "Dokumen Purchase Order *{$purchase_order['po_display_number']}* *ditolak* oleh $rejector_name.$reason_text",
-            'created_by'         => $username,
-            'recipients'         => [$purchase_order['created_by']],
-        ]);
-
-        jsonResponse(200, 'Purchase order rejected successfully');
-    } else {
-        jsonResponse(500, 'Failed to reject purchase order', safeDbError($conn));
-    }
+            $rejector_name = resolveDisplayName($conn, $username);
+            $reason_text   = $notes ? " Alasan: $notes." : '';
+            notify($conn, [
+                'company_id'         => $company_id,
+                'type'               => 'approval_rejected',
+                'source_module'      => 'purchase_order',
+                'source_document_id' => $purchase_order_id,
+                'title'              => 'Purchase Order Ditolak',
+                'body'               => "Dokumen Purchase Order *{$doc['po_display_number']}* *ditolak* oleh $rejector_name.$reason_text",
+                'created_by'         => $username,
+                'recipients'         => [$doc['created_by']],
+            ]);
+        },
+    ], $purchase_order_id, $company_id, $username, $notes);
 }
 
 function revisePurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id) {
-    $purchase_order_id = mysqli_real_escape_string($conn, $purchase_order_id);
-    $check = mysqli_query($conn, "SELECT ps.status_name FROM " . APP_SCHEMA . ".purchase_order po
-            LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = po.status_id
-            WHERE po.id = '$purchase_order_id' AND po.company_id = '$company_id' AND po.deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Purchase order not found');
-        return;
-    }
-
-    $purchase_order = mysqli_fetch_assoc($check);
-    if ($purchase_order['status_name'] !== 'Rejected') {
-        jsonResponse(400, 'Only rejected purchase orders can be revised');
-        return;
-    }
-
-    $status_id = getPurchaseStatusIdByName($conn, 'Draft');
-    if (!$status_id) {
-        jsonResponse(500, 'Default purchase status "Draft" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_order
-            SET status_id = '$status_id', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$purchase_order_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'revised', $username, $notes);
-        jsonResponse(200, 'Purchase order revised successfully');
-    } else {
-        jsonResponse(500, 'Failed to revise purchase order', safeDbError($conn));
-    }
+    transitionDocumentStatus($conn, [
+        'table'        => 'purchase_order',
+        'status_table' => 'purchase_status',
+        'status_word'  => 'Default purchase',
+        'label'        => 'Purchase order',
+        'action'       => 'revise',
+        'allowed'      => ['Rejected'],
+        'target'       => 'Draft',
+        'stamp'        => null,
+        'success'      => 'Purchase order revised successfully',
+        'after'        => function (array $ctx) use ($conn, $company_id, $purchase_order_id, $username, $notes) {
+            insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'revised', $username, $notes);
+        },
+    ], $purchase_order_id, $company_id, $username, $notes);
 }
 
 function exportPurchaseOrder($conn, $purchase_order_id, $company_id) {
     $purchase_order_id = mysqli_real_escape_string($conn, $purchase_order_id);
 
     $from   = APP_SCHEMA . ".purchase_order po
-            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id
+            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id AND s.company_id = po.company_id
             LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = po.term_id
             LEFT JOIN " . APP_SCHEMA . ".payment_method pm ON pm.id = po.payment_method_id
             LEFT JOIN " . APP_SCHEMA . ".origin o ON o.id = po.origin_id
@@ -624,13 +632,23 @@ function exportPurchaseOrder($conn, $purchase_order_id, $company_id) {
     }
 }
 
-function fillPurchaseOrderItemPlaceholders(TemplateProcessor $template, array $items): float {
-    $grand_total = 0;
+// BE-TRX-12: format nominal dokumen dari string desimal tanpa float (gaya number_format: 1,234,567.89).
+// Float kehilangan presisi di atas ~15 digit; total PO dalam IDR bisa mencapai itu.
+function poMoneyString(string $value, int $decimals = 2): string {
+    $rounded      = roundMoneyHalfUp($value, $decimals);
+    $negative     = str_starts_with($rounded, '-');
+    [$int, $frac] = array_pad(explode('.', ltrim($rounded, '-'), 2), 2, '');
+    $grouped      = strrev(implode(',', str_split(strrev($int), 3)));
+    return ($negative ? '-' : '') . $grouped . ($decimals > 0 ? '.' . str_pad($frac, $decimals, '0') : '');
+}
+
+function fillPurchaseOrderItemPlaceholders(TemplateProcessor $template, array $items): string {
+    $grand_total = bcadd('0', '0', 6);
 
     for ($i = 0; $i < 5; $i++) {
         $item       = $items[$i] ?? null;
-        $item_total = $item ? (float)$item['quantity'] * (float)$item['unit_price'] : 0;
-        $grand_total += $item_total;
+        $item_total = $item ? bcmul((string)$item['quantity'], (string)$item['unit_price'], 6) : '0';
+        $grand_total = bcadd($grand_total, $item_total, 6);
 
         $n = $i + 1;
         $template->setValue("no$n", $item ? (string)$n : '');
@@ -638,7 +656,7 @@ function fillPurchaseOrderItemPlaceholders(TemplateProcessor $template, array $i
         $template->setValue("quantity$n", $item ? number_format((float)$item['quantity'], 0) : '');
         $template->setValue("packing$n", $item ? (string)$item['packaging_size'] : '');
         $template->setValue("unitprice$n", $item ? formatUnitPrice($item['unit_price']) : '');
-        $template->setValue("total$n", $item ? number_format($item_total, 2) : '');
+        $template->setValue("total$n", $item ? poMoneyString($item_total) : '');
     }
 
     return $grand_total;
@@ -686,31 +704,31 @@ function exportPurchaseOrderGeneric($purchase_order, $items, bool $is_import) {
         $item_table->addCell(1600, $border_style)->addText($header, ['bold' => true], ['alignment' => 'center']);
     }
 
-    $grand_total = 0;
+    $grand_total = bcadd('0', '0', 6);
     foreach ($items as $i => $item) {
-        $item_total   = (float)$item['quantity'] * (float)$item['unit_price'];
-        $grand_total += $item_total;
+        $item_total  = bcmul((string)$item['quantity'], (string)$item['unit_price'], 6);
+        $grand_total = bcadd($grand_total, $item_total, 6);
         $item_table->addRow();
         $item_table->addCell(1600, $border_style)->addText((string)($i + 1), [], ['alignment' => 'center']);
         $item_table->addCell(1600, $border_style)->addText($item['product_name'] ?? '');
         $item_table->addCell(1600, $border_style)->addText(number_format((float)$item['quantity'], 0), [], ['alignment' => 'center']);
         $item_table->addCell(1600, $border_style)->addText((string)$item['packaging_size'], [], ['alignment' => 'center']);
         $item_table->addCell(1600, $border_style)->addText(formatUnitPrice($item['unit_price']), [], ['alignment' => 'right']);
-        $item_table->addCell(1600, $border_style)->addText(number_format($item_total, 2), [], ['alignment' => 'right']);
+        $item_table->addCell(1600, $border_style)->addText(poMoneyString($item_total), [], ['alignment' => 'right']);
     }
 
     $add_total_row = function ($label, $value, $bold = false) use ($item_table, $border_style) {
         $item_table->addRow();
         $item_table->addCell(8000, $border_style + ['gridSpan' => 5])->addText($label, ['bold' => $bold], ['alignment' => 'right']);
-        $item_table->addCell(1600, $border_style)->addText(number_format($value, 2), ['bold' => $bold], ['alignment' => 'right']);
+        $item_table->addCell(1600, $border_style)->addText(poMoneyString($value), ['bold' => $bold], ['alignment' => 'right']);
     };
 
     $ppn_percentage = (float)($purchase_order['ppn_percentage'] ?? 0);
     if (!$is_import && $ppn_percentage != 0) {
-        $tax = $grand_total * ($ppn_percentage / 100);
+        $tax = bcdiv(bcmul($grand_total, bcadd((string)($purchase_order['ppn_percentage'] ?? '0'), '0', 4), 8), '100', 8);
         $add_total_row('Subtotal', $grand_total);
         $add_total_row('VAT ' . rtrim(rtrim(number_format($ppn_percentage, 2), '0'), '.') . ' %', $tax);
-        $add_total_row('TOTAL', $grand_total + $tax, true);
+        $add_total_row('TOTAL', bcadd($grand_total, $tax, 8), true);
     } else {
         $add_total_row('TOTAL', $grand_total, true);
     }
@@ -746,7 +764,7 @@ function exportPurchaseOrderImport($purchase_order, $items) {
     $template->setValue('documents', 'Documents');
 
     $grand_total = fillPurchaseOrderItemPlaceholders($template, $items);
-    $template->setValue('grandtotal', number_format($grand_total, 2));
+    $template->setValue('grandtotal', poMoneyString($grand_total));
 
     streamTemplateDocx($template, 'POImport-' . sanitizeFilename($purchase_order['po_display_number']) . '.docx');
 }
@@ -765,11 +783,11 @@ function exportPurchaseOrderLocal($purchase_order, $items) {
 
     $grand_total = fillPurchaseOrderItemPlaceholders($template, $items);
 
-    $ppn_percentage = (float)($purchase_order['ppn_percentage'] ?? 0);
-    $tax            = $ppn_percentage != 0 ? $grand_total * ($ppn_percentage / 100) : 0;
+    $ppn_percentage = bcadd((string)($purchase_order['ppn_percentage'] ?? '0'), '0', 4);
+    $tax            = bccomp($ppn_percentage, '0', 4) !== 0 ? bcdiv(bcmul($grand_total, $ppn_percentage, 8), '100', 8) : '0';
 
-    $template->setValue('vat', number_format($tax, 2));
-    $template->setValue('total', number_format($grand_total + $tax, 2));
+    $template->setValue('vat', poMoneyString($tax));
+    $template->setValue('total', poMoneyString(bcadd($grand_total, $tax, 8)));
 
     streamTemplateDocx($template, 'POLocal-' . sanitizeFilename($purchase_order['po_display_number']) . '.docx');
 }
@@ -779,15 +797,16 @@ function exportPurchaseOrderLocal($purchase_order, $items) {
 $authUser   = requireAuth();
 $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
-$username   = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username   = currentActorId($authUser);
+requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'purchase_order', $method);
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
     exit;
 }
 
-$purchase_order_id = !empty($action) ? $action : null;
-$sub_action         = $parts[4] ?? '';
+$purchase_order_id = !empty(route_action()) ? route_action() : null;
+$sub_action         = route_param(4);
 
 try {
     $conn = getConn();
@@ -830,14 +849,23 @@ try {
         switch ($sub_action) {
             case 'approve':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_order.approve')) {
+                    jsonResponse(403, 'You do not have permission to approve purchase orders');
+                }
                 approvePurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id);
                 break;
             case 'reject':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_order.approve')) {
+                    jsonResponse(403, 'You do not have permission to reject purchase orders');
+                }
                 rejectPurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id);
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_order.approve')) {
+                    jsonResponse(403, 'You do not have permission to revise purchase orders');
+                }
                 revisePurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id);
                 break;
             default:

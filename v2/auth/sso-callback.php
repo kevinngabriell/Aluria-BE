@@ -3,93 +3,53 @@ require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../helpers/auth_response.php';
 require_once __DIR__ . '/../helpers/auth_log.php';
 require_once __DIR__ . '/../helpers/error_handler.php';
+require_once __DIR__ . '/../helpers/email_verification.php';
+require_once __DIR__ . '/../helpers/login_guard.php';
+require_once __DIR__ . '/../helpers/whatsapp.php';
+require_once __DIR__ . '/../helpers/account_security.php';
+require_once __DIR__ . '/../helpers/login_notice.php';
+require_once __DIR__ . '/../helpers/session.php';
+require_once __DIR__ . '/../helpers/movira_content_client.php';
 
-header('X-Content-Type-Options: nosniff');
-header('X-Frame-Options: DENY');
-header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
 function exchangeSsoCode(string $code): array {
-    $movira_api_url = $_ENV['SSO_MOVIRA_API_URL'] ?? '';
-    $client_id      = $_ENV['SSO_CLIENT_ID'] ?? '';
-    $client_secret  = $_ENV['SSO_CLIENT_SECRET'] ?? '';
+    // Transport, config check and JSON parsing live in moviraRequest() (helpers/movira_content_client.php).
+    $res = moviraRequest('POST', 'sso/exchange', [], ['code' => $code]);
 
-    if ($movira_api_url === '' || $client_id === '' || $client_secret === '') {
-        errorResponse(500, 'SSO is not configured. Contact your administrator.', [
-            'missing_config' => array_filter([
-                !$movira_api_url ? 'SSO_MOVIRA_API_URL' : null,
-                !$client_id ? 'SSO_CLIENT_ID' : null,
-                !$client_secret ? 'SSO_CLIENT_SECRET' : null,
-            ]),
-        ]);
+    // Detail upstream hanya masuk log. Client tidak pernah menerima pesan atau detail mentah dari Movira (BE-CORE-14).
+    if ($res['error'] === 'unreachable') {
+        errorResponse(502, 'Unable to reach the identity provider (Movira). Please try again.');
+    }
+    if ($res['error'] === 'invalid_json') {
+        errorResponse(502, 'Identity provider returned an invalid response. Please try again.');
     }
 
-    $exchange_url = rtrim($movira_api_url, '/') . '/api/v2/sso/exchange';
-
-    $payload = json_encode(['code' => $code]);
-
-    $ch = curl_init($exchange_url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => $payload,
-        CURLOPT_HTTPHEADER     => [
-            'Content-Type: application/json',
-            'X-Client-Id: ' . $client_id,
-            'X-Client-Secret: ' . $client_secret,
-            'X-Request-ID: ' . requestId(),
-        ],
-        CURLOPT_TIMEOUT        => 15,
-        CURLOPT_CONNECTTIMEOUT => 10,
-        CURLOPT_SSL_VERIFYPEER => APP_ENV === 'production',
-    ]);
-
-    $response_body = curl_exec($ch);
-    $http_code     = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $curl_error    = curl_error($ch);
-    curl_close($ch);
-
-    if ($response_body === false) {
-        $exception = new Exception("SSO exchange cURL error: $curl_error");
-        setRequestException($exception);
-        errorResponse(502, 'Unable to reach the identity provider (Movira). Please try again.', [
-            'curl_error' => $curl_error,
-        ]);
-    }
-
-    $decoded = json_decode($response_body, true);
-    if (!is_array($decoded)) {
-        $exception = new Exception("SSO exchange returned invalid JSON: " . substr($response_body, 0, 500));
-        setRequestException($exception);
-        errorResponse(502, 'Identity provider returned an invalid response. Please try again.', [
-            'raw_response' => APP_ENV === 'development' ? substr($response_body, 0, 500) : null,
-        ]);
-    }
+    $http_code = $res['http_code'];
+    $decoded   = $res['decoded'];
 
     if ($http_code !== 200 || !isset($decoded['success']) || $decoded['success'] !== true) {
-        $error_code    = $decoded['error']['code'] ?? 'ERR_SSO_UNKNOWN';
-        $error_message = $decoded['error']['message'] ?? 'SSO exchange failed';
-        $error_details = $decoded['error']['details'] ?? [];
+        $error_code    = is_string($decoded['error']['code'] ?? null) ? $decoded['error']['code'] : 'ERR_SSO_UNKNOWN';
+        $error_message = is_string($decoded['error']['message'] ?? null) ? $decoded['error']['message'] : 'SSO exchange failed';
 
-        $user_friendly = match ($error_code) {
-            'ERR_SSO_004' => 'The SSO code is invalid. Please try logging in again.',
-            'ERR_SSO_005' => 'The SSO code has expired. Please try logging in again.',
-            'ERR_SSO_006' => 'This SSO code has already been used. Please try logging in again.',
-            'ERR_SSO_007' => 'This SSO code was not issued for this application.',
-            'ERR_SSO_001' => 'You do not have access to this application.',
-            'ERR_SSO_003' => 'Your account is not approved or has been suspended.',
-            'ERR_SSO_008' => 'Your company subscription is not active or has expired.',
-            'ERR_SSO_010' => 'Application credentials are invalid. Contact your administrator.',
-            'ERR_SSO_011' => 'Application does not have permission for this action.',
-            default       => 'SSO authentication failed: ' . $error_message,
-        };
+        setRequestException(new Exception("SSO exchange failed (HTTP $http_code, $error_code): $error_message"));
 
-        setRequestOutcome($http_code >= 400 && $http_code < 600 ? $http_code : 502, $error_code, $error_message);
+        // Kegagalan yang bisa ditindaklanjuti user: kode SSO tidak valid/kedaluwarsa, akses atau status akun ditolak.
+        $user_facing = [
+            'ERR_SSO_001' => ['You do not have access to this application.', 403],
+            'ERR_SSO_003' => ['Your account is not approved or has been suspended.', 403],
+            'ERR_SSO_004' => ['The SSO code is invalid. Please try logging in again.', 401],
+            'ERR_SSO_005' => ['The SSO code has expired. Please try logging in again.', 401],
+            'ERR_SSO_006' => ['This SSO code has already been used. Please try logging in again.', 401],
+            'ERR_SSO_007' => ['This SSO code was not issued for this application.', 401],
+            'ERR_SSO_008' => ['Your company subscription is not active or has expired.', 403],
+        ];
+        if (isset($user_facing[$error_code])) {
+            [$message, $status] = $user_facing[$error_code];
+            errorResponse($status, $message, ['sso_error_code' => $error_code]);
+        }
 
-        errorResponse($http_code >= 400 && $http_code < 600 ? $http_code : 502, $user_friendly, [
-            'sso_error_code' => $error_code,
-            'sso_error_message' => $error_message,
-            'details' => $error_details,
-        ]);
+        // Sisanya masalah di sisi server (kredensial app ERR_SSO_010/011, kode tak dikenal, dll.): 502 generik.
+        errorResponse(502, 'Login with Movira is temporarily unavailable. Please try again later.');
     }
 
     return $decoded['data'];
@@ -97,7 +57,6 @@ function exchangeSsoCode(string $code): array {
 
 function verifySsoUserInApp($conn, array $sso_data): array {
     $app_user_id = $sso_data['app_user']['app_user_id'] ?? '';
-    $company_id  = $sso_data['company']['company_id'] ?? '';
 
     if ($app_user_id === '') {
         errorResponse(401, 'SSO response did not include a valid app user ID.');
@@ -106,6 +65,7 @@ function verifySsoUserInApp($conn, array $sso_data): array {
     $stmt = $conn->prepare(
         "SELECT u.user_id, u.username, u.email, u.first_name, u.last_name,
                 u.account_status, u.app_role_id, u.company_id, u.position_id, u.language,
+                u.token_version, u.email_verified_at, u.phone_number,
                 c.company_name, c.status AS company_status,
                 p.position_name,
                 GREATEST(COALESCE(DATEDIFF(s.next_billing_date, NOW()), 0), 0) AS days_remaining
@@ -129,29 +89,22 @@ function verifySsoUserInApp($conn, array $sso_data): array {
     $row = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    if (!$row) {
-        writeAuthLog($conn, 'sso_login_failed', $app_user_id, $sso_data['identity']['email'] ?? '');
+    // Akun yang tidak ada, dan akun yang milik company lain, sama-sama dijawab dengan pesan yang sama
+    // supaya respons tidak membocorkan apakah app_user_id tertentu ada (BE-CORE-14).
+    $sso_company_id = (string)($sso_data['company']['company_id'] ?? '');
+    if (!$row || $sso_company_id === '' || $sso_company_id !== (string)$row['company_id']) {
+        writeAuthLog($conn, 'sso_login_failed', $row ? $row['user_id'] : $app_user_id, $sso_data['identity']['email'] ?? '');
         errorResponse(401, 'Your account does not exist in this application. Contact your administrator.', [
             'app_user_id' => $app_user_id,
         ]);
     }
 
-    $account_status = $row['account_status'];
-    if ($account_status !== 'verified') {
-        $status_messages = [
-            'pending'          => 'Account is not verified yet',
-            'waiting_payment'  => 'Account is pending payment verification',
-            'suspended'        => 'Account has been suspended. Contact your administrator.',
-            'disabled'         => 'Account has been disabled.',
-        ];
-        $message = $status_messages[$account_status] ?? 'Account is not active.';
-        writeAuthLog($conn, 'sso_login_failed', $row['user_id'], $row['email']);
-        errorResponse(403, $message);
-    }
-
-    if ($row['company_status'] === 'inactive') {
-        writeAuthLog($conn, 'sso_login_failed', $row['user_id'], $row['email']);
-        errorResponse(403, 'Your company account is not active.');
+    // Aturan yang sama dengan password login: verifikasi email, status akun, status company, trial.
+    $block = loginBlockReason($conn, $row);
+    if ($block !== null) {
+        writeAuthLog($conn, $block['log_event'] ?? 'sso_login_failed', $row['user_id'], $row['email']);
+        setRequestOutcome($block['http'], $block['error_code'], $block['message']);
+        errorResponse($block['http'], $block['message']);
     }
 
     return $row;
@@ -191,8 +144,13 @@ function ssoLogin($conn, $input): void {
         'days_remaining' => $days_remaining,
         'language'       => $row['language'] ?? 'id',
         'sso'            => true,
+        'tv'             => (int)$row['token_version'], // checked against app_user.token_version in requireAuth()
     ];
 
+    // Device session (BE-CORE-24): the token points at its own app_session row, so one device can be revoked.
+    $sid = generateUUID();
+    $claims['sid'] = $sid;
+    createAuthSession($conn, $sid, (string)$row['user_id'], (int)$row['token_version'], getUserIP(), $_SERVER['HTTP_USER_AGENT'] ?? '');
     $token = JWT::encode($claims, JWT::ACCESS_TTL);
 
     $now  = date('Y-m-d H:i:s');
@@ -203,7 +161,14 @@ function ssoLogin($conn, $input): void {
         $stmt->close();
     }
 
+    // Same rule as the password login: check for a new location before this sign-in is logged.
+    $sso_ip         = substr(getUserIP(), 0, 45);
+    $sso_new_place  = isNewLoginLocation($conn, $row['user_id'], $sso_ip);
     writeAuthLog($conn, 'sso_login_success', $row['user_id'], $row['email']);
+    if ($sso_new_place) {
+        sendSecurityNotice($row['phone_number'] ?? null,
+            "A new sign-in to your Aluria account was made from a device or network we have not seen before. If this wasn't you, change your password immediately.");
+    }
 
     $permissions = $sso_data['app_user']['permissions'] ?? [];
 

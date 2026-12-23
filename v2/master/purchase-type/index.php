@@ -5,9 +5,10 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllPurchaseTypes($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -87,11 +88,8 @@ function createPurchaseType($conn, $input, $username) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".purchase_type (id, type_name, vat_applicable, number_format, sequence_digits, created_by, created_at)
             VALUES ('$purchase_type_id', '$type_name', $vat_applicable, $number_format_sql, $sequence_digits, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Purchase type created successfully', ['purchase_type_id' => $purchase_type_id]);
-    } else {
-        jsonResponse(500, 'Failed to create purchase type', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Purchase type created successfully', ['purchase_type_id' => $purchase_type_id]);
 }
 
 function getDetailPurchaseType($conn, $purchase_type_id) {
@@ -165,11 +163,8 @@ function updatePurchaseType($conn, $purchase_type_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_type SET " . implode(', ', $updates) . " WHERE id = '$purchase_type_id'")) {
-        jsonResponse(200, 'Purchase type updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update purchase type', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_type SET " . implode(', ', $updates) . " WHERE id = '$purchase_type_id'");
+    jsonResponse(200, 'Purchase type updated successfully');
 }
 
 function deletePurchaseType($conn, $purchase_type_id, $username) {
@@ -183,19 +178,17 @@ function deletePurchaseType($conn, $purchase_type_id, $username) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_type SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$purchase_type_id'")) {
-        jsonResponse(200, 'Purchase type deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete purchase type', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_type SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$purchase_type_id'");
+    jsonResponse(200, 'Purchase type deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.purchase_type.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -203,7 +196,7 @@ if (!$company_id) {
     exit;
 }
 
-$purchase_type_id = !empty($action) ? $action : null;
+$purchase_type_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -216,14 +209,14 @@ try {
                 getDetailPurchaseType($conn, $purchase_type_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.purchase_type.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updatePurchaseType($conn, $purchase_type_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.purchase_type.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deletePurchaseType($conn, $purchase_type_id, $username);
@@ -237,7 +230,7 @@ try {
                 getAllPurchaseTypes($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.purchase_type.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

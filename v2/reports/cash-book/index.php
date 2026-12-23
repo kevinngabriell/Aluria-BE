@@ -5,40 +5,64 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
+require_once __DIR__ . '/../../helpers/fx_rate.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 
+// Kurs voucher untuk buku kas. Sama dengan helpers/finance_transaction_journal.php: rekening IDR selalu 1,
+// rekening valas memakai exchange_rate voucher (NULL/0 memakai 1 sampai di-backfill).
+const VOUCHER_RATE_SQL = "IF(COALESCE(UPPER(vcur.currency_code), 'IDR') = 'IDR', 1, COALESCE(NULLIF(ft.exchange_rate, 0), 1))";
+
+// BE-RPT-04: pembayaran valas dikali exchange_rate, sama dengan nilai IDR di jurnal pelunasan.
+// v77 (D/E): voucher kas/bank juga dalam IDR. Nilai voucher dikali exchange_rate voucher, dibulatkan
+// ke sen seperti baris bank di jurnal (helpers/finance_transaction_journal.php). Rekening IDR: kurs 1.
+// Voucher lama tanpa kurs memakai 1 sampai di-backfill (scripts/backfill_voucher_journals.php).
+// BE-RPT-07: keterangan (nama akun lawan per voucher) tidak lagi di dalam UNION sebagai subquery
+// korelasi per baris. UNION hanya membawa source_id, dan keterangan dihitung sekali dengan agregat
+// ini, di-JOIN hanya di query data halaman detail (dan export detailnya).
+function buildCashBookDescriptionSql($company_id) {
+    return "SELECT ftd2.finance_transaction_id, GROUP_CONCAT(ac2.account_code_name SEPARATOR ', ') AS description
+        FROM " . APP_SCHEMA . ".finance_transaction_detail ftd2
+        JOIN " . APP_SCHEMA . ".finance_transaction ft2 ON ft2.id = ftd2.finance_transaction_id
+            AND ft2.company_id = '$company_id' AND ft2.deleted_at IS NULL
+        JOIN " . APP_SCHEMA . ".account_code ac2 ON ac2.id = ftd2.account_code_id
+        WHERE ftd2.deleted_at IS NULL
+        GROUP BY ftd2.finance_transaction_id";
+}
+
 function buildCashBookUnion($company_id) {
     return "
         SELECT ft.bank_account_id, ft.transaction_date, ft.created_at, ft.voucher_number AS reference_number,
                ft.cheque_number, ft.payee AS party_name, ft.memo,
-               (SELECT GROUP_CONCAT(ac2.account_code_name SEPARATOR ', ')
-                  FROM " . APP_SCHEMA . ".finance_transaction_detail ftd2
-                  JOIN " . APP_SCHEMA . ".account_code ac2 ON ac2.id = ftd2.account_code_id
-                  WHERE ftd2.finance_transaction_id = ft.id AND ftd2.deleted_at IS NULL) AS description,
-               CASE WHEN fc.category_type = 'debit' THEN ft.amount ELSE -ft.amount END AS signed_amount
+               ft.id AS source_id,
+               CASE WHEN fc.category_type = 'debit' THEN ROUND(ft.amount * " . VOUCHER_RATE_SQL . ", 2)
+                    ELSE -ROUND(ft.amount * " . VOUCHER_RATE_SQL . ", 2) END AS signed_amount
         FROM " . APP_SCHEMA . ".finance_transaction ft
+        LEFT JOIN " . APP_SCHEMA . ".bank_account vba ON vba.id = ft.bank_account_id
+        LEFT JOIN " . APP_SCHEMA . ".currency vcur ON vcur.id = vba.currency_id
         LEFT JOIN " . APP_SCHEMA . ".finance_category fc ON fc.id = ft.finance_category_id
-        WHERE ft.company_id = '$company_id' AND ft.deleted_at IS NULL
+        WHERE ft.company_id = '$company_id' AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
 
         UNION ALL
 
         SELECT fp.bank_account_id, fp.payment_date AS transaction_date, fp.created_at, fp.invoice_number AS reference_number,
-               fp.cheque_number, COALESCE(s.supplier_name, c.customer_name) AS party_name, fp.memo, NULL AS description,
-               CASE WHEN fp.customer_id IS NOT NULL THEN fp.paid_amount ELSE -fp.paid_amount END AS signed_amount
+               fp.cheque_number, COALESCE(s.supplier_name, c.customer_name) AS party_name, fp.memo, NULL AS source_id,
+               CASE WHEN fp.customer_id IS NOT NULL THEN ROUND(fp.paid_amount * " . SQL_KURS_FINANCE_PAYMENT . ", 2) ELSE -ROUND(fp.paid_amount * " . SQL_KURS_FINANCE_PAYMENT . ", 2) END AS signed_amount
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
         LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
         WHERE fp.company_id = '$company_id' AND fp.deleted_at IS NULL AND fp.bank_account_id IS NOT NULL
+          AND fp.transaction_status = 'posted'
     ";
 }
 
 function getAllCashBooks($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     [$date_from, $date_to] = resolveReportDateRange($params);
     $date_from = mysqli_real_escape_string($conn, $date_from);
@@ -101,14 +125,19 @@ function getDetailCashBook($conn, $bank_account_id, $company_id, $params) {
         WHERE cb.bank_account_id = '$bank_account_id' AND cb.transaction_date < '$date_from'");
     $opening_balance = bcadd(mysqli_fetch_assoc($opening_result)['opening_balance'], '0', 2);
 
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+
+    $page   = $paging['page'];
+
+    $limit  = $paging['limit'];
+
+    $offset = $paging['offset'];
 
     $where = "cb.bank_account_id = '$bank_account_id' AND cb.transaction_date BETWEEN '$date_from' AND '$date_to'";
 
-    $result = mysqli_query($conn, "SELECT cb.transaction_date, cb.reference_number, cb.cheque_number, cb.party_name, cb.memo, cb.description, cb.signed_amount
+    $result = mysqli_query($conn, "SELECT cb.transaction_date, cb.reference_number, cb.cheque_number, cb.party_name, cb.memo, d.description, cb.signed_amount
         FROM ($union) cb
+        LEFT JOIN (" . buildCashBookDescriptionSql($company_id) . ") d ON d.finance_transaction_id = cb.source_id
         WHERE $where
         ORDER BY cb.transaction_date ASC, cb.created_at ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM ($union) cb WHERE $where");
@@ -226,9 +255,10 @@ function exportCashBookDetail($conn, $bank_account_id, $company_id, $params) {
     // Export returns binary .xlsx content — bypasses jsonResponse()
     $bank_account_id = mysqli_real_escape_string($conn, $bank_account_id);
 
-    $bank_result = mysqli_query($conn, "SELECT id AS bank_account_id, bank_name, bank_number
-        FROM " . APP_SCHEMA . ".bank_account
-        WHERE id = '$bank_account_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+    $bank_result = mysqli_query($conn, "SELECT ba.id AS bank_account_id, ba.bank_name, ba.bank_number, COALESCE(cur.currency_code, 'IDR') AS currency_code
+        FROM " . APP_SCHEMA . ".bank_account ba
+        LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
+        WHERE ba.id = '$bank_account_id' AND ba.company_id = '$company_id' AND ba.deleted_at IS NULL LIMIT 1");
     if (!$bank_result || mysqli_num_rows($bank_result) === 0) {
         jsonResponse(404, 'Bank account not found');
         return;
@@ -236,6 +266,7 @@ function exportCashBookDetail($conn, $bank_account_id, $company_id, $params) {
     $bank_account = mysqli_fetch_assoc($bank_result);
 
     [$date_from, $date_to] = resolveReportDateRange($params);
+    enforceExportDateRange($date_from, $date_to);
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
@@ -246,8 +277,9 @@ function exportCashBookDetail($conn, $bank_account_id, $company_id, $params) {
         WHERE cb.bank_account_id = '$bank_account_id' AND cb.transaction_date < '$date_from'");
     $opening_balance = bcadd(mysqli_fetch_assoc($opening_result)['opening_balance'], '0', 2);
 
-    $result = mysqli_query($conn, "SELECT cb.transaction_date, cb.reference_number, cb.cheque_number, cb.party_name, cb.memo, cb.description, cb.signed_amount
+    $result = mysqli_query($conn, "SELECT cb.transaction_date, cb.reference_number, cb.cheque_number, cb.party_name, cb.memo, d.description, cb.signed_amount
         FROM ($union) cb
+        LEFT JOIN (" . buildCashBookDescriptionSql($company_id) . ") d ON d.finance_transaction_id = cb.source_id
         WHERE cb.bank_account_id = '$bank_account_id' AND cb.transaction_date BETWEEN '$date_from' AND '$date_to'
         ORDER BY cb.transaction_date ASC, cb.created_at ASC");
     $transactions = mysqli_fetch_all($result, MYSQLI_ASSOC);
@@ -263,8 +295,11 @@ function exportCashBookDetail($conn, $bank_account_id, $company_id, $params) {
     $sheet->mergeCells('A2:G2');
     $sheet->setCellValue('A3', 'Periode: ' . formatIndonesianDate($date_from) . ' - ' . formatIndonesianDate($date_to));
     $sheet->mergeCells('A3:G3');
+    // Mata uang rekening. Semua nilai di kolom Jumlah sudah dalam IDR (kurs voucher/pembayaran).
+    $sheet->setCellValue('A4', 'Mata uang rekening: ' . $bank_account['currency_code'] . ' (jumlah dalam IDR)');
+    $sheet->mergeCells('A4:G4');
 
-    $headers = ['No', 'Tanggal', 'No Referensi', 'No Cek', 'Pihak', 'Keterangan', 'Jumlah'];
+    $headers = ['No', 'Tanggal', 'No Referensi', 'No Cek', 'Pihak', 'Keterangan', 'Jumlah (IDR)'];
     $sheet->fromArray($headers, null, 'A5');
     $sheet->getStyle('A5:G5')->getFont()->setBold(true);
     $sheet->getStyle('A5:G5')->getAlignment()->setHorizontal(Alignment::HORIZONTAL_CENTER);
@@ -324,8 +359,8 @@ if ($method !== 'GET') {
     exit;
 }
 
-$bank_account_id = !empty($action) ? $action : null;
-$sub_action      = $parts[4] ?? '';
+$bank_account_id = !empty(route_action()) ? route_action() : null;
+$sub_action      = route_param(4);
 
 try {
     $conn = getConn();

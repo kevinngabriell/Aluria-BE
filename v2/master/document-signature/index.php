@@ -11,10 +11,6 @@ function getAllDocumentSignatures($conn, $company_id) {
     $result = mysqli_query($conn, "SELECT document_type, created_by_names, acknowledged_by_names, approved_by_names, updated_at
             FROM " . APP_SCHEMA . ".document_signature
             WHERE company_id = '$company_id' AND deleted_at IS NULL");
-    if (!$result) {
-        jsonResponse(500, 'Failed to load document signatures', safeDbError($conn));
-        return;
-    }
 
     $configured = [];
     foreach (mysqli_fetch_all($result, MYSQLI_ASSOC) as $row) {
@@ -55,17 +51,14 @@ function updateDocumentSignature($conn, $document_type, $input, $username, $comp
     }
 
     $now = date('Y-m-d H:i:s');
-    $id  = 'dsg_' . uniqid();
+    $id  = 'dsg_' . bin2hex(random_bytes(10));
 
     $query = "INSERT INTO " . APP_SCHEMA . ".document_signature
               (id, company_id, document_type, created_by_names, acknowledged_by_names, approved_by_names, created_by, created_at, updated_by, updated_at)
               VALUES ('$id', '$company_id', '$document_type', {$values['created_by_names']}, {$values['acknowledged_by_names']}, {$values['approved_by_names']}, '$username', '$now', '$username', '$now')
               ON DUPLICATE KEY UPDATE created_by_names = VALUES(created_by_names), acknowledged_by_names = VALUES(acknowledged_by_names),
                 approved_by_names = VALUES(approved_by_names), deleted_at = NULL, updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)";
-    if (!mysqli_query($conn, $query)) {
-        jsonResponse(500, 'Failed to save document signature', safeDbError($conn));
-        return;
-    }
+    mysqli_query($conn, $query); // mysqli_report STRICT: a failure throws, it never returns false
 
     jsonResponse(200, 'Document signature saved successfully');
 }
@@ -73,12 +66,13 @@ function updateDocumentSignature($conn, $document_type, $input, $username, $comp
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.document_signature.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
-$document_type = !empty($action) ? $action : null;
+$document_type = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn       = getConn();

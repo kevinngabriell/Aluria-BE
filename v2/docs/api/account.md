@@ -120,12 +120,12 @@ Delivery to WhatsApp is best-effort: a WAHA failure is logged server-side but do
 | 400 | — | `The {field} field is required.` | Missing field |
 | 400 | — | `The email field must be a valid email address (max 50 characters).` | Invalid email format |
 | 400 | — | `The phone_number field must be a valid Indonesian number...` | Invalid phone format |
-| 409 | `REG_003` | `An account with this email already exists.` | Email already registered |
 | 429 | `RATE_003` | `Too many requests. Please try again later.` | 10+ requests from this IP, or 3+ for this email, in 1 hour |
 | 500 | — | `An unexpected error occurred. Please try again.` | Server error |
 
 #### Notes
 
+- If the email already has an account, the response is the same `200` as above and no code is sent. The account owner gets an email instead (BE-CORE-22).
 - The OTP expires after 10 minutes and allows up to 5 verification attempts (enforced in `register.php`).
 - Requesting a new OTP invalidates any previously issued, still-unused `register`-purpose code for the same email.
 
@@ -197,9 +197,8 @@ No JWT is issued on registration. The user must log in after approval.
 | 400 | `REG_007` | `Password is too common. Please choose a more unique password.` | Common password detected |
 | 400 | `REG_007` | `Password must not contain your name or email address.` | Name/email substring in password |
 | 400 | `REG_008` | `Password and confirmation do not match.` | `password !== password_confirmation` |
-| 400 | `REG_004` | `Invalid or expired OTP code.` | OTP not found, expired, already used, or wrong code |
+| 400 | `REG_004` | `Invalid or expired OTP code.` | OTP not found, expired, already used, wrong code, or email already registered (same answer on purpose, BE-CORE-22) |
 | 404 | `REG_001` | `Company not found. Please check your company code.` | `company_code` not found |
-| 409 | `REG_003` | `An account with this email already exists.` | Email already registered |
 | 422 | `REG_002` | `This company account is not active.` | Company found but not active |
 | 429 | `REG_005` | `Too many OTP attempts. Request a new code.` | OTP `attempt_count >= 5` |
 | 429 | `RATE_003` | `Too many registration attempts. Please try again later.` | IP or email rate limit hit |

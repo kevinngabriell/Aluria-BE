@@ -33,7 +33,7 @@ Company `cmp7738323d94503bbc` (Venken). Found via `v2/scripts/fx_journal_correct
 | Posted GL entries (purchase_invoice recognition + finance_payment settlement) with a currency mismatch | 71 |
 | ...of which kurs/rate looked real (plain numeric, ≥ 100) from the start | 42 |
 | ...of which kurs/rate looked truncated (2–19) — the parseFloat bug above; real rate was unknown | 29 |
-| **29 truncated rows confirmed by the client** against `~/Downloads/LIST DATA PERUBAHAN KURS.xlsx` — real rates hardcoded in `CONFIRMED_KURS` in `v2/scripts/fx_journal_correction_lib.php` | all 29 resolved |
+| **29 truncated rows confirmed by the client** against `~/Downloads/LIST DATA PERUBAHAN KURS.xlsx` — real rates kept in `~/aluria-data/fx/confirmed_kurs_2026-12-02.json`, outside the repo since BE-CORE-20 (override path with env `FX_CONFIRMED_KURS_FILE`) | all 29 resolved |
 | **Corrected on 2026-12-02** — all 71 rows (142 `general_journal_detail` lines) | **0 mismatches remaining** (re-verified by re-running the dry-run after applying) |
 | Total understatement that was corrected on Hutang Usaha / Kas | **≈ Rp 66,293,315,792.50** |
 
@@ -96,6 +96,10 @@ php v2/scripts/fx_journal_correction_dryrun.php                       # console 
 php v2/scripts/fx_journal_correction_dryrun.php --xlsx=report.xlsx    # same, as Excel
 php v2/scripts/fx_journal_correction_dryrun.php --company=<id>        # scope to one company
 ```
+
+Target DB comes from `DB_HOST` + `APP_SCHEMA` in `.env` (no hardcoded host or schema since BE-CORE-20). Pass
+`--host=<db_host>` to override `DB_HOST` for one run. Both scripts print the target first. `--execute` also asks you
+to type the target label (`<host>/<schema>`) in an interactive terminal, and refuses when stdin is not a TTY.
 
 Read-only — never runs INSERT/UPDATE/DELETE. Should report 0 mismatches for the 71 rows corrected above.
 

@@ -1,6 +1,8 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/landed_cost.php';
+require_once __DIR__ . '/../../helpers/document_state.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
@@ -11,13 +13,6 @@ require_once __DIR__ . '/../../helpers/permission.php';
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
-
-function getSalesStatusIdByName($conn, $status_name) {
-    $status_name = mysqli_real_escape_string($conn, $status_name);
-    $result = mysqli_query($conn, "SELECT id FROM " . APP_SCHEMA . ".sales_status WHERE status_name = '$status_name' AND deleted_at IS NULL LIMIT 1");
-    $row = $result ? mysqli_fetch_assoc($result) : null;
-    return $row ? $row['id'] : null;
-}
 
 function calculateSalesProfitTotal($conn, $sales_profit_id) {
     $sales_profit_id = mysqli_real_escape_string($conn, $sales_profit_id);
@@ -33,7 +28,7 @@ function getAllSalesProfits($conn, $company_id, $params) {
 
     $where = "sp.company_id = '$company_id' AND sp.deleted_at IS NULL";
     if ($search) {
-        $where .= " AND so.so_display_number LIKE '%$search%'";
+        $where .= " AND so.so_display_number LIKE '$search%'";
     }
     if (isset($params['status_id']) && trim($params['status_id']) !== '') {
         $status_id = mysqli_real_escape_string($conn, $params['status_id']);
@@ -78,7 +73,7 @@ function getAllSalesProfits($conn, $company_id, $params) {
             'pagination' => buildPagination($paging, $total),
         ]);
     } else {
-        jsonResponse(200, 'No sales profits found', [
+        jsonResponse(200, 'Sales profits found', [
             'data'       => [],
             'pagination' => buildPagination($paging, $total),
         ]);
@@ -99,8 +94,11 @@ function createSalesProfit($conn, $input, $username, $company_id) {
         return;
     }
 
+    $product_names = loadProductNamesByIds($conn, $company_id, array_map(fn($i) => is_array($i) ? ($i['product_id'] ?? '') : '', (array)$input['items']));
+
     foreach ($input['items'] as $item) {
-        $item_required = ['product_name', 'quantity', 'price', 'landed_cost'];
+        // BE-TRX-21: landed_cost wajib diisi hanya bila metode HPP perusahaan 'manual'.
+        $item_required = array_merge(['product_name', 'quantity', 'price'], getLandedCostMethod($conn, $company_id) === 'manual' ? ['landed_cost'] : []);
         foreach ($item_required as $field) {
             if (!isset($item[$field]) || (is_string($item[$field]) && trim($item[$field]) === '')) {
                 jsonResponse(400, "items.$field is required");
@@ -108,9 +106,7 @@ function createSalesProfit($conn, $input, $username, $company_id) {
             }
         }
         if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
-            $product_id_check = mysqli_real_escape_string($conn, $item['product_id']);
-            $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_check' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-            if (mysqli_num_rows($product_check) === 0) {
+            if (!isset($product_names[strtolower(trim((string)$item['product_id']))])) {
                 jsonResponse(404, 'Product not found');
                 return;
             }
@@ -149,9 +145,9 @@ function createSalesProfit($conn, $input, $username, $company_id) {
         foreach ($input['items'] as $item) {
             $item_id      = generateUUID();
             $product_name = mysqli_real_escape_string($conn, $item['product_name']);
-            $quantity     = mysqli_real_escape_string($conn, (string)$item['quantity']);
-            $price        = mysqli_real_escape_string($conn, (string)$item['price']);
-            $landed_cost  = mysqli_real_escape_string($conn, (string)$item['landed_cost']);
+            $quantity     = sqlPositiveDecimal($item['quantity'], 'quantity');
+            $price        = sqlDecimal($item['price'], 'price');
+            $landed_cost  = resolveProfitItemLandedCost($conn, $company_id, $input['sales_order_id'] ?? null, $sales_profit_id, $item, getLandedCostMethod($conn, $company_id));
             $purchase_order_id_sql = isset($item['purchase_order_id']) && trim($item['purchase_order_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['purchase_order_id']) . "'" : 'NULL';
 
             // product_id is optional; when provided it was already validated against
@@ -161,10 +157,9 @@ function createSalesProfit($conn, $input, $username, $company_id) {
             $product_id_sql = 'NULL';
             if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
                 $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
-                $product_row = mysqli_query($conn, "SELECT product_name FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_val' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-                $product_row = $product_row ? mysqli_fetch_assoc($product_row) : null;
-                if ($product_row) {
-                    $product_name    = mysqli_real_escape_string($conn, $product_row['product_name']);
+                $master_key = strtolower(trim((string)$item['product_id']));
+                if (isset($product_names[$master_key])) {
+                    $product_name   = mysqli_real_escape_string($conn, $product_names[$master_key]);
                     $product_id_sql  = "'$product_id_val'";
                 }
             }
@@ -178,10 +173,16 @@ function createSalesProfit($conn, $input, $username, $company_id) {
             }
         }
 
+        // BE-TRX-16: SO harus Approved, customer sama, dan qty tidak melebihi sisa SO.
+        assertDocumentLinks($conn, $company_id, 'sales_profit', $sales_profit_id);
+
         insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'created', $username);
 
         $conn->commit();
         jsonResponse(201, 'Sales profit created successfully', ['sales_profit_id' => $sales_profit_id]);
+    } catch (BusinessRuleException $e) {
+        $conn->rollback();
+        jsonResponse($e->getCode() ?: 409, $e->getMessage());
     } catch (Exception $e) {
         $conn->rollback();
         jsonResponse(500, 'Failed to create sales profit', safeErrorResponse($e));
@@ -223,14 +224,6 @@ function getDetailSalesProfit($conn, $sales_profit_id, $company_id) {
 }
 
 function updateSalesProfit($conn, $sales_profit_id, $input, $username, $company_id) {
-    $sales_profit_id = mysqli_real_escape_string($conn, $sales_profit_id);
-
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_profit WHERE id = '$sales_profit_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales profit not found');
-        return;
-    }
-
     $updates = [];
 
     if (isset($input['customer_id'])) {
@@ -242,13 +235,11 @@ function updateSalesProfit($conn, $sales_profit_id, $input, $username, $company_
     if (isset($input['sales_order_id'])) {
         $sales_order_id = trim(mysqli_real_escape_string($conn, $input['sales_order_id']));
         if ($sales_order_id === '') { jsonResponse(400, 'sales_order_id cannot be empty'); return; }
-
         $so_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_order WHERE id = '$sales_order_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
         if (mysqli_num_rows($so_check) === 0) {
             jsonResponse(404, 'Sales order not found');
             return;
         }
-
         $updates[] = "sales_order_id = '$sales_order_id'";
     }
 
@@ -262,8 +253,10 @@ function updateSalesProfit($conn, $sales_profit_id, $input, $username, $company_
             jsonResponse(400, 'items must be a non-empty array');
             return;
         }
+        $product_names = loadProductNamesByIds($conn, $company_id, array_map(fn($i) => is_array($i) ? ($i['product_id'] ?? '') : '', (array)$input['items']));
         foreach ($input['items'] as $item) {
-            $item_required = ['product_name', 'quantity', 'price', 'landed_cost'];
+            // BE-TRX-21: landed_cost wajib diisi hanya bila metode HPP perusahaan 'manual'.
+        $item_required = array_merge(['product_name', 'quantity', 'price'], getLandedCostMethod($conn, $company_id) === 'manual' ? ['landed_cost'] : []);
             foreach ($item_required as $field) {
                 if (!isset($item[$field]) || (is_string($item[$field]) && trim($item[$field]) === '')) {
                     jsonResponse(400, "items.$field is required");
@@ -271,9 +264,7 @@ function updateSalesProfit($conn, $sales_profit_id, $input, $username, $company_
                 }
             }
             if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
-                $product_id_check = mysqli_real_escape_string($conn, $item['product_id']);
-                $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_check' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-                if (mysqli_num_rows($product_check) === 0) {
+                if (!isset($product_names[strtolower(trim((string)$item['product_id']))])) {
                     jsonResponse(404, 'Product not found');
                     return;
                 }
@@ -288,218 +279,187 @@ function updateSalesProfit($conn, $sales_profit_id, $input, $username, $company_
 
     $now = date('Y-m-d H:i:s');
 
-    $conn->begin_transaction();
-    try {
-        if (!empty($updates)) {
-            $header_updates   = $updates;
-            $header_updates[] = "updated_by = '$username'";
-            $header_updates[] = "updated_at = '$now'";
-            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit SET " . implode(', ', $header_updates) . " WHERE id = '$sales_profit_id' AND company_id = '$company_id'")) {
-                throw new Exception(mysqli_error($conn));
-            }
-        }
+    withDocumentLock($conn, APP_SCHEMA . '.sales_profit', APP_SCHEMA . '.sales_status', $sales_profit_id, $company_id, ['Draft'], 'Sales profit', 'update',
+        function () use ($conn, $sales_profit_id, $company_id, $username, $updates, $items_provided, $input, $now) {
+            $id_sql   = mysqli_real_escape_string($conn, $sales_profit_id);
+            $cid_sql  = mysqli_real_escape_string($conn, $company_id);
+            $user_sql = mysqli_real_escape_string($conn, $username);
 
-        if ($items_provided) {
-            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit_item SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE sales_profit_id = '$sales_profit_id' AND deleted_at IS NULL")) {
-                throw new Exception(mysqli_error($conn));
-            }
-
-            foreach ($input['items'] as $item) {
-                $item_id      = generateUUID();
-                $product_name = mysqli_real_escape_string($conn, $item['product_name']);
-                $quantity     = mysqli_real_escape_string($conn, (string)$item['quantity']);
-                $price        = mysqli_real_escape_string($conn, (string)$item['price']);
-                $landed_cost  = mysqli_real_escape_string($conn, (string)$item['landed_cost']);
-                $purchase_order_id_sql = isset($item['purchase_order_id']) && trim($item['purchase_order_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['purchase_order_id']) . "'" : 'NULL';
-
-                // product_id is optional; when provided it was already validated against
-                // this company's product master above, and the item's product_name is
-                // overwritten with the master's current name so the stored snapshot
-                // always matches the resolved product (P0-6).
-                $product_id_sql = 'NULL';
-                if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
-                    $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
-                    $product_row = mysqli_query($conn, "SELECT product_name FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_val' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-                    $product_row = $product_row ? mysqli_fetch_assoc($product_row) : null;
-                    if ($product_row) {
-                        $product_name    = mysqli_real_escape_string($conn, $product_row['product_name']);
-                        $product_id_sql  = "'$product_id_val'";
-                    }
-                }
-
-                $item_sql = "INSERT INTO " . APP_SCHEMA . ".sales_profit_item
-                             (id, sales_profit_id, purchase_order_id, product_name, product_id, quantity, price, landed_cost, created_by, created_at)
-                             VALUES ('$item_id', '$sales_profit_id', $purchase_order_id_sql, '$product_name', $product_id_sql, $quantity, $price, $landed_cost, '$username', '$now')";
-
-                if (!mysqli_query($conn, $item_sql)) {
+            if (!empty($updates)) {
+                $header_updates   = $updates;
+                $header_updates[] = "updated_by = '$user_sql'";
+                $header_updates[] = "updated_at = '$now'";
+                if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit SET " . implode(', ', $header_updates) . " WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
                     throw new Exception(mysqli_error($conn));
                 }
             }
-        }
 
-        insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'updated', $username);
+            if ($items_provided) {
+                if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit_item SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now' WHERE sales_profit_id = '$id_sql' AND deleted_at IS NULL")) {
+                    throw new Exception(mysqli_error($conn));
+                }
 
-        $conn->commit();
-        jsonResponse(200, 'Sales profit updated successfully');
-    } catch (Exception $e) {
-        $conn->rollback();
-        jsonResponse(500, 'Failed to update sales profit', safeErrorResponse($e));
-    }
+                foreach ($input['items'] as $item) {
+                    $item_id      = generateUUID();
+                    $product_name = mysqli_real_escape_string($conn, $item['product_name']);
+                    $quantity     = sqlPositiveDecimal($item['quantity'], 'quantity');
+                    $price        = sqlDecimal($item['price'], 'price');
+                    $landed_cost  = resolveProfitItemLandedCost($conn, $company_id, $input['sales_order_id'] ?? null, $sales_profit_id, $item, getLandedCostMethod($conn, $company_id));
+                    $purchase_order_id_sql = isset($item['purchase_order_id']) && trim($item['purchase_order_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['purchase_order_id']) . "'" : 'NULL';
+
+                    // product_id is optional; when provided it was already validated against
+                    // this company's product master above, and the item's product_name is
+                    // overwritten with the master's current name so the stored snapshot
+                    // always matches the resolved product (P0-6).
+                    $product_id_sql = 'NULL';
+                    if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
+                        $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
+                        $master_key = strtolower(trim((string)$item['product_id']));
+                        if (isset($product_names[$master_key])) {
+                            $product_name   = mysqli_real_escape_string($conn, $product_names[$master_key]);
+                            $product_id_sql = "'$product_id_val'";
+                        }
+                    }
+
+                    $item_sql = "INSERT INTO " . APP_SCHEMA . ".sales_profit_item
+                                 (id, sales_profit_id, purchase_order_id, product_name, product_id, quantity, price, landed_cost, created_by, created_at)
+                                 VALUES ('$item_id', '$id_sql', $purchase_order_id_sql, '$product_name', $product_id_sql, $quantity, $price, $landed_cost, '$user_sql', '$now')";
+                    if (!mysqli_query($conn, $item_sql)) {
+                        throw new Exception(mysqli_error($conn));
+                    }
+                }
+            }
+
+            // BE-TRX-16: item baru tidak boleh melebihi sisa SO.
+            assertDocumentLinks($conn, $company_id, 'sales_profit', $sales_profit_id);
+            insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'updated', $username);
+            return ['code' => 200, 'message' => 'Sales profit updated successfully'];
+        });
 }
 
 function deleteSalesProfit($conn, $sales_profit_id, $username, $company_id) {
-    $sales_profit_id = mysqli_real_escape_string($conn, $sales_profit_id);
+    withDocumentLock($conn, APP_SCHEMA . '.sales_profit', APP_SCHEMA . '.sales_status', $sales_profit_id, $company_id, ['Draft', 'Rejected'], 'Sales profit', 'delete',
+        function () use ($conn, $sales_profit_id, $company_id, $username) {
+            $id_sql   = mysqli_real_escape_string($conn, $sales_profit_id);
+            $cid_sql  = mysqli_real_escape_string($conn, $company_id);
+            $user_sql = mysqli_real_escape_string($conn, $username);
+            $now      = date('Y-m-d H:i:s');
 
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_profit WHERE id = '$sales_profit_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales profit not found');
-        return;
-    }
+            mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit_item
+                SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now'
+                WHERE sales_profit_id = '$id_sql' AND deleted_at IS NULL");
 
-    $now = date('Y-m-d H:i:s');
-
-    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit_item
-        SET deleted_at = '$now', updated_by = '$username', updated_at = '$now'
-        WHERE sales_profit_id = '$sales_profit_id' AND deleted_at IS NULL");
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$sales_profit_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'deleted', $username);
-        jsonResponse(200, 'Sales profit deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete sales profit', safeDbError($conn));
-    }
+            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now' WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                throw new Exception(mysqli_error($conn));
+            }
+            insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'deleted', $username);
+            return ['code' => 200, 'message' => 'Sales profit deleted successfully'];
+        });
 }
 
 function approveSalesProfit($conn, $sales_profit_id, $input, $username, $company_id) {
-    $sales_profit_id = mysqli_real_escape_string($conn, $sales_profit_id);
-    $check = mysqli_query($conn, "SELECT sp.created_by, so.so_display_number, c.customer_name
-            FROM " . APP_SCHEMA . ".sales_profit sp
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = sp.sales_order_id
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = sp.customer_id
-            WHERE sp.id = '$sales_profit_id' AND sp.company_id = '$company_id' AND sp.deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales profit not found');
-        return;
-    }
-    $sales_profit = mysqli_fetch_assoc($check);
-
-    $status_id = getSalesStatusIdByName($conn, 'Approved');
-    if (!$status_id) {
-        jsonResponse(500, 'Sales status "Approved" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_profit',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Sales',
+        'label'        => 'Sales profit',
+        'action'       => 'approve',
+        'allowed'      => ['Draft'],
+        'target'       => 'Approved',
+        'stamp'        => 'approved',
+        'success'      => 'Sales profit approved successfully',
+        'pre'          => function (array &$ctx) use ($conn, $company_id, $sales_profit_id) {
+            // BE-TRX-16: cek ulang saat approve (SO masih Approved, qty masih dalam sisa SO).
+            assertDocumentLinks($conn, $company_id, 'sales_profit', $sales_profit_id);
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit
-            SET status_id = '$status_id', approved_by = '$username', approved_at = '$now', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_profit_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'approved', $username, $notes);
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT sp.created_by, so.so_display_number, c.customer_name
+                FROM " . APP_SCHEMA . ".sales_profit sp
+                LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = sp.sales_order_id
+                LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = sp.customer_id
+                WHERE sp.id = '{$ctx['id_sql']}' AND sp.company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
+            return null;
+        },
+        'after'        => function (array $ctx) use ($conn, $sales_profit_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
+            $now = $ctx['now'];
+            insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'approved', $username, $notes);
 
-        $approver_name = resolveDisplayName($conn, $username);
-        $total_profit  = calculateSalesProfitTotal($conn, $sales_profit_id);
-        $detail_link   = rtrim(APPROVAL_BASE_URL, '/') . '/sales/sales-profit/' . $sales_profit_id;
-
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_approved',
-            'source_module'      => 'sales_profit',
-            'source_document_id' => $sales_profit_id,
-            'title'              => 'Sales Profit Disetujui',
-            'body'               => "Dokumen Sales Profit *{$sales_profit['so_display_number']}* telah *disetujui* oleh $approver_name pada " . formatIndonesianDate($now) . ', ' . date('H:i', strtotime($now)) . " WIB.\n\n" .
-                                     "Customer: {$sales_profit['customer_name']}\n" .
-                                     'Total Profit: Rp ' . number_format($total_profit, 0, ',', '.') . "\n\n" .
-                                     "Lihat detail dokumen pada link berikut:\n$detail_link",
-            'created_by'         => $username,
-            'recipients'         => [$sales_profit['created_by']],
-        ]);
-
-        jsonResponse(200, 'Sales profit approved successfully');
-    } else {
-        jsonResponse(500, 'Failed to approve sales profit', safeDbError($conn));
-    }
+            $approver_name = resolveDisplayName($conn, $username);
+            $total_profit  = calculateSalesProfitTotal($conn, $sales_profit_id);
+            $detail_link   = rtrim(APPROVAL_BASE_URL, '/') . '/sales/sales-profit/' . $sales_profit_id;
+            notify($conn, [
+                'company_id'         => $company_id,
+                'type'               => 'approval_approved',
+                'source_module'      => 'sales_profit',
+                'source_document_id' => $sales_profit_id,
+                'title'              => 'Sales Profit Disetujui',
+                'body'               => "Dokumen Sales Profit *{$doc['so_display_number']}* telah *disetujui* oleh $approver_name pada " . formatIndonesianDate($now) . ', ' . date('H:i', strtotime($now)) . " WIB.\n\n" .
+                                         "Customer: {$doc['customer_name']}\n" .
+                                         'Total Profit: Rp ' . number_format($total_profit, 0, ',', '.') . "\n\n" .
+                                         "Lihat detail dokumen pada link berikut:\n$detail_link",
+                'created_by'         => $username,
+                'recipients'         => [$doc['created_by']],
+            ]);
+        },
+    ], $sales_profit_id, $company_id, $username, $notes);
 }
 
 function rejectSalesProfit($conn, $sales_profit_id, $input, $username, $company_id) {
-    $sales_profit_id = mysqli_real_escape_string($conn, $sales_profit_id);
-    $check = mysqli_query($conn, "SELECT sp.created_by, so.so_display_number
-            FROM " . APP_SCHEMA . ".sales_profit sp
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = sp.sales_order_id
-            WHERE sp.id = '$sales_profit_id' AND sp.company_id = '$company_id' AND sp.deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales profit not found');
-        return;
-    }
-    $sales_profit = mysqli_fetch_assoc($check);
-
-    $status_id = getSalesStatusIdByName($conn, 'Rejected');
-    if (!$status_id) {
-        jsonResponse(500, 'Sales status "Rejected" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_profit',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Sales',
+        'label'        => 'Sales profit',
+        'action'       => 'reject',
+        'allowed'      => ['Draft'],
+        'target'       => 'Rejected',
+        'stamp'        => null,
+        'success'      => 'Sales profit rejected successfully',
+        'pre'          => function (array &$ctx) use ($conn) {
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT sp.created_by, so.so_display_number
+                FROM " . APP_SCHEMA . ".sales_profit sp
+                LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = sp.sales_order_id
+                WHERE sp.id = '{$ctx['id_sql']}' AND sp.company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
+            return null;
+        },
+        'after'        => function (array $ctx) use ($conn, $sales_profit_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
+            insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'rejected', $username, $notes);
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit
-            SET status_id = '$status_id', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_profit_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'rejected', $username, $notes);
-
-        $rejector_name = resolveDisplayName($conn, $username);
-        $reason_text   = $notes ? " Alasan: $notes" : '';
-
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_rejected',
-            'source_module'      => 'sales_profit',
-            'source_document_id' => $sales_profit_id,
-            'title'              => 'Sales Profit Ditolak',
-            'body'               => "Dokumen Sales Profit *{$sales_profit['so_display_number']}* *ditolak* oleh $rejector_name.$reason_text",
-            'created_by'         => $username,
-            'recipients'         => [$sales_profit['created_by']],
-        ]);
-
-        jsonResponse(200, 'Sales profit rejected successfully');
-    } else {
-        jsonResponse(500, 'Failed to reject sales profit', safeDbError($conn));
-    }
+            $rejector_name = resolveDisplayName($conn, $username);
+            $reason_text   = $notes ? " Alasan: $notes" : '';
+            notify($conn, [
+                'company_id'         => $company_id,
+                'type'               => 'approval_rejected',
+                'source_module'      => 'sales_profit',
+                'source_document_id' => $sales_profit_id,
+                'title'              => 'Sales Profit Ditolak',
+                'body'               => "Dokumen Sales Profit *{$doc['so_display_number']}* *ditolak* oleh $rejector_name.$reason_text",
+                'created_by'         => $username,
+                'recipients'         => [$doc['created_by']],
+            ]);
+        },
+    ], $sales_profit_id, $company_id, $username, $notes);
 }
 
 function reviseSalesProfit($conn, $sales_profit_id, $input, $username, $company_id) {
-    $sales_profit_id = mysqli_real_escape_string($conn, $sales_profit_id);
-    $check = mysqli_query($conn, "SELECT ss.status_name FROM " . APP_SCHEMA . ".sales_profit sp
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sp.status_id
-            WHERE sp.id = '$sales_profit_id' AND sp.company_id = '$company_id' AND sp.deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Sales profit not found');
-        return;
-    }
-
-    $sales_profit = mysqli_fetch_assoc($check);
-    if ($sales_profit['status_name'] !== 'Rejected') {
-        jsonResponse(400, 'Only rejected sales profit records can be revised');
-        return;
-    }
-
-    $status_id = getSalesStatusIdByName($conn, 'Draft');
-    if (!$status_id) {
-        jsonResponse(500, 'Default sales status "Draft" is not configured');
-        return;
-    }
-
-    $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
-
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit
-            SET status_id = '$status_id', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_profit_id' AND company_id = '$company_id'")) {
-        insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'revised', $username, $notes);
-        jsonResponse(200, 'Sales profit revised successfully');
-    } else {
-        jsonResponse(500, 'Failed to revise sales profit', safeDbError($conn));
-    }
+    transitionDocumentStatus($conn, [
+        'table'        => 'sales_profit',
+        'status_table' => 'sales_status',
+        'status_word'  => 'Default sales',
+        'label'        => 'Sales profit',
+        'action'       => 'revise',
+        'allowed'      => ['Rejected'],
+        'target'       => 'Draft',
+        'stamp'        => null,
+        'success'      => 'Sales profit revised successfully',
+        'after'        => function (array $ctx) use ($conn, $sales_profit_id, $company_id, $username, $notes) {
+            insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'revised', $username, $notes);
+        },
+    ], $sales_profit_id, $company_id, $username, $notes);
 }
 
 function exportSalesProfit($conn, $sales_profit_id, $company_id) {
@@ -639,7 +599,8 @@ function exportSalesProfit($conn, $sales_profit_id, $company_id) {
 $authUser   = requireAuth();
 $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
-$username   = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username   = currentActorId($authUser);
+requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'sales_profit', $method);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -647,8 +608,8 @@ if (!$company_id) {
     exit;
 }
 
-$sales_profit_id = !empty($action) ? $action : null;
-$sub_action       = $parts[4] ?? '';
+$sales_profit_id = !empty(route_action()) ? route_action() : null;
+$sub_action       = route_param(4);
 
 try {
     $conn = getConn();

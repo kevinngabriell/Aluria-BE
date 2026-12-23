@@ -4,9 +4,10 @@ require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 
 function getAllAuditLogs($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     $where = "al.company_id = '$company_id'";
     if (isset($params['module']) && trim($params['module']) !== '') {
@@ -44,7 +45,7 @@ function getAllAuditLogs($conn, $company_id, $params) {
             ],
         ]);
     } else {
-        jsonResponse(200, 'No audit logs found', [
+        jsonResponse(200, 'Audit logs found', [
             'data'       => [],
             'pagination' => [
                 'total'       => $total,
@@ -86,11 +87,18 @@ if (!$company_id) {
     exit;
 }
 
-$audit_log_id = !empty($action) ? $action : null;
+$audit_log_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
     $company_id = mysqli_real_escape_string($conn, $company_id);
+
+    // BE-HR-02: the company-wide trail (who did what) needs audit.log.view. A single document's history
+    // (module + reference_id, shown by HistoryTimeline on each document) stays open to users of the company.
+    $is_document_history = !$audit_log_id && isset($_GET['reference_id']) && trim($_GET['reference_id']) !== '';
+    if (!$is_document_history && !userHasPermission($conn, $authUser['app_role_id'] ?? null, 'audit.log.view')) {
+        jsonResponse(403, 'You do not have permission to view the audit log');
+    }
 
     if ($audit_log_id) {
         switch ($method) {

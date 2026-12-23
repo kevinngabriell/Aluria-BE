@@ -5,9 +5,10 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllDocumentCenters($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -62,11 +63,8 @@ function createDocumentCenter($conn, $input, $username, $company_id) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".document_center (id, company_id, document_name, document_file_size, created_by, created_at)
             VALUES ('$document_center_id', '$company_id', '$document_name', $document_file_size, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Document created successfully', ['document_center_id' => $document_center_id]);
-    } else {
-        jsonResponse(500, 'Failed to create document', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Document created successfully', ['document_center_id' => $document_center_id]);
 }
 
 function getDetailDocumentCenter($conn, $document_center_id, $company_id) {
@@ -118,11 +116,8 @@ function updateDocumentCenter($conn, $document_center_id, $input, $username, $co
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".document_center SET " . implode(', ', $updates) . " WHERE id = '$document_center_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Document updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update document', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".document_center SET " . implode(', ', $updates) . " WHERE id = '$document_center_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Document updated successfully');
 }
 
 function deleteDocumentCenter($conn, $document_center_id, $username, $company_id) {
@@ -136,19 +131,17 @@ function deleteDocumentCenter($conn, $document_center_id, $username, $company_id
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".document_center SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$document_center_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Document deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete document', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".document_center SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$document_center_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Document deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.document_center.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -156,7 +149,7 @@ if (!$company_id) {
     exit;
 }
 
-$document_center_id = !empty($action) ? $action : null;
+$document_center_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();

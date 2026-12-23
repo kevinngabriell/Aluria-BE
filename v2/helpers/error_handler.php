@@ -1,5 +1,7 @@
 <?php
 require_once __DIR__ . '/../config.php';
+require_once __DIR__ . '/idempotency.php'; // completeIdempotentRequest() is called from respond()
+require_once __DIR__ . '/response.php';    // respond(): the one JSON response writer
 
 $GLOBALS['_request_id']      = '';
 $GLOBALS['_request_start']   = microtime(true);
@@ -89,7 +91,12 @@ function flushRequestLog(): void {
     $method       = $_SERVER['REQUEST_METHOD'] ?? 'UNKNOWN';
     $endpoint     = substr($GLOBALS['_request_endpoint'], 0, 255);
     $request_id   = $GLOBALS['_request_id'];
+    // client_request_id is varchar(64). A longer or odd value used to fail the insert under strict mode
+    // and fall back to the JSONL file (BE-CORE-21), so anything that does not fit is dropped here.
     $client_rid   = $_SERVER['HTTP_X_REQUEST_ID'] ?? null;
+    if ($client_rid !== null && !preg_match('/^[A-Za-z0-9._:-]{1,64}$/', $client_rid)) {
+        $client_rid = null;
+    }
     $error_code   = $GLOBALS['_request_error_code'];
     $error_msg    = $GLOBALS['_request_error_message'] ? mb_substr($GLOBALS['_request_error_message'], 0, 500) : null;
     $exc          = $GLOBALS['_request_exception'];
@@ -101,7 +108,9 @@ function flushRequestLog(): void {
     $exc_message  = $exc ? $exc['message'] ?? null : null;
     $exc_file     = $exc ? substr($exc['file'] ?? '', 0, 255) : null;
     $exc_line     = $exc ? (int)($exc['line'] ?? 0) : null;
-    $exc_trace    = $exc ? $exc['trace'] ?? null : null;
+    // Full stack traces are kept only for server errors (5xx). They are the bulk of the row size and
+    // rarely useful for 4xx, which are expected validation or auth outcomes (BE-CORE-21).
+    $exc_trace    = ($exc && $http_code >= 500) ? $exc['trace'] ?? null : null;
 
     try {
         $conn = getConn();
@@ -110,20 +119,20 @@ function flushRequestLog(): void {
             "INSERT INTO " . CORE_SCHEMA . ".log_request
                 (request_id, client_request_id, timestamp, api_version, endpoint, http_method,
                  status_code, outcome, level, error_code, error_message, retryable,
-                 client_type, username, app_id, company_id,
+                 client_type, username, user_id, app_id, company_id,
                  ip_address, user_agent, duration_ms, db_connected, memory_peak_kb,
                  exception_class, exception_message, exception_file, exception_line, stack_trace)
              VALUES
                 (?, ?, NOW(3), 'v2', ?, ?,
                  ?, ?, ?, ?, ?, ?,
-                 ?, ?, ?, ?,
+                 ?, ?, ?, ?, ?,
                  ?, ?, ?, 1, ?,
                  ?, ?, ?, ?, ?)"
         );
 
         if ($stmt) {
             $stmt->bind_param(
-                'ssssissssissssssiisssis',
+                'ssssissssisssssssiisssis',
                 $request_id,
                 $client_rid,
                 $endpoint,
@@ -136,6 +145,7 @@ function flushRequestLog(): void {
                 $retryable,
                 $client_type,
                 $username,
+                $user_id,
                 $app_id,
                 $company_id,
                 $ip,
@@ -163,6 +173,7 @@ function flushRequestLog(): void {
             'error_code'  => $error_code,
             'duration_ms' => $duration_ms,
             'ip'          => $ip,
+            'user_id'     => $user_id,
             'message'     => $exc_message ?? $error_msg,
             'log_error'   => $e->getMessage(),
         ];
@@ -176,36 +187,33 @@ function flushRequestLog(): void {
     }
 }
 
+// Keys from $details that may reach production clients. Everything else (SQL text,
+// file paths, line numbers, upstream error bodies) is development-only.
+const PUBLIC_ERROR_DETAIL_KEYS = ['sso_error_code'];
+
+/**
+ * Error body with an empty `data`. Details go to `error` (production: PUBLIC_ERROR_DETAIL_KEYS only)
+ * and `debug` (development only). Body shape: see helpers/response.php.
+ */
 function errorResponse(int $code, string $message, array $details = []): void {
-    $request_id = requestId();
-
-    $error_code = $GLOBALS['_request_error_code'] !== null
-        ? $GLOBALS['_request_error_code']
-        : defaultErrorCode($code);
-    setRequestOutcome($code, $error_code, $message);
-
-    if (!headers_sent()) {
-        http_response_code($code);
-        header('X-Request-ID: ' . $request_id);
-    }
-
-    $body = [
-        'status_code'    => $code,
-        'status_message' => $message,
-        'data'           => [],
-        'error_id'       => $request_id,
-    ];
+    $extra = [];
 
     if (!empty($details)) {
-        $body['error'] = $details;
+        if (APP_ENV === 'development') {
+            $extra['error'] = $details;
+        } else {
+            $public = array_intersect_key($details, array_flip(PUBLIC_ERROR_DETAIL_KEYS));
+            if (!empty($public)) {
+                $extra['error'] = $public;
+            }
+        }
     }
 
     if (APP_ENV === 'development' && !empty($details['exception'])) {
-        $body['debug'] = $details['exception'];
+        $extra['debug'] = $details['exception'];
     }
 
-    echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-    exit;
+    respond($code, $message, [], null, $extra);
 }
 
 function logException(Throwable $e, string $context = ''): array {
@@ -231,6 +239,15 @@ function logException(Throwable $e, string $context = ''): array {
 
 function safeExceptionResponse(Throwable $e, string $context = ''): array {
     return logException($e, $context);
+}
+
+/**
+ * Logs the exception and returns the payload to put in a response's `data`.
+ * Details are returned only in development; production gets [] (error_id is still sent).
+ */
+function safeErrorResponse(Throwable $e): array {
+    $details = logException($e);
+    return APP_ENV === 'development' ? $details : [];
 }
 
 function handleDbError($conn, string $operation = ''): void {

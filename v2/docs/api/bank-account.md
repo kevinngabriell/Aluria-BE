@@ -198,6 +198,7 @@ Update a bank account. Only send the fields you want to change.
 | bank_branch | null \| string | No | Send `null` to clear |
 | currency_id | string | No | Must reference an existing currency |
 | is_primary | boolean | No | — |
+| is_active | boolean | No | `false` mengarsipkan rekening: tidak bisa dipakai untuk voucher atau pelunasan baru, tapi tetap tampil di laporan dan saldo historis (BE-MST-02) |
 
 #### Response `200 OK`
 
@@ -293,6 +294,7 @@ Soft-deletes the bank account (sets `deleted_at`) — it will no longer appear i
 ## Notes
 
 - Resource is scoped to the authenticated company (`company_id` from the JWT) — records from other companies are never returned or modifiable.
-- `is_primary` is returned as `true`/`false`.
+- `is_primary` and `is_active` are returned as `true`/`false`. New rekening are created with `is_active = true`.
+- `DELETE` is blocked with `409` when the rekening already has vouchers or pelunasan. The response includes `suggestion: "set is_active = false"`: archive the rekening instead.
 - `currency_id` must reference an existing, non-deleted row in the `currency` table.
 - **`created_by` and `updated_by` are now resolved to the acting user's full name** (`"First Last"`, joined from the core user directory), on every endpoint that returns a bank account (list, detail, and any nested items). Previously these fields held the raw user ID; there is no separate `*_id` field for them, the resolved name **is** the value. `updated_by` is `null` until the record has actually been updated; `created_by` can be `null` only if the creating user has since been deleted.

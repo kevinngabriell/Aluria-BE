@@ -2,12 +2,12 @@
 require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../helpers/auth_response.php';
 require_once __DIR__ . '/../helpers/rate_limit.php';
+require_once __DIR__ . '/../helpers/otp_guard.php';
 require_once __DIR__ . '/../helpers/password_policy.php';
 require_once __DIR__ . '/../helpers/auth_log.php';
+require_once __DIR__ . '/../helpers/otp.php';
+require_once __DIR__ . '/../helpers/email_verification.php';
 
-header('X-Content-Type-Options: nosniff');
-header('X-Frame-Options: DENY');
-header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
 function registerUser($conn, $input): void {
     // 1. Required field validation
@@ -32,26 +32,27 @@ function registerUser($conn, $input): void {
                     ? $input['language']
                     : 'id';
 
-    if (!preg_match('/^[a-zA-Z\s\-]{2,100}$/', $first_name)) {
+    if (!validatePersonName($first_name)) {
         authResponse(400, 'The first_name field must be 2-100 characters and contain letters, spaces, or hyphens only.');
         return;
     }
-    if (!preg_match('/^[a-zA-Z\s\-]{2,100}$/', $last_name)) {
+    if (!validatePersonName($last_name)) {
         authResponse(400, 'The last_name field must be 2-100 characters and contain letters, spaces, or hyphens only.');
         return;
     }
-    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 50) {
+    if (!validateEmailAddress($email)) {
         authResponse(400, 'The email field must be a valid email address (max 50 characters).');
         return;
     }
-    if (!preg_match('/^(\+62|08)[0-9]{8,13}$/', $phone_number)) {
+    if (!validateIndonesianPhone($phone_number)) {
         authResponse(400, 'The phone_number field must be a valid Indonesian number starting with 08 or +62.');
         return;
     }
-    if (!preg_match('/^[0-9]{6}$/', $otp_code)) {
+    if (!validateOtpCode($otp_code)) {
         authResponse(400, 'The otp_code field must be a 6-digit numeric code.');
         return;
     }
+    $phone_number = normalizeIndonesianPhone($phone_number);
 
     // 3. Password policy
     $policy_error = validatePasswordPolicy($password, $first_name, $last_name, $email);
@@ -66,16 +67,13 @@ function registerUser($conn, $input): void {
         return;
     }
 
-    // 5. IP rate limit — 10 per hour
-    $ip = getUserIP();
-    if (checkRateLimitByIP($conn, $ip, 'register', 10, 60)) {
+    // 5. Rate limits — 10 per IP and 3 per email per hour. Both are counted before any work,
+    // so a parallel burst cannot pass the limit (BE-CORE-08).
+    $ip            = getUserIP();
+    $ip_limited    = consumeRateLimit($conn, 'register:ip:' . $ip, 10, 60);
+    $email_limited = consumeRateLimit($conn, 'register:email:' . $email, 3, 60);
+    if ($ip_limited || $email_limited) {
         writeAuthLog($conn, 'register_failed', null, $email);
-        authResponse(429, 'Too many registration attempts. Please try again later.', 'RATE_003');
-        return;
-    }
-
-    // 6. Email rate limit — 3 attempts per hour
-    if (checkRateLimitByEmail($conn, $email, 'register', 3, 60)) {
         authResponse(429, 'Too many registration attempts. Please try again later.', 'RATE_003');
         return;
     }
@@ -96,14 +94,11 @@ function registerUser($conn, $input): void {
     $company_row = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    if (!$company_row) {
+    // Unknown and inactive companies get the same response, so the endpoint cannot be used to
+    // check whether a company_code exists (BE-CORE-11).
+    if (!$company_row || $company_row['status'] !== 'active') {
         writeAuthLog($conn, 'register_failed', null, $email);
-        authResponse(404, 'Company not found. Please check your company code.', 'REG_001');
-        return;
-    }
-    if ($company_row['status'] !== 'active') {
-        writeAuthLog($conn, 'register_failed', null, $email);
-        authResponse(422, 'This company account is not active.', 'REG_002');
+        authResponse(404, 'Company code is not valid for registration. Please check your company code.', 'REG_001');
         return;
     }
 
@@ -121,63 +116,49 @@ function registerUser($conn, $input): void {
     $dup = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
+    // Answer exactly like a wrong OTP, so this endpoint cannot list registered emails (BE-CORE-22).
+    // send-otp sends no code for an existing email, so a legitimate sign-up never reaches this point.
     if ($dup) {
-        writeAuthLog($conn, 'register_failed', null, $email);
-        authResponse(409, 'An account with this email already exists.', 'REG_003');
-        return;
-    }
-
-    // 9. Validate OTP
-    $stmt = $conn->prepare(
-        "SELECT otp_id, otp_hash, attempt_count
-         FROM " . CORE_SCHEMA . ".otp_codes
-         WHERE identifier = ? AND purpose = 'register' AND used_at IS NULL AND expire_at > NOW()
-         LIMIT 1"
-    );
-    $stmt->bind_param('s', $email);
-    $stmt->execute();
-    $otp_row = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-
-    if (!$otp_row) {
         writeAuthLog($conn, 'register_failed', null, $email);
         authResponse(400, 'Invalid or expired OTP code.', 'REG_004');
         return;
     }
-    if ((int)$otp_row['attempt_count'] >= 5) {
+
+    // Shared OTP check (helpers/otp.php, BE-CORE-28).
+    $otp = verifyAndConsumeOtp($conn, $email, 'register', $otp_code, $phone_number);
+    if ($otp->status === OtpResult::INVALID) {
+        writeAuthLog($conn, 'register_failed', null, $email);
+        authResponse(400, 'Invalid or expired OTP code.', 'REG_004');
+        return;
+    }
+    if ($otp->status === OtpResult::RATE_LIMITED) {
         authResponse(429, 'Too many OTP attempts. Request a new code.', 'REG_005');
         return;
     }
-    if ($otp_row['otp_hash'] !== hash_hmac('sha256', $otp_code, OTP_PEPPER)) {
-        $stmt = $conn->prepare(
-            "UPDATE " . CORE_SCHEMA . ".otp_codes SET attempt_count = attempt_count + 1 WHERE otp_id = ?"
-        );
-        if ($stmt) {
-            $stmt->bind_param('s', $otp_row['otp_id']);
-            $stmt->execute();
-            $stmt->close();
-        }
-        writeAuthLog($conn, 'register_failed', null, $email);
-        authResponse(400, 'Invalid or expired OTP code.', 'REG_004');
+    $otp_id = $otp->otp_id;
+
+    // 10. Resolve default role from explicit config (BE-CORE-11). Account approval does not change the
+    // role, so this is the role the employee keeps. Never "oldest role", never Business Owner.
+    $default_role_name = trim((string)REGISTRATION_DEFAULT_ROLE_NAME);
+    if ($default_role_name === '' || strcasecmp($default_role_name, 'Business Owner') === 0) {
+        error_log('register: REGISTRATION_DEFAULT_ROLE_NAME is unset or set to Business Owner');
+        authResponse(500, 'An unexpected error occurred. Please try again.');
         return;
     }
 
-    $otp_id = $otp_row['otp_id'];
-
-    // 10. Resolve default role — position is no longer chosen at registration;
-    // a super admin assigns position (and, if needed, role) during account approval.
     $stmt = $conn->prepare(
         "SELECT app_role_id FROM " . CORE_SCHEMA . ".app_role
-         WHERE app_id = '" . APP_ID . "'
-         ORDER BY created_at ASC
+         WHERE app_id = '" . APP_ID . "' AND role_name = ?
          LIMIT 1"
     );
+    $stmt->bind_param('s', $default_role_name);
     $stmt->execute();
-    $fallback_row     = $stmt->get_result()->fetch_assoc();
-    $default_role_id  = $fallback_row['app_role_id'] ?? null;
+    $default_role_row = $stmt->get_result()->fetch_assoc();
     $stmt->close();
+    $default_role_id  = $default_role_row['app_role_id'] ?? null;
 
     if (!$default_role_id) {
+        error_log('register: default role "' . $default_role_name . '" not found for APP_ID ' . APP_ID);
         authResponse(500, 'An unexpected error occurred. Please try again.');
         return;
     }
@@ -185,40 +166,16 @@ function registerUser($conn, $input): void {
     // 11. Hash password
     $password_hash = password_hash($password, PASSWORD_BCRYPT, ['cost' => 12]);
 
-    // 12. Transaction
+    // 12. Transaction. Every self-registered user starts pending, including the first user of a company.
+    // Owners are created only by register-owner (paid) or Movira (BE-CORE-11). No COUNT(*) check here,
+    // so parallel registrations cannot race into an owner.
+    $account_status = 'pending';
+    $app_role_id    = $default_role_id;
     $conn->begin_transaction();
 
     try {
-        // Detect first user in this company for Business Owner logic
-        $stmt = $conn->prepare(
-            "SELECT COUNT(*) AS existing_users FROM " . CORE_SCHEMA . ".app_user
-             WHERE company_id = ? AND app_id = '" . APP_ID . "'"
-        );
-        $stmt->bind_param('s', $company_id);
-        $stmt->execute();
-        $count_row      = $stmt->get_result()->fetch_assoc();
-        $existing_users = (int)$count_row['existing_users'];
-        $stmt->close();
-
-        if ($existing_users === 0) {
-            // First user — assign Business Owner role, set immediately active
-            $stmt = $conn->prepare(
-                "SELECT app_role_id FROM " . CORE_SCHEMA . ".app_role
-                 WHERE app_id = '" . APP_ID . "' AND role_name = 'Business Owner'
-                 LIMIT 1"
-            );
-            $stmt->execute();
-            $biz_row        = $stmt->get_result()->fetch_assoc();
-            $app_role_id    = $biz_row['app_role_id'] ?? $default_role_id;
-            $account_status = 'verified';
-            $stmt->close();
-        } else {
-            $app_role_id    = $default_role_id;
-            $account_status = 'pending';
-        }
-
         // Insert user
-        $user_id  = 'usr_' . uniqid();
+        $user_id  = 'usr_' . bin2hex(random_bytes(10));
         $username = $email;
         $now      = date('Y-m-d H:i:s');
 
@@ -236,16 +193,28 @@ function registerUser($conn, $input): void {
         $stmt->execute();
         $stmt->close();
 
-        // Mark OTP as used
-        $stmt = $conn->prepare(
-            "UPDATE " . CORE_SCHEMA . ".otp_codes SET used_at = ? WHERE otp_id = ?"
-        );
-        $stmt->bind_param('ss', $now, $otp_id);
-        $stmt->execute();
-        $stmt->close();
+        // Single-use: if a parallel registration already consumed this OTP, roll the account back.
+        if (!markOtpUsed($conn, $otp_id, $now)) {
+            throw new OtpUnavailableException('OTP already used');
+        }
 
         $conn->commit();
 
+    } catch (OtpUnavailableException $e) {
+        $conn->rollback();
+        writeAuthLog($conn, 'register_failed', null, $email);
+        authResponse(400, 'Invalid or expired OTP code.', 'REG_004');
+        return;
+    } catch (mysqli_sql_exception $e) {
+        $conn->rollback();
+        writeAuthLog($conn, 'register_failed', null, $email);
+        // 1062 = duplicate key: a parallel registration with the same email won the unique index.
+        if ($e->getCode() === 1062 && str_contains($e->getMessage(), 'app_user')) {
+            authResponse(409, 'An account with this email already exists.', 'REG_003');
+            return;
+        }
+        authResponse(500, 'An unexpected error occurred. Please try again.');
+        return;
     } catch (Exception $e) {
         $conn->rollback();
         writeAuthLog($conn, 'register_failed', null, $email);
@@ -256,7 +225,13 @@ function registerUser($conn, $input): void {
     // 13. Audit log
     writeAuthLog($conn, 'register_success', $user_id, $email);
 
-    authResponse(201, 'Registration successful. Your account is pending approval by your company administrator.', null, [
+    // BE-CORE-06: the account cannot log in until the email is verified. A send failure does not
+    // fail registration; the user can request a new code via /account/resend-email-verification.
+    $email_sent = issueEmailVerificationCode($conn, $email, $language, $ip);
+
+    authResponse(201, 'Registration successful. Verify your email with the code we sent. Your account is then pending approval by your company administrator.', null, [
+        'email_verification_required' => true,
+        'email_sent'                  => $email_sent,
         'user_id'        => $user_id,
         'email'          => $email,
         'first_name'     => $first_name,

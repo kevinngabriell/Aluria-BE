@@ -1,5 +1,7 @@
 <?php
 
+require_once __DIR__ . '/../helpers/finance_payment.php';
+require_once __DIR__ . '/../helpers/fx_rate.php';
 // Revenue/cogs/gross_profit here follow the same landed-cost method as the
 // existing cogs-report and the dashboard's profit_summary widget — there is
 // no COGS-specific account_type in account_code (only revenue/expense), so
@@ -65,11 +67,11 @@ function buildFinanceMonthly($conn, $company_id, $monthly_from, $monthly_to) {
 function buildFinanceTopDebtors($conn, $company_id) {
     $result = mysqli_query($conn, "SELECT partner_name, SUM(outstanding) AS outstanding FROM (
             SELECT c.id AS partner_id, c.customer_name AS partner_name,
-                   MAX(fp.due_amount) - SUM(COALESCE(fp.paid_amount, 0)) AS outstanding
+                   " . fxSqlReceivableOutstandingIdr() . " AS outstanding
             FROM " . APP_SCHEMA . ".finance_payment fp
             LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
             WHERE fp.company_id = '$company_id' AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
-            GROUP BY fp.invoice_number, c.id, c.customer_name
+            GROUP BY fp.invoice_number, fp.company_id, c.id, c.customer_name
             HAVING outstanding > 0
         ) t
         GROUP BY partner_name ORDER BY outstanding DESC LIMIT 10");
@@ -83,7 +85,7 @@ function buildFinanceTopDebtors($conn, $company_id) {
 function buildFinanceTopCreditors($conn, $company_id) {
     $result = mysqli_query($conn, "SELECT partner_name, SUM(outstanding) AS outstanding FROM (
             SELECT s.id AS partner_id, s.supplier_name AS partner_name,
-                   MAX(fp.due_amount) - SUM(COALESCE(fp.paid_amount, 0)) AS outstanding
+                   " . fxSqlPayableOutstandingIdr() . " AS outstanding
             FROM " . APP_SCHEMA . ".finance_payment fp
             LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
             WHERE fp.company_id = '$company_id' AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL

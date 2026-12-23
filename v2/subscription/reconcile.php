@@ -7,7 +7,7 @@
 // surfaces the order_id so a human can reconcile manually against the
 // SumoPod dashboard). Dual-mode script, same pattern as
 // v2/notification/digest.php: CLI (cron) runs unconditionally over every
-// company; HTTP requires ?debug=1 gated by system.digest.run.
+// company; HTTP requires ?debug=1 gated by platform.digest.run.
 //
 // Crontab line (install per v2/docs/NOTIFICATION_CRON_WEBSOCKET_DEPLOY_GUIDE.md):
 //   */5 * * * * php /home/ubuntu/apps/erpAPI-dev/v2/subscription/reconcile.php >> /var/log/subscription_reconcile.log 2>&1
@@ -83,10 +83,16 @@ $isCli       = php_sapi_name() === 'cli';
 $isDebugHttp = !$isCli && ($_GET['debug'] ?? '') === '1';
 
 if ($isDebugHttp) {
+    // BE-NTF-01: platform.digest.run tidak pernah diberikan ke role tenant, jadi jalur HTTP hanya untuk operator platform.
     $authUser     = requireAuth();
     $app_role_id  = $authUser['app_role_id'] ?? null;
-    if (!$app_role_id || !userHasPermission(getConn(), $app_role_id, 'system.digest.run')) {
-        jsonResponse(403, 'Admin permission required to trigger reconcile via HTTP');
+    if (!$app_role_id || !userHasPermission(getConn(), $app_role_id, 'platform.digest.run')) {
+        jsonResponse(403, 'Platform permission required to trigger reconcile via HTTP');
+    }
+    // Role is a global catalog, so the permission alone does not mean cross-tenant access.
+    // HTTP mode is always scoped to the caller's own company.
+    if (empty($authUser['company_id'])) {
+        jsonResponse(403, 'Reconcile via HTTP requires a company-scoped user');
     }
 }
 if (!$isCli && !$isDebugHttp) {
@@ -95,7 +101,9 @@ if (!$isCli && !$isDebugHttp) {
 
 $conn = getConn();
 
-$company_id_filter = $_GET['company_id'] ?? null;
+// CLI (cron) sweeps every active company. HTTP ignores any company_id from the query
+// string and is forced to the caller's own company, so a tenant never sees another tenant's data.
+$company_id_filter = $isDebugHttp ? $authUser['company_id'] : null;
 $where = "app_id = '" . mysqli_real_escape_string($conn, APP_ID) . "' AND status = 'active'";
 if ($company_id_filter) {
     $where .= " AND company_id = '" . mysqli_real_escape_string($conn, $company_id_filter) . "'";

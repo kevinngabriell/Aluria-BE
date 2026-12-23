@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/posted_ledger.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
@@ -10,32 +11,31 @@ use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 
+// v77 (butir 5): akun yang sudah dihapus tetap tampil kalau punya mutasi posted sampai date_to,
+// supaya buku besar cocok dengan neraca dan laba rugi. Akun terhapus tanpa mutasi tetap disembunyikan.
+function glAccountVisibilitySql(string $company_id, string $date_to): string {
+    return "(ac.deleted_at IS NULL OR EXISTS (
+            SELECT 1 FROM " . postedLedgerSubquery($company_id, null, $date_to) . " vis
+            WHERE vis.account_code_id = ac.id AND vis.transaction_date <= '$date_to'))";
+}
+
 function getAllGeneralLedgerAccounts($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     [$date_from, $date_to] = resolveReportDateRange($params);
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
-    $where = "ac.company_id = '$company_id' AND ac.deleted_at IS NULL";
+    $where = "ac.company_id = '$company_id' AND " . glAccountVisibilitySql($company_id, $date_to);
 
     $result = mysqli_query($conn, "SELECT ac.id AS account_code_id, ac.account_code, ac.account_code_name, ac.account_type,
             COALESCE(SUM(CASE WHEN combined.transaction_date < '$date_from' THEN combined.amount ELSE 0 END), 0) AS opening_balance,
             COALESCE(SUM(CASE WHEN combined.transaction_date BETWEEN '$date_from' AND '$date_to' THEN combined.amount ELSE 0 END), 0) AS period_movement
         FROM " . APP_SCHEMA . ".account_code ac
-        LEFT JOIN (
-            SELECT ftd.account_code_id, ftd.amount, ft.transaction_date
-            FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
-            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL
-            WHERE ftd.deleted_at IS NULL
-            UNION ALL
-            SELECT gjd.account_code_id, gjd.amount, gj.transaction_date
-            FROM " . APP_SCHEMA . ".general_journal_detail gjd
-            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL
-            WHERE gjd.deleted_at IS NULL
-        ) combined ON combined.account_code_id = ac.id AND combined.transaction_date <= '$date_to'
+        LEFT JOIN " . postedLedgerSubquery($company_id, null, $date_to) . " combined ON combined.account_code_id = ac.id AND combined.transaction_date <= '$date_to'
         WHERE $where
         GROUP BY ac.id, ac.account_code, ac.account_code_name, ac.account_type
         ORDER BY ac.account_code ASC LIMIT $limit OFFSET $offset");
@@ -67,7 +67,7 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
 
     $account_result = mysqli_query($conn, "SELECT id AS account_code_id, account_code, account_code_name, account_type
         FROM " . APP_SCHEMA . ".account_code
-        WHERE id = '$account_code_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+        WHERE id = '$account_code_id' AND company_id = '$company_id' LIMIT 1"); // akun terhapus tetap bisa dibuka kalau punya mutasi (butir 5)
     if (!$account_result || mysqli_num_rows($account_result) === 0) {
         jsonResponse(404, 'Account code not found');
         return;
@@ -82,13 +82,13 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
             SELECT ftd.id, ftd.account_code_id, ftd.amount, ft.transaction_date, ft.created_at,
                    ft.voucher_number AS reference_number, ft.memo, 'cash_transaction' AS source
             FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
-            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL
+            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
             WHERE ftd.deleted_at IS NULL AND ft.company_id = '$company_id'
             UNION ALL
             SELECT gjd.id, gjd.account_code_id, gjd.amount, gj.transaction_date, gj.created_at,
                    gj.journal_number AS reference_number, gj.memo, 'general_journal' AS source
             FROM " . APP_SCHEMA . ".general_journal_detail gjd
-            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL
+            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
             WHERE gjd.deleted_at IS NULL AND gj.company_id = '$company_id'
         ) combined";
 
@@ -97,9 +97,13 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
         WHERE account_code_id = '$account_code_id' AND transaction_date < '$date_from'");
     $opening_balance = bcadd(mysqli_fetch_assoc($opening_result)['opening_balance'], '0', 2);
 
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+
+    $page   = $paging['page'];
+
+    $limit  = $paging['limit'];
+
+    $offset = $paging['offset'];
 
     $where = "account_code_id = '$account_code_id' AND transaction_date BETWEEN '$date_from' AND '$date_to'";
 
@@ -148,26 +152,17 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
 function exportGeneralLedgerSummary($conn, $company_id, $params) {
     // Export returns binary .xlsx content — bypasses jsonResponse()
     [$date_from, $date_to] = resolveReportDateRange($params);
+    enforceExportDateRange($date_from, $date_to);
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
-    $where = "ac.company_id = '$company_id' AND ac.deleted_at IS NULL";
+    $where = "ac.company_id = '$company_id' AND " . glAccountVisibilitySql($company_id, $date_to);
 
     $result = mysqli_query($conn, "SELECT ac.account_code, ac.account_code_name, ac.account_type,
             COALESCE(SUM(CASE WHEN combined.transaction_date < '$date_from' THEN combined.amount ELSE 0 END), 0) AS opening_balance,
             COALESCE(SUM(CASE WHEN combined.transaction_date BETWEEN '$date_from' AND '$date_to' THEN combined.amount ELSE 0 END), 0) AS period_movement
         FROM " . APP_SCHEMA . ".account_code ac
-        LEFT JOIN (
-            SELECT ftd.account_code_id, ftd.amount, ft.transaction_date
-            FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
-            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL
-            WHERE ftd.deleted_at IS NULL
-            UNION ALL
-            SELECT gjd.account_code_id, gjd.amount, gj.transaction_date
-            FROM " . APP_SCHEMA . ".general_journal_detail gjd
-            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL
-            WHERE gjd.deleted_at IS NULL
-        ) combined ON combined.account_code_id = ac.id AND combined.transaction_date <= '$date_to'
+        LEFT JOIN " . postedLedgerSubquery($company_id, null, $date_to) . " combined ON combined.account_code_id = ac.id AND combined.transaction_date <= '$date_to'
         WHERE $where
         GROUP BY ac.id, ac.account_code, ac.account_code_name, ac.account_type
         ORDER BY ac.account_code ASC");
@@ -221,7 +216,7 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
 
     $account_result = mysqli_query($conn, "SELECT id AS account_code_id, account_code, account_code_name, account_type
         FROM " . APP_SCHEMA . ".account_code
-        WHERE id = '$account_code_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+        WHERE id = '$account_code_id' AND company_id = '$company_id' LIMIT 1"); // akun terhapus tetap bisa dibuka kalau punya mutasi (butir 5)
     if (!$account_result || mysqli_num_rows($account_result) === 0) {
         jsonResponse(404, 'Account code not found');
         return;
@@ -229,6 +224,7 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
     $account = mysqli_fetch_assoc($account_result);
 
     [$date_from, $date_to] = resolveReportDateRange($params);
+    enforceExportDateRange($date_from, $date_to);
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
@@ -236,13 +232,13 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
             SELECT ftd.account_code_id, ftd.amount, ft.transaction_date, ft.created_at,
                    ft.voucher_number AS reference_number, ft.memo, 'Transaksi Kas/Bank' AS source
             FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
-            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL
+            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
             WHERE ftd.deleted_at IS NULL AND ft.company_id = '$company_id'
             UNION ALL
             SELECT gjd.account_code_id, gjd.amount, gj.transaction_date, gj.created_at,
                    gj.journal_number AS reference_number, gj.memo, 'Jurnal Umum' AS source
             FROM " . APP_SCHEMA . ".general_journal_detail gjd
-            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL
+            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
             WHERE gjd.deleted_at IS NULL AND gj.company_id = '$company_id'
         ) combined";
 
@@ -328,8 +324,8 @@ if ($method !== 'GET') {
     exit;
 }
 
-$account_code_id = !empty($action) ? $action : null;
-$sub_action      = $parts[4] ?? '';
+$account_code_id = !empty(route_action()) ? route_action() : null;
+$sub_action      = route_param(4);
 
 try {
     $conn = getConn();
