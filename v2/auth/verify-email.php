@@ -142,8 +142,8 @@ function verifyEmail($conn, array $input): void {
         return;
     }
 
-    // Paid package: create the payment after the commit. If the gateway is down the owner retries
-    // from the login screen (POST /subscription/owner-checkout), which now requires a verified email.
+    // Paid package: create the bank-transfer payment after the commit. If it cannot be created the owner
+    // retries from the login screen (POST /subscription/owner-checkout), which requires a verified email.
     if ($package) {
         $payment = null;
         try {

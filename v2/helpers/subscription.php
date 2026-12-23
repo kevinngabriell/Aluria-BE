@@ -1,6 +1,5 @@
 <?php
 
-require_once __DIR__ . '/sumopod.php';
 require_once __DIR__ . '/audit_log.php';
 
 const SUBSCRIPTION_PAYMENT_EXPIRES_IN_HOURS = 24;
@@ -264,11 +263,71 @@ function fetchPurchasablePackages($conn, ?string $customer_id, ?string $only_ser
     return $packages;
 }
 
-// ── Checkout ─────────────────────────────────────────────────────────────────
+// ── Checkout (bank transfer) ─────────────────────────────────────────────────
+// The owner transfers to Movira's bank account (core system_setting 'billing.bank_account'), then
+// confirms over WhatsApp. Nothing here activates a subscription: staff match the transfer on the
+// bank statement and resolve the payment with subscription/manual_reconcile.php.
 
-function appendPaymentQueryToRedirectUrl(string $base_url, string $order_id, string $payment_id): string {
-    $separator = str_contains($base_url, '?') ? '&' : '?';
-    return $base_url . $separator . http_build_query(['order_id' => $order_id, 'payment_id' => $payment_id]);
+const BANK_ACCOUNT_SETTING_KEY = 'billing.bank_account';
+
+// { bank_name, account_holder, account_number } from core, or null when the setting is missing or
+// incomplete. Checkout is refused in that case rather than showing an empty account to the owner.
+function getBillingBankAccount($conn): ?array {
+    $key    = mysqli_real_escape_string($conn, BANK_ACCOUNT_SETTING_KEY);
+    $result = mysqli_query($conn, "SELECT setting_value FROM " . CORE_SCHEMA . ".system_setting
+        WHERE setting_key = '$key' LIMIT 1");
+    $row     = $result ? mysqli_fetch_assoc($result) : null;
+    $account = $row ? json_decode((string)$row['setting_value'], true) : null;
+    if (!is_array($account)) return null;
+
+    $fields = [];
+    foreach (['bank_name', 'account_holder', 'account_number'] as $field) {
+        $value = trim((string)($account[$field] ?? ''));
+        if ($value === '') return null;
+        $fields[$field] = $value;
+    }
+    return $fields;
+}
+
+// wa.me link prefilled with the order, so staff can match the transfer. Null when
+// PAYMENT_CONFIRMATION_WHATSAPP is not configured; the frontend then hides the button.
+function buildPaymentConfirmationWhatsAppUrl(string $order_id, int $amount, string $company_name): ?string {
+    $number = preg_replace('/\D/', '', PAYMENT_CONFIRMATION_WHATSAPP);
+    if ($number === '') return null;
+
+    $text = "Halo, saya sudah melakukan transfer pembayaran langganan Aluria.\n"
+        . "No. order: {$order_id}\n"
+        . "Perusahaan: {$company_name}\n"
+        . "Nominal: Rp " . number_format($amount, 0, ',', '.') . "\n"
+        . "Mohon dikonfirmasi. Terima kasih.";
+    return 'https://wa.me/' . $number . '?text=' . rawurlencode($text);
+}
+
+// Where and how much to transfer for one pending payment, or null when the account is not configured.
+function paymentTransferDetails($conn, string $company_id, string $order_id, int $amount): ?array {
+    $bank = getBillingBankAccount($conn);
+    if ($bank === null) return null;
+
+    $company_id_sql = mysqli_real_escape_string($conn, $company_id);
+    $result = mysqli_query($conn, "SELECT company_name FROM " . CORE_SCHEMA . ".app_company
+        WHERE company_id = '$company_id_sql' AND app_id = '" . APP_ID . "' LIMIT 1");
+    $company = $result ? mysqli_fetch_assoc($result) : null;
+
+    return $bank + [
+        'amount'       => $amount,
+        'order_id'     => $order_id,
+        'whatsapp_url' => buildPaymentConfirmationWhatsAppUrl($order_id, $amount, (string)($company['company_name'] ?? '')),
+    ];
+}
+
+// A payment as the API returns it: amount as int, and while it is pending the transfer details.
+// Used by every endpoint that shows a payment (checkout, resume, status, latest).
+function subscriptionPaymentResponse($conn, string $company_id, array $payment): array {
+    $payment['amount']   = (int)$payment['amount'];
+    $payment['transfer'] = $payment['status'] === 'pending'
+        ? paymentTransferDetails($conn, $company_id, (string)$payment['order_id'], $payment['amount'])
+        : null;
+    return $payment;
 }
 
 function expireStaleSubscriptionPayments($conn, $company_id) {
@@ -277,7 +336,7 @@ function expireStaleSubscriptionPayments($conn, $company_id) {
         WHERE company_id = '$company_id' AND status = 'pending' AND expires_at IS NOT NULL AND expires_at < '$now'");
 }
 
-// Creates the pending subscription_payment row, then the SumoPod QRIS link.
+// Creates the pending subscription_payment row and returns the transfer details.
 // $package comes from fetchPurchasablePackages(), so the amount is Movira's current effective price.
 // Returns ['code' => int, 'message' => string, 'data' => array]; the caller renders it.
 function startSubscriptionPayment($conn, string $company_id, array $package, ?string $username): array {
@@ -289,26 +348,32 @@ function startSubscriptionPayment($conn, string $company_id, array $package, ?st
 
     expireStaleSubscriptionPayments($conn, $company_id);
 
+    if (getBillingBankAccount($conn) === null) {
+        return ['code' => 503, 'message' => 'Rekening pembayaran belum tersedia. Hubungi tim Movira.', 'data' => []];
+    }
+
     $now        = date('Y-m-d H:i:s');
+    $expires_at = date('Y-m-d H:i:s', time() + SUBSCRIPTION_PAYMENT_EXPIRES_IN_HOURS * 3600);
     // random_bytes, not uniqid(): uniqid() collides across parallel PHP-FPM workers and is guessable.
-    // The ALU-SUB- prefix stays: Movira's webhook forwarder routes on it.
+    // The ALU-SUB- prefix is kept so existing order lookups and Movira-side reports still match it.
     $payment_id = 'spy_' . bin2hex(random_bytes(10));
     $order_id   = 'ALU-SUB-' . strtoupper(bin2hex(random_bytes(10)));
 
     $conn->begin_transaction();
     try {
-        $dup_result = mysqli_query($conn, "SELECT id AS payment_id, order_id, payment_link_url, expires_at
+        $dup_result = mysqli_query($conn, "SELECT id AS payment_id, order_id, service_id, amount, expires_at, created_at
             FROM " . APP_SCHEMA . ".subscription_payment
             WHERE company_id = '$company_id' AND status = 'pending' LIMIT 1 FOR UPDATE");
         $dup = $dup_result ? mysqli_fetch_assoc($dup_result) : null;
         if ($dup) {
             $conn->rollback();
-            return ['code' => 409, 'message' => 'A payment is already pending for this company', 'data' => $dup];
+            return ['code' => 409, 'message' => 'A payment is already pending for this company',
+                'data' => subscriptionPaymentResponse($conn, $company_id, $dup + ['status' => 'pending'])];
         }
 
         mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".subscription_payment
-            (id, company_id, service_id, order_id, amount, billing_cycle, status, created_by, created_at, updated_at)
-            VALUES ('$payment_id', '$company_id', '$service_id', '$order_id', $amount, '$billing_cycle', 'pending', '$username_escaped', '$now', '$now')");
+            (id, company_id, service_id, order_id, amount, billing_cycle, status, expires_at, created_by, created_at, updated_at)
+            VALUES ('$payment_id', '$company_id', '$service_id', '$order_id', $amount, '$billing_cycle', 'pending', '$expires_at', '$username_escaped', '$now', '$now')");
 
         $conn->commit();
     } catch (mysqli_sql_exception $e) {
@@ -322,53 +387,15 @@ function startSubscriptionPayment($conn, string $company_id, array $package, ?st
         throw $e;
     }
 
-    $gateway_payload = [
-        'order_id'                 => $order_id,
-        'amount'                   => $amount,
-        'currency'                 => 'IDR',
-        'expires_in_hours'         => SUBSCRIPTION_PAYMENT_EXPIRES_IN_HOURS,
-        'payment_method_type_code' => 'QRIS',
-    ];
-    // order_id lets Movira's /pay/redirect route the browser back to the right app
-    // (prefix-matched, same convention as the webhook forwarder) and environment;
-    // payment_id lets Aluria's own landing page query this payment's status directly
-    // instead of re-deriving it from order_id. Movira forwards both through untouched.
-    if (SUMOPOD_SUCCESS_URL !== '') $gateway_payload['success_return_url'] = appendPaymentQueryToRedirectUrl(SUMOPOD_SUCCESS_URL, $order_id, $payment_id);
-    if (SUMOPOD_CANCEL_URL !== '')  $gateway_payload['cancel_return_url']  = appendPaymentQueryToRedirectUrl(SUMOPOD_CANCEL_URL, $order_id, $payment_id);
-
-    $gateway      = createSumoPodPayment($gateway_payload);
-    $gateway_data = $gateway['data'] ?? [];
-
-    if (!$gateway['success'] || empty($gateway_data['payment_id']) || empty($gateway_data['payment_link_url'])) {
-        mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".subscription_payment SET status = 'failed', updated_at = '$now' WHERE id = '$payment_id'");
-        return ['code' => 502, 'message' => 'Payment gateway is unavailable, please try again', 'data' => []];
-    }
-
-    $gateway_payment_id = mysqli_real_escape_string($conn, $gateway_data['payment_id']);
-    $payment_link_url   = mysqli_real_escape_string($conn, $gateway_data['payment_link_url']);
-    $fee_sql            = isset($gateway_data['fee']) ? (int)$gateway_data['fee'] : 'NULL';
-    $net_amount_sql     = isset($gateway_data['net_amount']) ? (int)$gateway_data['net_amount'] : 'NULL';
-    $expires_at         = !empty($gateway_data['expires_at']) && strtotime($gateway_data['expires_at']) !== false
-        ? date('Y-m-d H:i:s', strtotime($gateway_data['expires_at']))
-        : date('Y-m-d H:i:s', time() + SUBSCRIPTION_PAYMENT_EXPIRES_IN_HOURS * 3600);
-
-    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".subscription_payment SET
-            gateway_payment_id = '$gateway_payment_id', payment_link_url = '$payment_link_url',
-            fee = $fee_sql, net_amount = $net_amount_sql, expires_at = '$expires_at', updated_at = '$now'
-        WHERE id = '$payment_id'");
-
     insertAuditLog($conn, $company_id, 'subscription', $payment_id, 'checkout_created', $username, "order_id=$order_id service_id=$service_id amount=$amount");
 
-    return ['code' => 201, 'message' => 'Payment created', 'data' => [
-        'payment_id'       => $payment_id,
-        'order_id'         => $order_id,
-        'service_id'       => $package['service_id'],
-        'service_name'     => $package['service_name'],
-        'amount'           => $amount,
-        'fee'              => $fee_sql === 'NULL' ? null : $fee_sql,
-        'net_amount'       => $net_amount_sql === 'NULL' ? null : $net_amount_sql,
-        'status'           => 'pending',
-        'payment_link_url' => $gateway_data['payment_link_url'],
-        'expires_at'       => $expires_at,
-    ]];
+    return ['code' => 201, 'message' => 'Payment created', 'data' => subscriptionPaymentResponse($conn, $company_id, [
+        'payment_id'   => $payment_id,
+        'order_id'     => $order_id,
+        'service_id'   => $package['service_id'],
+        'service_name' => $package['service_name'],
+        'amount'       => $amount,
+        'status'       => 'pending',
+        'expires_at'   => $expires_at,
+    ])];
 }

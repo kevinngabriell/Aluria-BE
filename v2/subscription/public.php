@@ -70,14 +70,13 @@ function ownerCheckout($conn, array $input): void {
     $company_id = mysqli_real_escape_string($conn, $user['company_id']);
     expireStaleSubscriptionPayments($conn, $company_id);
 
-    // Still-valid pending link: hand it back instead of failing with 409.
-    $result = mysqli_query($conn, "SELECT p.id AS payment_id, p.order_id, p.service_id, p.amount, p.status, p.payment_link_url, p.expires_at
+    // Still-valid pending transfer: hand it back (with the bank details) instead of failing with 409.
+    $result = mysqli_query($conn, "SELECT p.id AS payment_id, p.order_id, p.service_id, p.amount, p.status, p.expires_at
         FROM " . APP_SCHEMA . ".subscription_payment p
-        WHERE p.company_id = '$company_id' AND p.status = 'pending' AND p.payment_link_url IS NOT NULL LIMIT 1");
+        WHERE p.company_id = '$company_id' AND p.status = 'pending' LIMIT 1");
     $pending = $result ? mysqli_fetch_assoc($result) : null;
     if ($pending) {
-        $pending['amount'] = (int)$pending['amount'];
-        authResponse(200, 'Payment pending', null, $pending);
+        authResponse(200, 'Payment pending', null, subscriptionPaymentResponse($conn, $company_id, $pending));
         return;
     }
 

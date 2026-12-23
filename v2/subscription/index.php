@@ -39,16 +39,11 @@ function getDetailSubscription($conn, $company_id) {
         $subscription['days_remaining'] = (int)$subscription['days_remaining'];
     }
 
-    $payment_result = mysqli_query($conn, "SELECT id AS payment_id, order_id, service_id, amount, status, payment_link_url, expires_at, paid_at, created_at
+    $payment_result = mysqli_query($conn, "SELECT id AS payment_id, order_id, service_id, amount, status, expires_at, paid_at, created_at
         FROM " . APP_SCHEMA . ".subscription_payment
         WHERE company_id = '$company_id' ORDER BY created_at DESC LIMIT 1");
-    $latest_payment = $payment_result ? mysqli_fetch_assoc($payment_result) : null;
-    if ($latest_payment) {
-        $latest_payment['amount'] = (int)$latest_payment['amount'];
-        if ($latest_payment['status'] !== 'pending') {
-            $latest_payment['payment_link_url'] = null;
-        }
-    }
+    $latest_row     = $payment_result ? mysqli_fetch_assoc($payment_result) : null;
+    $latest_payment = $latest_row ? subscriptionPaymentResponse($conn, $company_id, $latest_row) : null;
 
     jsonResponse(200, 'Subscription found', [
         'subscription'   => $subscription,
@@ -86,23 +81,21 @@ function getDetailSubscriptionPayment($conn, $payment_id, $company_id) {
 
     $payment_id = mysqli_real_escape_string($conn, $payment_id);
     $result = mysqli_query($conn, "SELECT id AS payment_id, order_id, service_id, subscription_id, amount, fee, net_amount,
-            billing_cycle, status, payment_link_url, expires_at, paid_at, activated_at, created_at
+            billing_cycle, status, expires_at, paid_at, activated_at, created_at
         FROM " . APP_SCHEMA . ".subscription_payment
         WHERE id = '$payment_id' AND company_id = '$company_id' LIMIT 1");
-    $payment = $result ? mysqli_fetch_assoc($result) : null;
+    $row = $result ? mysqli_fetch_assoc($result) : null;
 
-    if (!$payment) {
+    if (!$row) {
         jsonResponse(404, 'Payment not found');
         return;
     }
 
-    foreach (['amount', 'fee', 'net_amount'] as $col) {
-        $payment[$col] = $payment[$col] !== null ? (int)$payment[$col] : null;
+    foreach (['fee', 'net_amount'] as $col) {
+        $row[$col] = $row[$col] !== null ? (int)$row[$col] : null;
     }
+    $payment = subscriptionPaymentResponse($conn, $company_id, $row);
     $payment['is_activated'] = $payment['activated_at'] !== null;
-    if ($payment['status'] !== 'pending') {
-        $payment['payment_link_url'] = null;
-    }
 
     jsonResponse(200, 'Payment found', $payment);
 }

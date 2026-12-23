@@ -154,8 +154,9 @@ if (!defined('WS_PUBLISH_PORT'))  define('WS_PUBLISH_PORT',  (int)($_ENV['WS_PUB
 if (!defined('WS_PUBLISH_SECRET')) define('WS_PUBLISH_SECRET', trim((string)($_ENV['WS_PUBLISH_SECRET'] ?? '')));
 if (!defined('APPROVAL_BASE_URL')) define('APPROVAL_BASE_URL', $_ENV['APPROVAL_BASE_URL'] ?? '');
 
-if (!defined('SUMOPOD_BASE_URL'))       define('SUMOPOD_BASE_URL',       $_ENV['SUMOPOD_BASE_URL']       ?? 'https://api-pay.sumopod.com');
-if (!defined('SUMOPOD_API_KEY'))        define('SUMOPOD_API_KEY',        $_ENV['SUMOPOD_API_KEY']        ?? '');
+// Subscription payments: bank transfer, confirmed by staff over WhatsApp (helpers/subscription.php).
+// The owner's "konfirmasi" button opens a wa.me link to this number. Empty = no button shown.
+if (!defined('PAYMENT_CONFIRMATION_WHATSAPP')) define('PAYMENT_CONFIRMATION_WHATSAPP', trim((string)($_ENV['PAYMENT_CONFIRMATION_WHATSAPP'] ?? '')));
+
+// Legacy: only verifies SumoPod webhooks for payments created before the switch to bank transfer.
 if (!defined('SUMOPOD_WEBHOOK_SECRET')) define('SUMOPOD_WEBHOOK_SECRET', $_ENV['SUMOPOD_WEBHOOK_SECRET'] ?? '');
-if (!defined('SUMOPOD_SUCCESS_URL'))    define('SUMOPOD_SUCCESS_URL',    $_ENV['SUMOPOD_SUCCESS_URL']    ?? '');
-if (!defined('SUMOPOD_CANCEL_URL'))     define('SUMOPOD_CANCEL_URL',     $_ENV['SUMOPOD_CANCEL_URL']     ?? '');

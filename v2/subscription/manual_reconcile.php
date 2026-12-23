@@ -1,8 +1,10 @@
 <?php
 
-// Manual resolution of a SumoPod subscription payment stuck in 'pending' because
-// the webhook never arrived. SumoPod has no API to verify a single order, so the
-// outcome must be confirmed by Movira staff on SumoPod's dashboard first.
+// Staff confirmation of a subscription payment that is still 'pending'.
+//   - Bank transfer (the normal path): the owner transfers to Movira's account and confirms over
+//     WhatsApp. Staff check the transfer on the bank statement (mutasi rekening), then mark it
+//     completed here, which activates the subscription.
+//   - Legacy SumoPod payment whose webhook never arrived: confirm on SumoPod's dashboard first.
 //
 // CLI ONLY, run on the server by staff. This is deliberately NOT exposed over HTTP:
 // a tenant must never be able to mark its own payment as completed (BE-CORE-02).

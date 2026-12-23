@@ -13,8 +13,8 @@ require_once __DIR__ . '/../helpers/otp.php';
 // Owner self-sign-up, pay first:
 //   1. verify OTP (same /account/send-otp flow as employee registration)
 //   2. create the company 'inactive' and its owner 'waiting_payment' (login answers AUTH_003 until paid)
-//   3. start a SumoPod QRIS payment for the chosen Movira package
-//   4. the payment.completed webhook (subscription/webhook.php) activates subscription + company + owner
+//   3. start a bank-transfer payment for the chosen Movira package (helpers/subscription.php)
+//   4. staff confirm the transfer (subscription/manual_reconcile.php) and that activates subscription + company + owner
 // Nothing here grants access; only a verified payment does.
 
 function generateCompanyCode($conn, string $business_name): string {

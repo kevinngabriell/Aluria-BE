@@ -1,11 +1,12 @@
 <?php
 
-// Reconciliation sweep for SumoPod subscription payments stuck in 'pending'
+// Reconciliation sweep for legacy SumoPod subscription payments stuck in 'pending'
 // past STALE_PENDING_MINUTES — e.g. the buyer paid but the webhook never
 // arrived or failed (SumoPod has no documented endpoint to query a single
 // order's status, so this cannot auto-verify against the gateway; it only
 // surfaces the order_id so a human can reconcile manually against the
-// SumoPod dashboard). Dual-mode script, same pattern as
+// SumoPod dashboard). Bank-transfer payments have no payment_link_url and
+// stay pending on purpose until staff confirm them, so they are never swept here. Dual-mode script, same pattern as
 // v2/notification/digest.php: CLI (cron) runs unconditionally over every
 // company; HTTP requires ?debug=1 gated by platform.digest.run.
 //
@@ -26,6 +27,7 @@ function getStalePendingPayments($conn, $company_id) {
     $result = mysqli_query($conn, "SELECT id AS payment_id, order_id, amount, created_at
             FROM " . APP_SCHEMA . ".subscription_payment
             WHERE company_id = '$company_id_sql' AND status = 'pending'
+                AND payment_link_url IS NOT NULL
                 AND created_at < DATE_SUB(NOW(), INTERVAL " . STALE_PENDING_MINUTES . " MINUTE)");
 
     return $result ? mysqli_fetch_all($result, MYSQLI_ASSOC) : [];

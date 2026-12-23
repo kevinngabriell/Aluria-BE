@@ -8,7 +8,8 @@ $parts  = explode('/', $uri);
 // nginx's /venken-api/ location strips that segment and forwards the rest as
 // /v2/{module}/... — pad it back to api/v2/... so the indices below match
 // both that proxied shape and a direct /api/v2/... request.
-if ((route_param(0)) === 'v2') {
+// Route::set() runs below, so read $parts directly here: route_param(0) is still empty at this point.
+if (($parts[0] ?? '') === 'v2') {
     array_unshift($parts, 'api');
 }
 
