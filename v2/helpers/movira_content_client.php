@@ -3,9 +3,8 @@
  * Server-to-server client for Movira Core's "pushed content" API
  * (survey / banner / announcement campaigns).
  *
- * Reuses the exact same app-client credentials and request shape this
- * project already uses to call Movira Core (see exchangeSsoCode() in
- * auth/sso-callback.php and docs/SHARED_AUTH_MOVIRA_CORE_GUIDE.md):
+ * Uses the app-client credentials and request shape of Movira Core's /api/v2 API
+ * (see docs/SHARED_AUTH_MOVIRA_CORE_GUIDE.md):
  * SSO_MOVIRA_API_URL as the base, X-Client-Id / X-Client-Secret headers
  * from SSO_CLIENT_ID / SSO_CLIENT_SECRET, and the { success, data, error }
  * response envelope.

@@ -45,7 +45,6 @@ switch ($module) {
             'sessions'         => 'sessions.php',
             'change-password'  => 'change-password.php',
             'my-permissions'   => 'my-permissions.php',
-            'sso-callback'     => 'sso-callback.php',
         ];
         $file = isset($actionMap[route_action()]) ? __DIR__ . '/auth/' . $actionMap[route_action()] : null;
         if (!$file) jsonResponse(404, 'Route not found');
