@@ -67,8 +67,10 @@ function createPurchaseOrderItem($conn, $purchase_order_id, $input, $username, $
     $quantity       = sqlPositiveDecimal($input['quantity'], 'quantity');
     $packaging_size = sqlDecimal($input['packaging_size'], 'packaging_size');
     $unit_price     = sqlDecimal($input['unit_price'], 'unit_price', false);
-    $vat            = isset($input['vat']) && $input['vat'] !== '' ? sqlDecimal($input['vat'], 'vat') : '0';
-    $total          = isset($input['total']) && $input['total'] !== '' ? sqlDecimal($input['total'], 'total') : bcadd(roundMoneyHalfUp(bcmul($quantity, $unit_price, 6), 2), $vat, 2);
+    // FE-PAGE-02: vat/total dihitung server dari ppn_type PO. Nilai vat/total dari client diabaikan.
+    $line_amounts = purchaseLineAmounts($conn, purchaseOrderPpnTypeIdForDoc($conn, 'purchase_order', $purchase_order_id, $company_id), $quantity, $unit_price);
+    $vat          = $line_amounts['vat'];
+    $total        = $line_amounts['total'];
 
     $item_id = generateUUID();
     $now     = date('Y-m-d H:i:s');
@@ -117,7 +119,8 @@ function updatePurchaseOrderItem($conn, $purchase_order_id, $purchase_order_item
         $updates[] = "product_name = '$val'";
     }
 
-    $numeric_fields = ['quantity', 'packaging_size', 'unit_price', 'vat', 'total'];
+    // FE-PAGE-02: vat dan total tidak lagi diterima dari client; dihitung ulang setelah UPDATE.
+    $numeric_fields = ['quantity', 'packaging_size', 'unit_price'];
     foreach ($numeric_fields as $field) {
         if (isset($input[$field]) && $input[$field] !== '') {
             $updates[] = "$field = " . sqlDecimal($input[$field], $field);
@@ -133,8 +136,9 @@ function updatePurchaseOrderItem($conn, $purchase_order_id, $purchase_order_item
     $updates[] = "updated_by = '" . mysqli_real_escape_string($conn, $username) . "'";
     $updates[] = "updated_at = '$now'";
 
+    $ppn_type_id = purchaseOrderPpnTypeIdForDoc($conn, 'purchase_order', $purchase_order_id, $company_id);
     withDocumentLock($conn, APP_SCHEMA . '.purchase_order', APP_SCHEMA . '.purchase_status', $purchase_order_id, $company_id, ['Draft'], 'Purchase order', 'change items',
-        function () use ($conn, $purchase_order_id, $purchase_order_item_id, $updates) {
+        function () use ($conn, $purchase_order_id, $purchase_order_item_id, $updates, $ppn_type_id) {
             $item_sql = mysqli_real_escape_string($conn, $purchase_order_item_id);
             $po_sql   = mysqli_real_escape_string($conn, $purchase_order_id);
 
@@ -146,6 +150,7 @@ function updatePurchaseOrderItem($conn, $purchase_order_id, $purchase_order_item
             if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_order_item SET " . implode(', ', $updates) . " WHERE id = '$item_sql' AND purchase_order_id = '$po_sql'")) {
                 throw new Exception(mysqli_error($conn));
             }
+            recalcPurchaseItemTax($conn, 'purchase_order_item', $purchase_order_item_id, $ppn_type_id);
             return ['code' => 200, 'message' => 'Purchase order item updated successfully'];
         });
 }

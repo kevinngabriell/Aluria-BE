@@ -18,6 +18,7 @@
 | DELETE | `/api/v2/sales-invoice/{id}` | Delete a sales invoice |
 | PATCH  | `/api/v2/sales-invoice/{id}/approve` | Approve a sales invoice |
 | PATCH  | `/api/v2/sales-invoice/{id}/reject` | Reject a sales invoice |
+| PUT    | `/api/v2/sales-invoice/{id}/revision` | Revise a rejected sales invoice atomically (header, items, status Draft) |
 | PATCH  | `/api/v2/sales-invoice/{id}/revise` | Move a rejected sales invoice back to Draft |
 | GET    | `/api/v2/sales-invoice/{id}/export` | Download the sales invoice as an `.xlsx` file |
 
@@ -485,6 +486,57 @@ Returned when the invoice's current status is not `Draft` — in particular, an 
   "data": []
 }
 ```
+
+---
+
+### PUT `/api/v2/sales-invoice/{id}/revision`
+
+Revise a rejected sales invoice in one atomic request: update the bill-to and ship-to addresses, then move it from `Rejected` back to `Draft`. Everything is written in a single database transaction. If any step fails, nothing is saved and the document stays `Rejected`.
+
+Use this instead of the separate `PUT` update → `PATCH .../revise` sequence. `PUT` is only allowed in `Draft`, so that sequence always fails for a `Rejected` document.
+
+Requires permission `sales_invoice.approve`. Quantity, price, and tax are not editable here: they come from the approved SO/SPPB/DO chain. Customer must still match the sales order (BE-TRX-16).
+
+#### Path parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| id | string | The sales invoice ID |
+
+#### Request body (`application/json`)
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| bill_to_address | string | Yes | Must not be empty |
+| ship_to_address | string | Yes | Must not be empty |
+
+| notes | string | No | Optional note recorded on the audit log entry |
+
+#### Response `200 OK`
+
+```json
+{
+  "status_code": 200,
+  "status_message": "Sales invoice revised successfully",
+  "data": []
+}
+```
+
+#### Response `400 Bad Request`
+
+Returned before any write for invalid input, and inside the transaction when an active item is missing from `items`. Nothing is saved.
+
+#### Response `404 Not Found`
+
+The sales invoice or one of its items was not found. Nothing is saved.
+
+#### Response `409 Conflict`
+
+The current status is not `Rejected`. Nothing is saved.
+
+#### Response `500 Internal Server Error`
+
+Unexpected database error, or the `Draft` status is not configured. Nothing is saved.
 
 ---
 

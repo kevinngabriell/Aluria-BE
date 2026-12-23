@@ -65,7 +65,7 @@ Sebuah grup hanya dikembalikan kalau pengguna punya key view modulnya. Query unt
 
 `data.groups` only contains entries for resource types that had at least one match — a group with zero matches is omitted entirely rather than returned with an empty `items` array. If nothing matches anywhere, `data.groups` is `[]` (this is a normal `200`, not a `404`).
 
-Every item has `id`, `title`, `subtitle`. The `purchase-order` group additionally returns `type_name` (`Local` / `Import`, from `purchase_type`) since a purchase order's detail route differs by type.
+Every item has `id`, `title`, `subtitle`. The `purchase-order` group additionally returns `type_name` (`Local` / `Import`, from `purchase_type`) since a purchase order's detail route differs by type. The `finance-transaction` group returns `category_name` (from `finance_category`, `null` when unset) so the FE can open the Penerimaan or Pembayaran page (FE-CORE-15).
 
 #### Group catalog
 

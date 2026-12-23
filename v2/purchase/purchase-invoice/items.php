@@ -84,7 +84,8 @@ function updatePurchaseInvoiceItem($conn, $purchase_invoice_id, $purchase_invoic
     }
 
     // BE-TRX-17: qty > 0; harga dan kemasan tidak negatif.
-    $numeric_fields = ['quantity', 'packaging_size', 'unit_price', 'vat', 'total'];
+    // FE-PAGE-02: vat dan total tidak lagi diterima dari client; dihitung ulang setelah UPDATE.
+    $numeric_fields = ['quantity', 'packaging_size', 'unit_price'];
     foreach ($numeric_fields as $field) {
         if (isset($input[$field]) && $input[$field] !== '') {
             if ($field === 'quantity') {
@@ -106,8 +107,9 @@ function updatePurchaseInvoiceItem($conn, $purchase_invoice_id, $purchase_invoic
     $updates[] = "updated_at = '$now'";
 
     // Kunci dokumen induk: perubahan item hanya boleh saat invoice masih Draft.
+    $ppn_type_id = purchaseOrderPpnTypeIdForDoc($conn, 'purchase_invoice', $purchase_invoice_id, $company_id);
     withDocumentLock($conn, APP_SCHEMA . '.purchase_invoice', APP_SCHEMA . '.purchase_status', $purchase_invoice_id, $company_id, ['Draft'], 'Purchase invoice', 'change items',
-        function () use ($conn, $purchase_invoice_id, $purchase_invoice_item_id, $updates, $company_id) {
+        function () use ($conn, $purchase_invoice_id, $purchase_invoice_item_id, $updates, $company_id, $ppn_type_id) {
             $item_sql = mysqli_real_escape_string($conn, $purchase_invoice_item_id);
             $pi_sql   = mysqli_real_escape_string($conn, $purchase_invoice_id);
 
@@ -119,6 +121,7 @@ function updatePurchaseInvoiceItem($conn, $purchase_invoice_id, $purchase_invoic
             if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_invoice_item SET " . implode(', ', $updates) . " WHERE id = '$item_sql' AND purchase_invoice_id = '$pi_sql'")) {
                 throw new Exception(mysqli_error($conn));
             }
+            recalcPurchaseItemTax($conn, 'purchase_invoice_item', $purchase_invoice_item_id, $ppn_type_id);
             // BE-TRX-16: qty baru tidak boleh melebihi sisa PO.
             assertDocumentLinks($conn, $company_id, 'purchase_invoice', $purchase_invoice_id);
             return ['code' => 200, 'message' => 'Purchase invoice item updated successfully'];

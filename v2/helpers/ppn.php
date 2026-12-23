@@ -1,5 +1,7 @@
 <?php
 
+require_once __DIR__ . '/sql_numeric.php';
+
 // Satu sumber aturan PPN untuk Sales Order, ekspor SO, dan notifikasi (BE-TRX-29).
 // Tarif dibaca dari master ppn_type (ppn_percentage + ppn_name). Sebelumnya hanya 11% dan 12%
 // yang diakui; tarif lain menghasilkan pajak 0 secara diam-diam.
@@ -55,4 +57,48 @@ function salesInvoiceLineTotal(string $quantity, string $unit_price, string $tax
         return bcadd($dpp, calculatePpnAmount($dpp, (float)$tax, $tax_name), 2);
     }
     return bcmul(bcmul($quantity, $unit_price, 6), bcadd('1', bcdiv($tax, '100', 6), 6), 6);
+}
+
+// FE-PAGE-02: vat dan total baris pembelian dihitung di server dari ppn_type dokumen (PO).
+// Nilai vat/total dari client TIDAK dipakai. ppn_type_id kosong = dokumen import (tanpa PPN).
+// Basis dan pembulatan sama dengan SO: dpp dibulatkan half-up ke 2 desimal, lalu calculatePpnAmount().
+function purchaseLineAmounts($conn, ?string $ppn_type_id, string $quantity, string $unit_price): array {
+    $dpp = roundMoneyHalfUp(bcmul($quantity, $unit_price, 6), 2);
+    $vat = '0';
+    if ($ppn_type_id !== null && trim($ppn_type_id) !== '') {
+        $id  = mysqli_real_escape_string($conn, trim($ppn_type_id));
+        $res = mysqli_query($conn, "SELECT ppn_percentage, ppn_name FROM " . APP_SCHEMA . ".ppn_type WHERE id = '$id' LIMIT 1");
+        $row = $res ? mysqli_fetch_assoc($res) : null;
+        if (!$row) {
+            throw new RuntimeException("ppn_type_id $id tidak ditemukan");
+        }
+        $vat = calculatePpnAmount($dpp, (float)$row['ppn_percentage'], (string)($row['ppn_name'] ?? ''));
+    }
+    return ['vat' => $vat, 'total' => bcadd($dpp, $vat, 2)];
+}
+
+// ppn_type_id milik dokumen induk. $doc_table: purchase_order | purchase_invoice | purchase_receive.
+// Null bila dokumen tidak ditemukan di company ini atau memang import.
+function purchaseOrderPpnTypeIdForDoc($conn, string $doc_table, string $doc_id, string $company_id): ?string {
+    $id  = mysqli_real_escape_string($conn, $doc_id);
+    $co  = mysqli_real_escape_string($conn, $company_id);
+    $sql = $doc_table === 'purchase_order'
+        ? "SELECT ppn_type_id FROM " . APP_SCHEMA . ".purchase_order WHERE id = '$id' AND company_id = '$co' AND deleted_at IS NULL LIMIT 1"
+        : "SELECT po.ppn_type_id FROM " . APP_SCHEMA . ".$doc_table d
+           JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = d.purchase_order_id AND po.company_id = d.company_id
+           WHERE d.id = '$id' AND d.company_id = '$co' AND d.deleted_at IS NULL LIMIT 1";
+    $res = mysqli_query($conn, $sql);
+    $row = $res ? mysqli_fetch_assoc($res) : null;
+    return ($row && $row['ppn_type_id'] !== null && $row['ppn_type_id'] !== '') ? (string)$row['ppn_type_id'] : null;
+}
+
+// Hitung ulang vat dan total satu item dari quantity/unit_price yang tersimpan. Dipanggil setelah UPDATE item,
+// supaya perubahan qty atau harga tidak meninggalkan pajak lama. $item_table: purchase_order_item | purchase_invoice_item | purchase_receive_item.
+function recalcPurchaseItemTax($conn, string $item_table, string $item_id, ?string $ppn_type_id): void {
+    $id  = mysqli_real_escape_string($conn, $item_id);
+    $res = mysqli_query($conn, "SELECT quantity, unit_price FROM " . APP_SCHEMA . ".$item_table WHERE id = '$id' LIMIT 1");
+    $row = $res ? mysqli_fetch_assoc($res) : null;
+    if (!$row) return;
+    $amt = purchaseLineAmounts($conn, $ppn_type_id, (string)$row['quantity'], (string)$row['unit_price']);
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".$item_table SET vat = '{$amt['vat']}', total = '{$amt['total']}' WHERE id = '$id'");
 }

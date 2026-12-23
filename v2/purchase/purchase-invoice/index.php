@@ -277,8 +277,10 @@ function createPurchaseInvoice($conn, $input, $username, $company_id) {
             $quantity       = sqlPositiveDecimal($item['quantity'], 'quantity');
             $packaging_size = sqlDecimal($item['packaging_size'], 'packaging_size');
             $unit_price     = sqlDecimal($item['unit_price'], 'unit_price', false);
-            $vat            = isset($item['vat']) && $item['vat'] !== '' ? sqlDecimal($item['vat'], 'vat') : '0';
-            $total          = isset($item['total']) && $item['total'] !== '' ? sqlDecimal($item['total'], 'total') : bcadd(roundMoneyHalfUp(bcmul($quantity, $unit_price, 6), 2), $vat, 2);
+            // FE-PAGE-02: vat/total dihitung server dari ppn_type PO induk. Nilai vat/total dari client diabaikan.
+            $line_amounts = purchaseLineAmounts($conn, purchaseOrderPpnTypeIdForDoc($conn, 'purchase_order', $input['purchase_order_id'], $company_id), $quantity, $unit_price);
+            $vat          = $line_amounts['vat'];
+            $total        = $line_amounts['total'];
 
             // product_id is optional; when provided it was already validated against
             // this company's product master above, and the item's product_name is
@@ -760,6 +762,16 @@ try {
                     jsonResponse(403, 'You do not have permission to reject purchase invoices');
                 }
                 rejectPurchaseInvoice($conn, $purchase_invoice_id, $input, $username, $company_id);
+                break;
+            case 'revision':
+                // FE-PAGE-10 (opsi b): revisi atomik header + item + status dalam satu transaksi.
+                if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_invoice.approve')) {
+                    jsonResponse(403, 'You do not have permission to revise purchase invoices');
+                }
+                require_once __DIR__ . '/revision.php';
+                $input = json_decode(file_get_contents('php://input'), true) ?? [];
+                revisePurchaseInvoiceWithItems($conn, $purchase_invoice_id, $input, $username, $company_id);
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }

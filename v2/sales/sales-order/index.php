@@ -641,6 +641,16 @@ try {
     } elseif ($sales_order_id && $sub_action === 'items') {
         require __DIR__ . '/items.php';
 
+    } elseif ($sales_order_id && $sub_action === 'revision') {
+        // FE-PAGE-10 (opsi b): revisi atomik header + item + status Draft dalam satu transaksi.
+        if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
+        if (!userHasPermission($conn, $app_role_id, 'sales.so.approve')) {
+            jsonResponse(403, 'You do not have permission to revise sales orders');
+        }
+        require_once __DIR__ . '/revision.php';
+        $input = json_decode(file_get_contents('php://input'), true) ?? [];
+        reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $company_id);
+
     } elseif ($sales_order_id && $sub_action === 'export') {
         if ($method !== 'GET') { methodNotAllowed(['GET']); }
         exportSalesOrder($conn, $sales_order_id, $company_id);
@@ -653,21 +663,21 @@ try {
         switch ($sub_action) {
             case 'approve':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales_order.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales.so.approve')) {
                     jsonResponse(403, 'You do not have permission to approve sales orders');
                 }
                 approveSalesOrder($conn, $sales_order_id, $input, $username, $company_id);
                 break;
             case 'reject':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales_order.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales.so.approve')) {
                     jsonResponse(403, 'You do not have permission to reject sales orders');
                 }
                 rejectSalesOrder($conn, $sales_order_id, $input, $username, $company_id);
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales_order.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales.so.approve')) {
                     jsonResponse(403, 'You do not have permission to revise sales orders');
                 }
                 reviseSalesOrder($conn, $sales_order_id, $input, $username, $company_id);

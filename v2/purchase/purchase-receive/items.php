@@ -92,7 +92,8 @@ function updatePurchaseReceiveItem($conn, $purchase_receive_id, $purchase_receiv
     }
 
     // BE-TRX-17: qty > 0; harga dan kemasan tidak negatif.
-    $numeric_fields = ['quantity', 'packaging_size', 'unit_price', 'vat', 'total'];
+    // FE-PAGE-02: vat dan total tidak lagi diterima dari client; dihitung ulang setelah UPDATE.
+    $numeric_fields = ['quantity', 'packaging_size', 'unit_price'];
     foreach ($numeric_fields as $field) {
         if (isset($input[$field]) && $input[$field] !== '') {
             if ($field === 'quantity') {
@@ -148,6 +149,9 @@ function updatePurchaseReceiveItem($conn, $purchase_receive_id, $purchase_receiv
 
             if (!empty($updates) && !mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_receive_item SET " . implode(', ', $updates) . " WHERE id = '$item_sql' AND purchase_receive_id = '$pr_sql'")) {
                 throw new Exception(mysqli_error($conn));
+            }
+            if (!empty($updates)) {
+                recalcPurchaseItemTax($conn, 'purchase_receive_item', $purchase_receive_item_id, purchaseOrderPpnTypeIdForDoc($conn, 'purchase_receive', $purchase_receive_id, $company_id));
             }
             if ($lot_rows !== null) {
                 if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_receive_item_lot SET deleted_at = '$now'

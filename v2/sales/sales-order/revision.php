@@ -1,0 +1,117 @@
+<?php
+
+// Revisi Sales Order yang Rejected dalam SATU transaksi (FE-PAGE-10, opsi b, 2026-12-23).
+// Header, semua item, dan perubahan status ke Draft ditulis lewat withDocumentLock(): kunci baris,
+// cek status Rejected, lalu commit sekali di akhir. Satu baris gagal = seluruh revisi di-rollback dan
+// SO tetap Rejected. Menggantikan urutan lama di FE (update → revise → updateItem): update hanya boleh
+// saat Draft, jadi urutan itu gagal dengan 409 di langkah pertama.
+//
+// Body (PUT /api/v2/sales-order/{id}/revision):
+//   so_date?, send_date? (YYYY-MM-DD), send_to_address?, notes?,
+//   items: [{ id, quantity, unit_price }]   (wajib, semua item yang ditampilkan)
+
+function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $company_id) {
+    // Validasi seluruh input sebelum transaksi dibuka, supaya tidak ada yang tertulis bila ada baris salah.
+    $header = [];
+    foreach (['so_date', 'send_date'] as $field) {
+        if (array_key_exists($field, $input)) {
+            $val = (string)$input[$field];
+            if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $val)
+                || !checkdate((int)substr($val, 5, 2), (int)substr($val, 8, 2), (int)substr($val, 0, 4))) {
+                jsonResponse(400, "$field must be a valid date (YYYY-MM-DD)");
+                return;
+            }
+            $header[$field] = $val;
+        }
+    }
+    if (array_key_exists('send_to_address', $input)) {
+        $val = trim((string)$input['send_to_address']);
+        if ($val === '') {
+            jsonResponse(400, 'send_to_address cannot be empty');
+            return;
+        }
+        $header['send_to_address'] = $val;
+    }
+
+    if (!isset($input['items']) || !is_array($input['items']) || count($input['items']) === 0) {
+        jsonResponse(400, 'items must be a non-empty array');
+        return;
+    }
+    $rows = [];
+    $seen = [];
+    foreach ($input['items'] as $i => $item) {
+        if (!is_array($item) || trim((string)($item['id'] ?? '')) === '') {
+            jsonResponse(400, "items[$i].id is required");
+            return;
+        }
+        $item_id = trim((string)$item['id']);
+        if (isset($seen[$item_id])) {
+            jsonResponse(400, "items[$i].id is duplicated");
+            return;
+        }
+        $seen[$item_id] = true;
+        $rows[] = [
+            'id'         => $item_id,
+            'quantity'   => sqlPositiveDecimal((string)($item['quantity'] ?? ''), "items[$i].quantity"),
+            'unit_price' => sqlDecimal((string)($item['unit_price'] ?? ''), "items[$i].unit_price", false),
+        ];
+    }
+
+    $notes   = isset($input['notes']) && trim((string)$input['notes']) !== '' ? trim((string)$input['notes']) : null;
+    $now     = date('Y-m-d H:i:s');
+    $id_sql  = mysqli_real_escape_string($conn, $sales_order_id);
+    $cid_sql = mysqli_real_escape_string($conn, $company_id);
+    $user_sql = mysqli_real_escape_string($conn, $username);
+    $status_table = APP_SCHEMA . '.sales_status';
+
+    withDocumentLock($conn, APP_SCHEMA . '.sales_order', $status_table, $sales_order_id, $company_id, ['Rejected'], 'Sales order', 'revise',
+        function () use ($conn, $sales_order_id, $company_id, $username, $header, $rows, $notes, $now, $id_sql, $cid_sql, $user_sql, $status_table) {
+            $draft_id = getDocumentStatusId($conn, $status_table, 'Draft');
+            if (!$draft_id) {
+                return ['code' => 500, 'message' => 'Draft status is not configured'];
+            }
+
+            $set = [];
+            foreach ($header as $field => $val) {
+                $set[] = "$field = '" . mysqli_real_escape_string($conn, $val) . "'";
+            }
+            $set[] = "status_id = '$draft_id'";
+            $set[] = "updated_by = '$user_sql'";
+            $set[] = "updated_at = '$now'";
+            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order SET " . implode(', ', $set)
+                    . " WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+                throw new Exception(mysqli_error($conn));
+            }
+
+            // Semua item aktif harus terdaftar; item yang terlewat akan tetap pada angka lama.
+            $active = mysqli_query($conn, "SELECT id FROM " . APP_SCHEMA . ".sales_order_item
+                WHERE sales_order_id = '$id_sql' AND deleted_at IS NULL");
+            if (!$active) {
+                throw new Exception(mysqli_error($conn));
+            }
+            $listed = array_column($rows, 'id');
+            foreach (mysqli_fetch_all($active, MYSQLI_ASSOC) as $active_row) {
+                if (!in_array($active_row['id'], $listed, true)) {
+                    return ['code' => 400, 'message' => "items must include every active item; missing {$active_row['id']}"];
+                }
+            }
+
+            foreach ($rows as $row) {
+                $item_sql = mysqli_real_escape_string($conn, $row['id']);
+                $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_order_item
+                    WHERE id = '$item_sql' AND sales_order_id = '$id_sql' AND deleted_at IS NULL LIMIT 1");
+                if (!$check || mysqli_num_rows($check) === 0) {
+                    return ['code' => 404, 'message' => "Sales order item {$row['id']} not found"];
+                }
+                if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order_item
+                        SET quantity = {$row['quantity']}, unit_price = {$row['unit_price']},
+                            updated_by = '$user_sql', updated_at = '$now'
+                        WHERE id = '$item_sql' AND sales_order_id = '$id_sql'")) {
+                    throw new Exception(mysqli_error($conn));
+                }
+            }
+
+            insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'revised', $username, $notes);
+            return ['code' => 200, 'message' => 'Sales order revised successfully'];
+        });
+}

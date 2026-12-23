@@ -642,6 +642,16 @@ try {
                 }
                 rejectSalesProfit($conn, $sales_profit_id, $input, $username, $company_id);
                 break;
+            case 'revision':
+                // FE-PAGE-10 (opsi b): revisi atomik dalam satu transaksi.
+                if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
+                if (!userHasPermission($conn, $app_role_id, 'sales_profit.approve')) {
+                    jsonResponse(403, 'You do not have permission to revise sales profits');
+                }
+                require_once __DIR__ . '/revision.php';
+                $input = json_decode(file_get_contents('php://input'), true) ?? [];
+                reviseSalesProfitWithItems($conn, $sales_profit_id, $input, $username, $company_id);
+                break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
                 if (!userHasPermission($conn, $app_role_id, 'sales_profit.approve')) {

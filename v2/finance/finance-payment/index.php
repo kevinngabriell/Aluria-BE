@@ -26,7 +26,15 @@ function getAllFinancePayments($conn, $company_id, $params) {
 
     $where = "fp.company_id = '$company_id' AND fp.deleted_at IS NULL";
     if ($search !== '') {
-        $where .= " AND fp.invoice_number LIKE '$search%'";
+        // FE-PAGE-06: pencarian juga mencocokkan nama partner (customer/supplier), seperti pencarian di sisi klien sebelumnya.
+        $where .= " AND (fp.invoice_number LIKE '$search%' OR c.customer_name LIKE '%$search%' OR s.supplier_name LIKE '%$search%')";
+    }
+    // FE-PAGE-06: partner=supplier (pembayaran ke supplier) atau partner=customer (penerimaan dari customer).
+    $partner = isset($params['partner']) ? (string)$params['partner'] : '';
+    if ($partner === 'supplier') {
+        $where .= " AND fp.supplier_id IS NOT NULL";
+    } elseif ($partner === 'customer') {
+        $where .= " AND fp.customer_id IS NOT NULL";
     }
     if (isset($params['customer_id']) && trim($params['customer_id']) !== '') {
         $customer_id = mysqli_real_escape_string($conn, $params['customer_id']);
@@ -40,20 +48,32 @@ function getAllFinancePayments($conn, $company_id, $params) {
         $transaction_status = mysqli_real_escape_string($conn, $params['transaction_status']);
         $where .= " AND fp.transaction_status = '$transaction_status'";
     }
+    // FE-PAGE-06: filter tanggal bayar (YYYY-MM-DD, inklusif). Dikirim FE sebagai string, bukan Date, supaya tidak bergeser zona waktu.
+    foreach (['date_from' => '>=', 'date_to' => '<='] as $param => $op) {
+        if (isset($params[$param]) && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$params[$param])) {
+            $where .= " AND fp.payment_date $op '" . $params[$param] . "'";
+        }
+    }
 
     $from = APP_SCHEMA . ".finance_payment fp
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = fp.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = fp.updated_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user ow ON ow.user_id COLLATE utf8mb4_general_ci = fp.approved_by_owner_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user tr ON tr.user_id COLLATE utf8mb4_general_ci = fp.approved_by_treasury_id";
+            LEFT JOIN " . CORE_SCHEMA . ".app_user tr ON tr.user_id COLLATE utf8mb4_general_ci = fp.approved_by_treasury_id
+            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
+            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id";
 
+    // FE-PAGE-06: nama partner ikut di list (sebelumnya FE hanya bisa memetakan 10 master pertama).
     $result       = mysqli_query($conn, "SELECT fp.*,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
             CONCAT(ow.first_name, ' ', ow.last_name) AS approved_by_owner,
-            CONCAT(tr.first_name, ' ', tr.last_name) AS approved_by_treasury
-            FROM $from WHERE $where ORDER BY fp.created_at DESC LIMIT $limit OFFSET $offset");
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".finance_payment fp WHERE $where");
+            CONCAT(tr.first_name, ' ', tr.last_name) AS approved_by_treasury,
+            c.customer_name AS customer_name,
+            s.supplier_name AS supplier_name,
+            COALESCE(c.customer_name, s.supplier_name) AS partner_name
+            FROM $from WHERE $where ORDER BY fp.payment_date DESC, fp.created_at DESC LIMIT $limit OFFSET $offset");
+    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $from WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
     if ($result && mysqli_num_rows($result) > 0) {

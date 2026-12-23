@@ -32,10 +32,13 @@ List all finance payments belonging to the authenticated company.
 |-----------|------|----------|---------|-------------|
 | page | int | No | 1 | Page number |
 | limit | int | No | 10 | Items per page (max 100) |
-| search | string | No | — | Search on `invoice_number` |
+| search | string | No | — | Cari `invoice_number` (awalan) atau nama customer/supplier (mengandung) |
 | customer_id | string | No | — | Filter by `customer_id` |
 | supplier_id | string | No | — | Filter by `supplier_id` |
 | transaction_status | string | No | — | Filter by `transaction_status`: `draft` \| `submitted` \| `partially_approved` \| `posted` \| `rejected` |
+| partner | string | No | — | `supplier` = hanya pembayaran ke supplier; `customer` = hanya penerimaan dari customer (FE-PAGE-06) |
+| date_from | string | No | — | Tanggal bayar awal, `YYYY-MM-DD` (inklusif) |
+| date_to | string | No | — | Tanggal bayar akhir, `YYYY-MM-DD` (inklusif) |
 
 #### Response `200 OK`
 

@@ -26,6 +26,15 @@ function getAllWarehouseTransactions($conn, $company_id, $params) {
         $customer_id = mysqli_real_escape_string($conn, $params['customer_id']);
         $where .= " AND wt.customer_id = '$customer_id'";
     }
+    // FE-PAGE-05: product_id = hanya transaksi yang memuat produk ini. include_items=1 menyertakan item-nya
+    // dalam satu response, sehingga klien tidak perlu GET detail per transaksi (N+1).
+    $product_filter = isset($params['product_id']) && trim((string)$params['product_id']) !== ''
+        ? mysqli_real_escape_string($conn, trim((string)$params['product_id'])) : null;
+    if ($product_filter !== null) {
+        $where .= " AND EXISTS (SELECT 1 FROM " . APP_SCHEMA . ".warehouse_transaction_item fwti
+                    WHERE fwti.warehouse_transaction_id = wt.id AND fwti.product_id = '$product_filter' AND fwti.deleted_at IS NULL)";
+    }
+    $include_items = isset($params['include_items']) && (string)$params['include_items'] === '1';
 
     $from = APP_SCHEMA . ".warehouse_transaction wt
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = wt.created_by
@@ -38,33 +47,52 @@ function getAllWarehouseTransactions($conn, $company_id, $params) {
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".warehouse_transaction wt WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
-    if ($result && mysqli_num_rows($result) > 0) {
-        jsonResponse(200, 'Warehouse transactions found', [
-            'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
-            'pagination' => [
-                'total'       => $total,
-                'page'        => $page,
-                'limit'       => $limit,
-                'total_pages' => (int)ceil($total / $limit),
-            ],
-        ]);
-    } else {
-        jsonResponse(200, 'Warehouse transactions found', [
-            'data'       => [],
-            'pagination' => [
-                'total'       => $total,
-                'page'        => $page,
-                'limit'       => $limit,
-                'total_pages' => (int)ceil($total / $limit),
-            ],
-        ]);
+    $rows = ($result && mysqli_num_rows($result) > 0) ? mysqli_fetch_all($result, MYSQLI_ASSOC) : [];
+    if ($include_items && count($rows) > 0) {
+        $id_list = implode(',', array_map(fn($r) => "'" . mysqli_real_escape_string($conn, $r['id']) . "'", $rows));
+        $item_where = "wti.warehouse_transaction_id IN ($id_list) AND wti.deleted_at IS NULL";
+        if ($product_filter !== null) {
+            $item_where .= " AND wti.product_id = '$product_filter'";
+        }
+        $items_result = mysqli_query($conn, "SELECT wti.* FROM " . APP_SCHEMA . ".warehouse_transaction_item wti
+            WHERE $item_where ORDER BY wti.created_at ASC");
+        $items_by_tx = [];
+        foreach (($items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : []) as $it) {
+            $items_by_tx[$it['warehouse_transaction_id']][] = $it;
+        }
+        foreach ($rows as $i => $row) {
+            $rows[$i]['items'] = $items_by_tx[$row['id']] ?? [];
+        }
     }
+
+    jsonResponse(200, 'Warehouse transactions found', [
+        'data'       => $rows,
+        'pagination' => buildPagination($paging, $total),
+    ]);
 }
 
 // Input manual dipost lewat createWarehouseStockMovement(), jalur yang sama dengan Purchase Receive
 // dan Sales Delivery (BE-TRX-09). Aturan item (arah qty, transfer seimbang, produk cocok, lot ada)
 // dicek di helper. Di sini hanya ditambah aturan khusus input manual: adjustment butuh izin dan
 // alasan, dan stock_out hanya boleh dari lot yang sudah lolos QC.
+// Inserts a zero-balance lot for a stock-in row (items[].new_lot). Must run inside the caller's
+// transaction and throws on failure, so the caller's rollback also removes the lot.
+function createWarehouseLotInTransaction($conn, $company_id, $username, $product_id, array $new_lot): string {
+    $warehouse_lot_id = generateUUID();
+    $product_sql      = mysqli_real_escape_string($conn, $product_id);
+    $lot_date_sql     = mysqli_real_escape_string($conn, $new_lot['lot_date']);
+    $now              = date('Y-m-d H:i:s');
+
+    $sql = "INSERT INTO " . APP_SCHEMA . ".warehouse_lot
+            (id, company_id, location_id, product_id, lot_date, beginning_balance, end_balance, created_by, created_at)
+            VALUES ('$warehouse_lot_id', '$company_id', NULL, '$product_sql', '$lot_date_sql', 0, 0, '$username', '$now')";
+    if (!mysqli_query($conn, $sql)) {
+        throw new Exception('Failed to create warehouse lot: ' . mysqli_error($conn));
+    }
+    insertAuditLog($conn, $company_id, 'warehouse_lot', $warehouse_lot_id, 'created', $username);
+    return $warehouse_lot_id;
+}
+
 function createWarehouseTransaction($conn, $input, $username, $company_id, $app_role_id) {
     $required = ['transaction_date', 'transaction_type', 'items'];
     foreach ($required as $field) {
@@ -85,10 +113,22 @@ function createWarehouseTransaction($conn, $input, $username, $company_id, $app_
     }
 
     foreach ($input['items'] as $item) {
-        $item_required = ['warehouse_lot_id', 'product_id', 'quantity'];
+        // FE-PAGE-19: an item may carry new_lot instead of warehouse_lot_id. The lot is then created
+        // inside this same transaction, so a failed stock-in does not leave an empty lot behind.
+        $item_required = isset($item['new_lot']) ? ['product_id', 'quantity'] : ['warehouse_lot_id', 'product_id', 'quantity'];
         foreach ($item_required as $field) {
             if (!isset($item[$field]) || (is_string($item[$field]) && trim($item[$field]) === '')) {
                 jsonResponse(400, "items.$field is required");
+                return;
+            }
+        }
+        if (isset($item['new_lot'])) {
+            if (!is_array($item['new_lot']) || empty($item['new_lot']['lot_date'])) {
+                jsonResponse(400, 'items.new_lot.lot_date is required');
+                return;
+            }
+            if (!isTenantRefValid($conn, 'product', $item['product_id'], $company_id)) {
+                jsonResponse(404, 'Product not found');
                 return;
             }
         }
@@ -122,7 +162,8 @@ function createWarehouseTransaction($conn, $input, $username, $company_id, $app_
     $items = [];
     foreach ($input['items'] as $item) {
         $items[] = [
-            'warehouse_lot_id'  => $item['warehouse_lot_id'],
+            'warehouse_lot_id'  => $item['warehouse_lot_id'] ?? null,
+            'new_lot'           => $item['new_lot'] ?? null,
             'product_id'        => $item['product_id'],
             'quantity'          => $item['quantity'],
             'uom_id'            => $item['uom_id'] ?? null,
@@ -134,6 +175,11 @@ function createWarehouseTransaction($conn, $input, $username, $company_id, $app_
 
     txBegin($conn);
     try {
+        foreach ($items as $index => $item) {
+            if ($item['new_lot'] === null) continue;
+            $items[$index]['warehouse_lot_id'] = createWarehouseLotInTransaction($conn, $company_id, $username, $item['product_id'], $item['new_lot']);
+        }
+
         if ($transaction_type === 'stock_out') {
             assertWarehouseLotsQcPassed($conn, $company_id, $items);
         }

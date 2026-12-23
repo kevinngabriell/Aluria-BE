@@ -685,6 +685,16 @@ try {
                 }
                 rejectSalesDelivery($conn, $sales_delivery_id, $input, $username, $company_id);
                 break;
+            case 'revision':
+                // FE-PAGE-10 (opsi b): revisi atomik dalam satu transaksi.
+                if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
+                if (!userHasPermission($conn, $app_role_id, 'sales_delivery.approve')) {
+                    jsonResponse(403, 'You do not have permission to revise sales deliverys');
+                }
+                require_once __DIR__ . '/revision.php';
+                $input = json_decode(file_get_contents('php://input'), true) ?? [];
+                reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $username, $company_id);
+                break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
                 if (!userHasPermission($conn, $app_role_id, 'sales_delivery.approve')) {

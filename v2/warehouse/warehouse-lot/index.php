@@ -11,6 +11,14 @@ function getAllWarehouseLots($conn, $company_id, $params) {
     $limit  = $paging['limit'];
     $offset = $paging['offset'];
 
+    // FE-PAGE-04: all=1 mengembalikan SEMUA lot satu produk tanpa paginasi, urut FIFO (lot_date, created_at).
+    // Dipakai alokasi stok dan penomoran "LOT n", karena posisi FIFO harus sama di setiap halaman.
+    $all_for_product = isset($params['all']) && (string)$params['all'] === '1';
+    if ($all_for_product && (!isset($params['product_id']) || trim($params['product_id']) === '')) {
+        jsonResponse(400, 'product_id is required when all=1');
+        return;
+    }
+
     $where = "wl.company_id = '$company_id' AND wl.deleted_at IS NULL";
     if (isset($params['product_id']) && trim($params['product_id']) !== '') {
         $product_id = mysqli_real_escape_string($conn, $params['product_id']);
@@ -34,12 +42,18 @@ function getAllWarehouseLots($conn, $company_id, $params) {
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = wl.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = wl.updated_by";
 
+    $order_sql = $all_for_product ? 'wl.lot_date ASC, wl.created_at ASC' : 'wl.created_at DESC';
+    $limit_sql = $all_for_product ? '' : "LIMIT $limit OFFSET $offset";
     $result       = mysqli_query($conn, "SELECT wl.*,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
-            FROM $from WHERE $where ORDER BY wl.created_at DESC LIMIT $limit OFFSET $offset");
+            FROM $from WHERE $where ORDER BY $order_sql $limit_sql");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".warehouse_lot wl WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
+    if ($all_for_product) {
+        $page  = 1;
+        $limit = max(1, $total);
+    }
 
     if ($result && mysqli_num_rows($result) > 0) {
         jsonResponse(200, 'Warehouse lots found', [

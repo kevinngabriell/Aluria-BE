@@ -21,6 +21,7 @@
 | DELETE | `/api/v2/purchase-order/{id}` | Delete a purchase order |
 | PATCH  | `/api/v2/purchase-order/{id}/approve` | Approve a purchase order |
 | PATCH  | `/api/v2/purchase-order/{id}/reject` | Reject a purchase order |
+| PUT    | `/api/v2/purchase-order/{id}/revision` | Revise a rejected purchase order atomically (header, items, status Draft) |
 | PATCH  | `/api/v2/purchase-order/{id}/revise` | Revise a rejected purchase order back to Draft |
 | GET    | `/api/v2/purchase-order/{id}/export` | Download the purchase order as a `.docx` file |
 | GET    | `/api/v2/purchase-order/{id}/items` | List items of a purchase order |
@@ -604,6 +605,72 @@ Reject a purchase order. Server-side sets `status_id` to the `Rejected` purchase
   "data": []
 }
 ```
+
+---
+
+### PUT `/api/v2/purchase-order/{id}/revision`
+
+Revise a rejected purchase order in one atomic request: update its header and items, then move it from `Rejected` back to `Draft`. Everything is written in a single database transaction. If any step fails, nothing is saved and the document stays `Rejected`.
+
+Use this instead of the separate `PUT` header → `PUT .../items/{item_id}` → `PATCH .../revise` sequence. Those calls are not atomic, and the header and item `PUT` calls are only allowed in `Draft`, so the old sequence fails for a `Rejected` document.
+
+Requires permission `purchase_order.approve`. Every active item of the document must appear in `items`, so none is left on its old values.
+
+Removed items are soft-deleted: list their IDs in `removed_item_ids` (array of strings, optional). An ID must not appear both in `items` and in `removed_item_ids`. Local and Import purchase orders use this same endpoint.
+
+#### Path parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| id | string | The purchase order ID |
+
+#### Request body (`application/json`)
+
+Header fields are optional. Only the fields you send are changed and validated.
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| po_date | string | No | `YYYY-MM-DD`. If sent, must be a valid date |
+| eta_date | string | No | `YYYY-MM-DD`. Empty string clears it |
+| supplier_id, shipment_period_id, payment_method_id, term_id, origin_id, currency_id | string | No | Must not be empty if sent. `supplier_id` must belong to this company |
+| shipping_marks, remarks | string | No | Empty string clears the value |
+| notes | string | No | Optional note recorded on the audit log entry |
+| items | array | Yes | Non-empty list of items to update |
+
+Each entry of `items`:
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| id | string | Yes | Item ID. Unique within the request, must belong to this document |
+| quantity | string or number | Yes | Must be greater than 0 |
+| unit_price | string or number | Yes | Must be 0 or greater |
+| product_name | string | No | Must not be empty if sent |
+
+#### Response `200 OK`
+
+```json
+{
+  "status_code": 200,
+  "status_message": "Purchase order revised successfully",
+  "data": []
+}
+```
+
+#### Response `400 Bad Request`
+
+Returned before any write for invalid input (for example a bad date, an empty required value, a quantity that is not greater than 0, or a duplicate item `id`). Also returned inside the transaction when an active item is missing from `items`, so nothing is saved.
+
+#### Response `404 Not Found`
+
+The purchase order or one of its items was not found. Nothing is saved.
+
+#### Response `409 Conflict`
+
+The current status is not `Rejected`. Nothing is saved.
+
+#### Response `500 Internal Server Error`
+
+Unexpected database error, or the `Draft` status is not configured. Nothing is saved.
 
 ---
 

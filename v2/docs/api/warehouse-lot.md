@@ -33,6 +33,7 @@ List all warehouse lots belonging to the authenticated company.
 | qc_status | string | No | — | Filter by `qc_status` (`pending`, `passed`, `hold`) |
 | source_module | string | No | — | Filter by `source_module` (e.g. `purchase_receive`) |
 | source_document_id | string | No | — | Filter by `source_document_id` — e.g. combined with `source_module=purchase_receive`, lists the exact LOTs a given Purchase Receive opened on approval |
+| all | string | No | — | `1` = semua lot satu `product_id` tanpa paginasi, urut FIFO (`lot_date`, `created_at`). Wajib menyertakan `product_id`. Dipakai alokasi stok dan penomoran "LOT n" supaya posisi FIFO sama di setiap halaman (FE-PAGE-04) |
 
 #### Response `200 OK`
 

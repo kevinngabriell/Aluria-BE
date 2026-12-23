@@ -9,6 +9,7 @@ require_once __DIR__ . '/../../helpers/document_state.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/word_export.php';
 require_once __DIR__ . '/../../helpers/document_number.php';
+require_once __DIR__ . '/../../helpers/ppn.php'; // FE-PAGE-02: vat/total pembelian dihitung server
 
 use PhpOffice\PhpWord\TemplateProcessor;
 
@@ -283,8 +284,10 @@ function createPurchaseOrder($conn, $input, $username, $company_id) {
             $quantity       = sqlPositiveDecimal($item['quantity'], 'quantity');
             $packaging_size = sqlDecimal($item['packaging_size'], 'packaging_size');
             $unit_price     = sqlDecimal($item['unit_price'], 'unit_price', false);
-            $vat            = isset($item['vat']) && $item['vat'] !== '' ? sqlDecimal($item['vat'], 'vat') : '0';
-            $total          = isset($item['total']) && $item['total'] !== '' ? sqlDecimal($item['total'], 'total') : bcadd(roundMoneyHalfUp(bcmul($quantity, $unit_price, 6), 2), $vat, 2);
+            // FE-PAGE-02: vat/total dihitung server dari ppn_type PO. Nilai vat/total dari client diabaikan.
+            $line_amounts = purchaseLineAmounts($conn, $input['ppn_type_id'] ?? null, $quantity, $unit_price);
+            $vat          = $line_amounts['vat'];
+            $total        = $line_amounts['total'];
 
             // product_id is optional; when provided it was already validated against
             // this company's product master above, and the item's product_name is
@@ -860,6 +863,16 @@ try {
                     jsonResponse(403, 'You do not have permission to reject purchase orders');
                 }
                 rejectPurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id);
+                break;
+            case 'revision':
+                // FE-PAGE-10 (opsi b): revisi atomik header + item + status dalam satu transaksi.
+                if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_order.approve')) {
+                    jsonResponse(403, 'You do not have permission to revise purchase orders');
+                }
+                require_once __DIR__ . '/revision.php';
+                $input = json_decode(file_get_contents('php://input'), true) ?? [];
+                revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $username, $company_id);
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }

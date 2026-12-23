@@ -159,15 +159,22 @@ function searchProducts($conn, $company_id, $search, $limit) {
 }
 
 function searchFinanceTransactions($conn, $company_id, $search, $limit) {
-    $result = mysqli_query($conn, "SELECT ft.id, ft.voucher_number, ft.payee
+    // category_name tells the FE whether this is a Penerimaan or a Pembayaran (FE-CORE-15).
+    $result = mysqli_query($conn, "SELECT ft.id, ft.voucher_number, ft.payee, fc.category_name
             FROM " . APP_SCHEMA . ".finance_transaction ft
+            LEFT JOIN " . APP_SCHEMA . ".finance_category fc ON fc.id = ft.finance_category_id
             WHERE ft.company_id = '$company_id' AND ft.deleted_at IS NULL
               AND (ft.voucher_number LIKE '$search%' OR ft.payee LIKE '%$search%')
             ORDER BY ft.created_at DESC LIMIT $limit");
 
     $items = [];
     while ($row = mysqli_fetch_assoc($result)) {
-        $items[] = ['id' => $row['id'], 'title' => $row['voucher_number'], 'subtitle' => $row['payee']];
+        $items[] = [
+            'id' => $row['id'],
+            'title' => $row['voucher_number'],
+            'subtitle' => $row['payee'],
+            'category_name' => $row['category_name'],
+        ];
     }
     return $items;
 }
@@ -195,7 +202,7 @@ function searchFinancePayments($conn, $company_id, $search, $limit) {
 // BE-SRC-01: setiap grup hanya tampil untuk pengguna yang punya key view modulnya
 // (migrasi v80: <modul>.view). Master memakai master.<entitas>.view (migrasi v69).
 const SEARCH_GROUP_PERMISSIONS = [
-    'sales-order'         => ['sales_order.view'],
+    'sales-order'         => ['sales.so.view'],
     'sales-invoice'       => ['sales_invoice.view'],
     'sales-delivery'      => ['sales_delivery.view'],
     'sales-sppb'          => ['sales_sppb.view'],
