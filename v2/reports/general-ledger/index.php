@@ -115,7 +115,8 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
 
     $offset = $paging['offset'];
 
-    $where = "account_code_id = '$account_code_id' AND transaction_date BETWEEN '$date_from' AND '$date_to'";
+    // Zero-amount lines do not move the balance; leave them out so the ledger and its pager count only real movements.
+    $where = "account_code_id = '$account_code_id' AND amount <> 0 AND transaction_date BETWEEN '$date_from' AND '$date_to'";
 
     $result = mysqli_query($conn, "SELECT id, transaction_date, reference_number, memo, source, amount AS account_amount
         FROM $combined
@@ -259,7 +260,7 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
 
     $result = mysqli_query($conn, "SELECT transaction_date, reference_number, memo, source, amount AS account_amount
         FROM $combined
-        WHERE account_code_id = '$account_code_id' AND transaction_date BETWEEN '$date_from' AND '$date_to'
+        WHERE account_code_id = '$account_code_id' AND amount <> 0 AND transaction_date BETWEEN '$date_from' AND '$date_to'
         ORDER BY transaction_date ASC, created_at ASC");
     $transactions = mysqli_fetch_all($result, MYSQLI_ASSOC);
 
