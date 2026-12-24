@@ -7,6 +7,18 @@ Intended audience: frontend developers.
 
 ---
 
+## [2026-12-24 WIB] — Laporan laba rugi: HPP, laba kotor, dan subtotal
+
+### Added
+- `GET /profit-loss` sekarang mengembalikan `sections` (per kelompok: `pendapatan_usaha`, `hpp`, `beban_usaha`, `pendapatan_lain`, `beban_lain`, `beban_pajak`), `summary` (penjualan bersih, HPP, laba kotor, margin %, laba usaha, laba sebelum pajak, laba bersih), `hpp_method` (`manual` / `average` / `fifo`), dan `hpp_is_purchase_based` (`true` saat metode manual).
+- Kolom `account_code.report_group` (migrasi `v83_account_report_group.md`, **belum diterapkan** ke `aluria_dev` / `aluria`). Sebelum migrasi ini dijalankan, endpoint laba rugi dan ekspornya gagal.
+
+### Changed
+- Field lama tetap ada: `revenue`, `expense`, `net_profit` dengan arti yang sama. Laba bersih tetap `revenue - expense`, jadi neraca tidak berubah.
+- Ekspor `.xlsx` laba rugi mengikuti kelompok yang sama dan menulis Penjualan Bersih, Laba Kotor, Laba Usaha, serta Laba Sebelum Pajak.
+
+---
+
 ## [2026-10-21 WIB] — Stock report (weekly / monthly / yearly); employee directory
 
 ### Added

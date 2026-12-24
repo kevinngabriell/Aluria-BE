@@ -11,21 +11,108 @@ use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 
+// ── Struktur laporan laba rugi ────────────────────────────────────────────────
+// Setiap akun revenue/expense masuk tepat satu kelompok (account_code.report_group, migrasi v83):
+//   pendapatan_usaha : penjualan bersih (retur/potongan ikut di sini sebagai saldo negatif)
+//   hpp              : harga pokok penjualan
+//   beban_usaha      : beban operasional
+//   pendapatan_lain  : pendapatan di luar usaha (bunga, selisih kurs, dst.)
+//   beban_lain       : beban di luar usaha (bunga, selisih kurs, dst.)
+//   beban_pajak      : beban pajak penghasilan
+// Kelompok yang tidak cocok dengan tipe akun (atau NULL) jatuh ke default, jadi total revenue dan expense
+// tetap sama dengan sebelumnya, dan laba bersih tetap = revenue - expense.
+const PL_REVENUE_GROUPS = ['pendapatan_usaha', 'pendapatan_lain'];
+const PL_EXPENSE_GROUPS = ['hpp', 'beban_usaha', 'beban_lain', 'beban_pajak'];
+const PL_SECTION_ORDER  = ['pendapatan_usaha', 'hpp', 'beban_usaha', 'pendapatan_lain', 'beban_lain', 'beban_pajak'];
+const PL_SECTION_TITLES = [
+    'pendapatan_usaha' => 'PENDAPATAN USAHA',
+    'hpp'              => 'HARGA POKOK PENJUALAN (HPP)',
+    'beban_usaha'      => 'BEBAN USAHA',
+    'pendapatan_lain'  => 'PENDAPATAN LAIN-LAIN',
+    'beban_lain'       => 'BEBAN LAIN-LAIN',
+    'beban_pajak'      => 'BEBAN PAJAK PENGHASILAN',
+];
+
+function profitLossGroupFor(string $account_type, ?string $report_group): string {
+    $allowed = $account_type === 'revenue' ? PL_REVENUE_GROUPS : PL_EXPENSE_GROUPS;
+    if ($report_group !== null && in_array($report_group, $allowed, true)) {
+        return $report_group;
+    }
+    return $account_type === 'revenue' ? 'pendapatan_usaha' : 'beban_usaha';
+}
+
 function fetchAccountBreakdown($conn, $company_id, $account_type, $date_from, $date_to) {
     $result = mysqli_query($conn, "SELECT ac.id AS account_code_id, ac.account_code, ac.account_code_name,
-            COALESCE(SUM(combined.amount), 0) AS total
+            ac.report_group, COALESCE(SUM(combined.amount), 0) AS total
         FROM " . APP_SCHEMA . ".account_code ac
         LEFT JOIN " . postedLedgerSubquery($company_id, $date_from, $date_to) . " combined ON combined.account_code_id = ac.id
         WHERE ac.company_id = '$company_id' AND ac.account_type = '$account_type'
-        GROUP BY ac.id, ac.account_code, ac.account_code_name, ac.deleted_at
+        GROUP BY ac.id, ac.account_code, ac.account_code_name, ac.report_group, ac.deleted_at
         HAVING total != 0
         ORDER BY ac.account_code ASC");
     // BE-MST-02: akun yang sudah dihapus tetap dihitung kalau punya saldo periode ini, supaya laba rugi
     // sama dengan laba berjalan di neraca. Tanpa LIMIT, supaya akun tidak terpotong diam-diam (sama seperti BE-RPT-02).
 
     $rows = mysqli_fetch_all($result, MYSQLI_ASSOC);
-    foreach ($rows as &$row) $row['total'] = bcadd($row['total'], '0', 2);
+    foreach ($rows as &$row) {
+        $row['total']        = bcadd($row['total'], '0', 2);
+        $row['account_type'] = $account_type;
+    }
+    unset($row);
     return $rows;
+}
+
+// Metode HPP perusahaan (sales_company_setting.landed_cost_method). Default 'manual' kalau belum diatur.
+function fetchLandedCostMethod($conn, $company_id): string {
+    $result = mysqli_query($conn, "SELECT landed_cost_method FROM " . APP_SCHEMA . ".sales_company_setting
+        WHERE company_id = '$company_id' LIMIT 1");
+    $row    = $result ? mysqli_fetch_assoc($result) : null;
+    $method = (string)($row['landed_cost_method'] ?? 'manual');
+    return in_array($method, ['manual', 'average', 'fifo'], true) ? $method : 'manual';
+}
+
+// Menyusun laporan per kelompok dan ringkasan laba kotor → laba bersih.
+// Semua angka string bcmath (2 desimal), sama seperti perhitungan lain di modul ini.
+function buildProfitLossStatement(array $rows): array {
+    $sections = [];
+    foreach (PL_SECTION_ORDER as $key) {
+        $sections[$key] = ['key' => $key, 'title' => PL_SECTION_TITLES[$key], 'total' => '0.00', 'by_account' => []];
+    }
+    foreach ($rows as $row) {
+        $key = profitLossGroupFor($row['account_type'], $row['report_group'] ?? null);
+        $sections[$key]['by_account'][] = $row;
+        $sections[$key]['total'] = bcadd($sections[$key]['total'], $row['total'], 2);
+    }
+
+    $penjualan       = $sections['pendapatan_usaha']['total'];
+    $hpp             = $sections['hpp']['total'];
+    $beban_usaha     = $sections['beban_usaha']['total'];
+    $pendapatan_lain = $sections['pendapatan_lain']['total'];
+    $beban_lain      = $sections['beban_lain']['total'];
+    $beban_pajak     = $sections['beban_pajak']['total'];
+
+    $laba_kotor            = bcsub($penjualan, $hpp, 2);
+    $laba_usaha            = bcsub($laba_kotor, $beban_usaha, 2);
+    $laba_sebelum_pajak    = bcsub(bcadd($laba_usaha, $pendapatan_lain, 2), $beban_lain, 2);
+    $laba_bersih           = bcsub($laba_sebelum_pajak, $beban_pajak, 2);
+    $margin_persen         = bccomp($penjualan, '0', 2) > 0 ? round((float)bcdiv($laba_kotor, $penjualan, 8) * 100, 2) : 0;
+
+    return [
+        'sections' => array_values($sections),
+        'summary'  => [
+            'penjualan_bersih'     => $penjualan,
+            'hpp'                  => $hpp,
+            'laba_kotor'           => $laba_kotor,
+            'margin_persen'        => $margin_persen,
+            'beban_usaha'          => $beban_usaha,
+            'laba_usaha'           => $laba_usaha,
+            'pendapatan_lain'      => $pendapatan_lain,
+            'beban_lain'           => $beban_lain,
+            'laba_sebelum_pajak'   => $laba_sebelum_pajak,
+            'beban_pajak'          => $beban_pajak,
+            'laba_bersih'          => $laba_bersih,
+        ],
+    ];
 }
 
 function getProfitLossReport($conn, $company_id, $params) {
@@ -41,12 +128,20 @@ function getProfitLossReport($conn, $company_id, $params) {
     $expense_total = '0.00';
     foreach ($expense_by_account as $account) $expense_total = bcadd($expense_total, $account['total'], 2);
 
+    $statement = buildProfitLossStatement(array_merge($revenue_by_account, $expense_by_account));
+    $hpp_method = fetchLandedCostMethod($conn, $company_id);
+
     jsonResponse(200, 'Profit and loss report found', [
         'date_from'  => $date_from,
         'date_to'    => $date_to,
         'revenue'    => ['total' => $revenue_total, 'by_account' => $revenue_by_account],
         'expense'    => ['total' => $expense_total, 'by_account' => $expense_by_account],
         'net_profit' => bcsub($revenue_total, $expense_total, 2),
+        'sections'   => $statement['sections'],
+        'summary'    => $statement['summary'],
+        'hpp_method' => $hpp_method,
+        // Dengan metode manual, pembelian langsung dianggap HPP. Persediaan awal dan akhir tidak dihitung.
+        'hpp_is_purchase_based' => $hpp_method === 'manual',
     ]);
 }
 
@@ -78,6 +173,15 @@ function writeAccountBreakdownSection($sheet, $row, $title, $accounts, $total) {
     return $row;
 }
 
+function writeSummaryLine($sheet, $row, $label, $value, $bold = false) {
+    $sheet->setCellValue("B$row", $label);
+    setNumericCell($sheet, "C$row", $value, 2);
+    $style = $sheet->getStyle("B$row:C$row");
+    $style->getFont()->setBold($bold);
+    $style->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
+    return $row + 1;
+}
+
 function exportProfitLossReport($conn, $company_id, $params) {
     // Export returns binary .xlsx content — bypasses jsonResponse()
     [$date_from, $date_to] = resolveReportDateRange($params);
@@ -87,12 +191,8 @@ function exportProfitLossReport($conn, $company_id, $params) {
 
     $revenue_by_account = fetchAccountBreakdown($conn, $company_id, 'revenue', $date_from, $date_to);
     $expense_by_account = fetchAccountBreakdown($conn, $company_id, 'expense', $date_from, $date_to);
-
-    $revenue_total = '0.00';
-    foreach ($revenue_by_account as $account) $revenue_total = bcadd($revenue_total, $account['total'], 2);
-    $expense_total = '0.00';
-    foreach ($expense_by_account as $account) $expense_total = bcadd($expense_total, $account['total'], 2);
-    $net_profit    = bcsub($revenue_total, $expense_total, 2);
+    $statement          = buildProfitLossStatement(array_merge($revenue_by_account, $expense_by_account));
+    $s                  = $statement['summary'];
 
     $spreadsheet = new Spreadsheet();
     $sheet       = $spreadsheet->getActiveSheet();
@@ -105,13 +205,25 @@ function exportProfitLossReport($conn, $company_id, $params) {
     $sheet->mergeCells('A2:C2');
 
     $row = 4;
-    $row = writeAccountBreakdownSection($sheet, $row, 'PENDAPATAN', $revenue_by_account, $revenue_total);
-    $row++;
-    $row = writeAccountBreakdownSection($sheet, $row, 'BEBAN', $expense_by_account, $expense_total);
-    $row++;
+    foreach ($statement['sections'] as $section) {
+        $row = writeAccountBreakdownSection($sheet, $row, $section['title'], $section['by_account'], $section['total']);
+        $row++;
+        // Ringkasan ditulis setelah HPP (laba kotor) dan setelah beban usaha (laba usaha).
+        if ($section['key'] === 'hpp') {
+            $row = writeSummaryLine($sheet, $row, 'PENJUALAN BERSIH', $s['penjualan_bersih'], true);
+            $row = writeSummaryLine($sheet, $row, 'LABA KOTOR', $s['laba_kotor'], true);
+            $row++;
+        }
+        if ($section['key'] === 'beban_usaha') {
+            $row = writeSummaryLine($sheet, $row, 'LABA USAHA', $s['laba_usaha'], true);
+            $row++;
+        }
+    }
 
+    $row = writeSummaryLine($sheet, $row, 'LABA SEBELUM PAJAK', $s['laba_sebelum_pajak'], true);
+    $row++;
     $sheet->setCellValue("B$row", 'LABA/RUGI BERSIH');
-    setNumericCell($sheet, "C$row", $net_profit, 2);
+    setNumericCell($sheet, "C$row", $s['laba_bersih'], 2);
     $sheet->getStyle("B$row:C$row")->getFont()->setBold(true);
     $sheet->getStyle("B$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 

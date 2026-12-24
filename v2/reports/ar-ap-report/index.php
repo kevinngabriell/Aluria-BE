@@ -15,6 +15,16 @@ use PhpOffice\PhpSpreadsheet\Style\Border;
 
 const AR_AP_BUCKETS = ['current', '30', '60', '90', '90+'];
 
+// Urutan dan key label untuk dropdown/filter di FE. 'all' = tanpa filter bucket (value kosong).
+const AR_AP_BUCKET_OPTIONS = [
+    ['value' => '',        'key' => 'all'],
+    ['value' => 'current', 'key' => 'current'],
+    ['value' => '30',      'key' => 'b30'],
+    ['value' => '60',      'key' => 'b60'],
+    ['value' => '90',      'key' => 'b90'],
+    ['value' => '90+',     'key' => 'b90plus'],
+];
+
 function agingBucket($days) {
     if ($days <= 0)  return 'current';
     if ($days <= 30) return '30';
@@ -31,7 +41,7 @@ function agingBucket($days) {
 //  - AR: sisa tagihan valas × kurs sales invoice (v77), sama dengan piutang yang diakui di jurnal.
 // Umur (days_overdue) dihitung di sini, bukan di PHP, supaya bucket bisa dipakai di WHERE.
 function arApSourceSql(string $as_of): string {
-    $ar = "SELECT 'ar' AS type, fp.invoice_number, c.customer_name AS partner_name, c.id AS partner_id, si.invoice_date,
+    $ar = "SELECT 'ar' AS type, fp.invoice_number, c.customer_name AS partner_name, c.id AS partner_id, si.invoice_date, si.id AS document_id,
             " . fxSqlReceivableOutstandingIdr() . " AS outstanding,
             " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, " . fxSqlSalesKursForInvoice() . " AS kurs,
             COALESCE(cur_ar.currency_code, 'IDR') AS currency_code,
@@ -42,10 +52,10 @@ function arApSourceSql(string $as_of): string {
         LEFT JOIN " . APP_SCHEMA . ".currency cur_ar ON cur_ar.id = si.currency_id
         WHERE fp.company_id = ? AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
           AND (si.invoice_date IS NULL OR si.invoice_date <= '$as_of') AND (fp.payment_date IS NULL OR fp.payment_date <= '$as_of')
-        GROUP BY fp.company_id, fp.invoice_number, c.customer_name, c.id, si.invoice_date, c.customer_top_days, si.due_date, cur_ar.currency_code
+        GROUP BY fp.company_id, fp.invoice_number, c.customer_name, c.id, si.id, si.invoice_date, c.customer_top_days, si.due_date, cur_ar.currency_code
         HAVING outstanding > 0";
 
-    $ap = "SELECT 'ap' AS type, fp.invoice_number, s.supplier_name AS partner_name, s.id AS partner_id, pi.invoice_date,
+    $ap = "SELECT 'ap' AS type, fp.invoice_number, s.supplier_name AS partner_name, s.id AS partner_id, pi.invoice_date, pi.id AS document_id,
             " . fxSqlPayableOutstandingIdr() . " AS outstanding,
             " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, " . fxSqlPurchaseKursForInvoice() . " AS kurs,
             COALESCE(cur_ap.currency_code, 'IDR') AS currency_code,
@@ -58,7 +68,7 @@ function arApSourceSql(string $as_of): string {
         LEFT JOIN " . APP_SCHEMA . ".currency cur_ap ON cur_ap.id = po_ap.currency_id
         WHERE fp.company_id = ? AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
           AND (pi.invoice_date IS NULL OR pi.invoice_date <= '$as_of') AND (fp.payment_date IS NULL OR fp.payment_date <= '$as_of')
-        GROUP BY fp.company_id, fp.invoice_number, s.supplier_name, s.id, pi.invoice_date, pt.days, pi.due_date, cur_ap.currency_code
+        GROUP BY fp.company_id, fp.invoice_number, s.supplier_name, s.id, pi.id, pi.invoice_date, pt.days, pi.due_date, cur_ap.currency_code
         HAVING outstanding > 0";
 
     // Derived table `t` dibungkus lagi supaya kolom bucket bisa dipakai di WHERE luar.
@@ -284,6 +294,8 @@ try {
 
     if (route_action() === 'export') {
         exportArApReport($conn, $company_id, $_GET);
+    } elseif (route_action() === 'buckets') {
+        jsonResponse(200, 'AR/AP aging buckets found', AR_AP_BUCKET_OPTIONS);
     } else {
         getArApReport($conn, $company_id, $_GET);
     }
