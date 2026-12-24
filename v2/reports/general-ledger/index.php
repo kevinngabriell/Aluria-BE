@@ -29,6 +29,14 @@ function glOpeningCondition(string $account_type_expr, string $date_column, stri
     return "$date_column < '$date_from' AND ($account_type_expr NOT IN ('revenue', 'expense') OR $date_column >= '$nominal_from')";
 }
 
+// Sama dengan cleanMemo() di FE: buang UUID internal dari memo jurnal dan rapikan token tipe dokumen.
+// Memo jurnal otomatis berbentuk "Pengakuan piutang - sales_invoice <uuid>".
+function glCleanMemo(?string $memo): string {
+    $memo = preg_replace('/\s*\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i', '', (string)$memo);
+    $memo = preg_replace('/\b(sales|purchase)_invoice\b/', '$1 invoice', $memo);
+    return trim(preg_replace('/\s{2,}/', ' ', $memo));
+}
+
 function getAllGeneralLedgerAccounts($conn, $company_id, $params) {
     $paging = resolveListPaging($params);
     $page   = $paging['page'];
@@ -90,15 +98,17 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
 
     $combined = "(
             SELECT ftd.id, ftd.account_code_id, ftd.amount, ft.transaction_date, ft.created_at,
-                   ft.voucher_number AS reference_number, ft.memo, 'cash_transaction' AS source
+                   ft.voucher_number AS reference_number, NULL AS document_number, ft.memo, 'cash_transaction' AS source, NULL AS source_module, NULL AS source_document_id
             FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
             JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
             WHERE ftd.deleted_at IS NULL AND ft.company_id = '$company_id'
             UNION ALL
             SELECT gjd.id, gjd.account_code_id, gjd.amount, gj.transaction_date, gj.created_at,
-                   gj.journal_number AS reference_number, gj.memo, 'general_journal' AS source
+                   gj.journal_number AS reference_number, COALESCE(si.invoice_display_number, pi.invoice_display_number) AS document_number, gj.memo, 'general_journal' AS source, gj.source_module, gj.source_document_id
             FROM " . APP_SCHEMA . ".general_journal_detail gjd
             JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
+            LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON gj.source_module = 'sales_invoice' AND si.id = gj.source_document_id
+            LEFT JOIN " . APP_SCHEMA . ".purchase_invoice pi ON gj.source_module = 'purchase_invoice' AND pi.id = gj.source_document_id
             WHERE gjd.deleted_at IS NULL AND gj.company_id = '$company_id'
         ) combined";
 
@@ -118,7 +128,7 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
     // Zero-amount lines do not move the balance; leave them out so the ledger and its pager count only real movements.
     $where = "account_code_id = '$account_code_id' AND amount <> 0 AND transaction_date BETWEEN '$date_from' AND '$date_to'";
 
-    $result = mysqli_query($conn, "SELECT id, transaction_date, reference_number, memo, source, amount AS account_amount
+    $result = mysqli_query($conn, "SELECT id, transaction_date, reference_number, document_number, memo, source, source_module, source_document_id, amount AS account_amount
         FROM $combined
         WHERE $where
         ORDER BY transaction_date ASC, created_at ASC LIMIT $limit OFFSET $offset");
@@ -241,15 +251,17 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
 
     $combined = "(
             SELECT ftd.account_code_id, ftd.amount, ft.transaction_date, ft.created_at,
-                   ft.voucher_number AS reference_number, ft.memo, 'Transaksi Kas/Bank' AS source
+                   ft.voucher_number AS reference_number, NULL AS document_number, ft.memo, 'Transaksi Kas/Bank' AS source
             FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
             JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
             WHERE ftd.deleted_at IS NULL AND ft.company_id = '$company_id'
             UNION ALL
             SELECT gjd.account_code_id, gjd.amount, gj.transaction_date, gj.created_at,
-                   gj.journal_number AS reference_number, gj.memo, 'Jurnal Umum' AS source
+                   gj.journal_number AS reference_number, COALESCE(si.invoice_display_number, pi.invoice_display_number) AS document_number, gj.memo, 'Jurnal Umum' AS source
             FROM " . APP_SCHEMA . ".general_journal_detail gjd
             JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
+            LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON gj.source_module = 'sales_invoice' AND si.id = gj.source_document_id
+            LEFT JOIN " . APP_SCHEMA . ".purchase_invoice pi ON gj.source_module = 'purchase_invoice' AND pi.id = gj.source_document_id
             WHERE gjd.deleted_at IS NULL AND gj.company_id = '$company_id'
         ) combined";
 
@@ -258,7 +270,7 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
         WHERE account_code_id = '$account_code_id' AND " . glOpeningCondition("'" . $account['account_type'] . "'", 'transaction_date', $date_from) . "");
     $opening_balance = bcadd(mysqli_fetch_assoc($opening_result)['opening_balance'], '0', 2);
 
-    $result = mysqli_query($conn, "SELECT transaction_date, reference_number, memo, source, amount AS account_amount
+    $result = mysqli_query($conn, "SELECT transaction_date, reference_number, document_number, memo, source, amount AS account_amount
         FROM $combined
         WHERE account_code_id = '$account_code_id' AND amount <> 0 AND transaction_date BETWEEN '$date_from' AND '$date_to'
         ORDER BY transaction_date ASC, created_at ASC");
@@ -269,24 +281,24 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
 
     $sheet->setCellValue('A1', 'BUKU BESAR');
     $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
-    $sheet->mergeCells('A1:F1');
+    $sheet->mergeCells('A1:G1');
 
     $sheet->setCellValue('A2', $account['account_code'] . ' - ' . $account['account_code_name']);
-    $sheet->mergeCells('A2:F2');
+    $sheet->mergeCells('A2:G2');
     $sheet->setCellValue('A3', 'Periode: ' . formatIndonesianDate($date_from) . ' - ' . formatIndonesianDate($date_to));
-    $sheet->mergeCells('A3:F3');
+    $sheet->mergeCells('A3:G3');
 
-    $headers = ['No', 'Tanggal', 'No Referensi', 'Memo', 'Sumber', 'Jumlah'];
+    $headers = ['No', 'Tanggal', 'No Referensi', 'No Dokumen', 'Memo', 'Sumber', 'Jumlah'];
     $sheet->fromArray($headers, null, 'A5');
-    $sheet->getStyle('A5:F5')->getFont()->setBold(true);
-    $sheet->getStyle('A5:F5')->getAlignment()->setHorizontal(Alignment::HORIZONTAL_CENTER);
-    $sheet->getStyle('A5:F5')->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
+    $sheet->getStyle('A5:G5')->getFont()->setBold(true);
+    $sheet->getStyle('A5:G5')->getAlignment()->setHorizontal(Alignment::HORIZONTAL_CENTER);
+    $sheet->getStyle('A5:G5')->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
     $row = 6;
-    $sheet->setCellValue("E$row", 'Saldo Awal');
-    setNumericCell($sheet, "F$row", $opening_balance, 2);
-    $sheet->getStyle("E$row:F$row")->getFont()->setBold(true);
-    $sheet->getStyle("A$row:F$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
+    $sheet->setCellValue("F$row", 'Saldo Awal');
+    setNumericCell($sheet, "G$row", $opening_balance, 2);
+    $sheet->getStyle("F$row:G$row")->getFont()->setBold(true);
+    $sheet->getStyle("A$row:G$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     $row++;
 
     $no              = 1;
@@ -298,21 +310,22 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
         $sheet->setCellValue("A$row", $no);
         $sheet->setCellValue("B$row", $item['transaction_date']);
         $sheet->setCellValue("C$row", $item['reference_number'] ?? '-');
-        $sheet->setCellValue("D$row", $item['memo'] ?? '-');
-        $sheet->setCellValue("E$row", $item['source']);
-        setNumericCell($sheet, "F$row", $account_amount, 2);
-        $sheet->getStyle("A$row:F$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
+        $sheet->setCellValue("D$row", $item['document_number'] ?? '-');
+        $sheet->setCellValue("E$row", glCleanMemo($item['memo']) ?: '-');
+        $sheet->setCellValue("F$row", $item['source']);
+        setNumericCell($sheet, "G$row", $account_amount, 2);
+        $sheet->getStyle("A$row:G$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
         $row++;
         $no++;
     }
 
-    $sheet->setCellValue("E$row", 'Saldo Akhir');
-    setNumericCell($sheet, "F$row", $running_balance, 2);
-    $sheet->getStyle("E$row:F$row")->getFont()->setBold(true);
-    $sheet->getStyle("A$row:F$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
+    $sheet->setCellValue("F$row", 'Saldo Akhir');
+    setNumericCell($sheet, "G$row", $running_balance, 2);
+    $sheet->getStyle("F$row:G$row")->getFont()->setBold(true);
+    $sheet->getStyle("A$row:G$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
 
-    foreach (range('A', 'F') as $col) {
+    foreach (range('A', 'G') as $col) {
         $sheet->getColumnDimension($col)->setAutoSize(true);
     }
 

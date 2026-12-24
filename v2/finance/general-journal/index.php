@@ -16,6 +16,15 @@ require_once __DIR__ . '/../../helpers/manual_journal_rules.php';
 //   PATCH /general-journal/requests/{id}/approve       -> approve & posting (general_journal.approve_manual)
 //   PATCH /general-journal/requests/{id}/reject        -> tolak, wajib reason (general_journal.approve_manual)
 
+// Nomor faktur yang bisa dibaca (invoice_display_number) dari dokumen sumber jurnal.
+// Dibaca langsung dari tabel faktur, jadi jurnal lama yang memo-nya masih berisi UUID tetap tercocokkan.
+function sourceDisplayNumberSql(): string {
+    return "CASE gj.source_module
+        WHEN 'sales_invoice' THEN (SELECT si.invoice_display_number FROM " . APP_SCHEMA . ".sales_invoice si WHERE si.id = gj.source_document_id LIMIT 1)
+        WHEN 'purchase_invoice' THEN (SELECT pi.invoice_display_number FROM " . APP_SCHEMA . ".purchase_invoice pi WHERE pi.id = gj.source_document_id LIMIT 1)
+        ELSE NULL END AS source_display_number";
+}
+
 function getAllGeneralJournalEntries($conn, $company_id, $params) {
     $paging = resolveListPaging($params);
     $page   = $paging['page'];
@@ -35,7 +44,7 @@ function getAllGeneralJournalEntries($conn, $company_id, $params) {
     $from = APP_SCHEMA . ".general_journal gj
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = gj.created_by";
 
-    $result       = mysqli_query($conn, "SELECT gj.*, CONCAT(cu.first_name, ' ', cu.last_name) AS created_by
+    $result       = mysqli_query($conn, "SELECT gj.*, " . sourceDisplayNumberSql() .  ", CONCAT(cu.first_name, ' ', cu.last_name) AS created_by
             FROM $from WHERE $where ORDER BY gj.transaction_date DESC, gj.created_at DESC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".general_journal gj WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -68,7 +77,7 @@ function getDetailGeneralJournalEntry($conn, $general_journal_id, $company_id) {
 
     $from   = APP_SCHEMA . ".general_journal gj
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = gj.created_by";
-    $result = mysqli_query($conn, "SELECT gj.*, CONCAT(cu.first_name, ' ', cu.last_name) AS created_by
+    $result = mysqli_query($conn, "SELECT gj.*, " . sourceDisplayNumberSql() .  ", CONCAT(cu.first_name, ' ', cu.last_name) AS created_by
             FROM $from WHERE gj.id = '$general_journal_id' AND gj.company_id = '$company_id' AND gj.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'General journal entry not found');
