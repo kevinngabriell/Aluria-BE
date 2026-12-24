@@ -44,7 +44,7 @@ function arApSourceSql(string $as_of): string {
     $ar = "SELECT 'ar' AS type, fp.invoice_number, c.customer_name AS partner_name, c.id AS partner_id, si.invoice_date, si.id AS document_id,
             " . fxSqlReceivableOutstandingIdr() . " AS outstanding,
             " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, " . fxSqlSalesKursForInvoice() . " AS kurs,
-            COALESCE(cur_ar.currency_code, 'IDR') AS currency_code,
+            COALESCE(cur_ar.currency_name, 'IDR') AS currency_code,
             COALESCE(DATEDIFF('$as_of', " . sqlArDueDate() . "), 0) AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
@@ -52,13 +52,13 @@ function arApSourceSql(string $as_of): string {
         LEFT JOIN " . APP_SCHEMA . ".currency cur_ar ON cur_ar.id = si.currency_id
         WHERE fp.company_id = ? AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
           AND (si.invoice_date IS NULL OR si.invoice_date <= '$as_of') AND (fp.payment_date IS NULL OR fp.payment_date <= '$as_of')
-        GROUP BY fp.company_id, fp.invoice_number, c.customer_name, c.id, si.id, si.invoice_date, c.customer_top_days, si.due_date, cur_ar.currency_code
+        GROUP BY fp.company_id, fp.invoice_number, c.customer_name, c.id, si.id, si.invoice_date, c.customer_top_days, si.due_date, cur_ar.currency_name
         HAVING outstanding > 0";
 
     $ap = "SELECT 'ap' AS type, fp.invoice_number, s.supplier_name AS partner_name, s.id AS partner_id, pi.invoice_date, pi.id AS document_id,
             " . fxSqlPayableOutstandingIdr() . " AS outstanding,
             " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, " . fxSqlPurchaseKursForInvoice() . " AS kurs,
-            COALESCE(cur_ap.currency_code, 'IDR') AS currency_code,
+            COALESCE(cur_ap.currency_name, 'IDR') AS currency_code,
             COALESCE(DATEDIFF('$as_of', " . sqlApDueDate() . "), 0) AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
@@ -68,7 +68,7 @@ function arApSourceSql(string $as_of): string {
         LEFT JOIN " . APP_SCHEMA . ".currency cur_ap ON cur_ap.id = po_ap.currency_id
         WHERE fp.company_id = ? AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
           AND (pi.invoice_date IS NULL OR pi.invoice_date <= '$as_of') AND (fp.payment_date IS NULL OR fp.payment_date <= '$as_of')
-        GROUP BY fp.company_id, fp.invoice_number, s.supplier_name, s.id, pi.id, pi.invoice_date, pt.days, pi.due_date, cur_ap.currency_code
+        GROUP BY fp.company_id, fp.invoice_number, s.supplier_name, s.id, pi.id, pi.invoice_date, pt.days, pi.due_date, cur_ap.currency_name
         HAVING outstanding > 0";
 
     // Derived table `t` dibungkus lagi supaya kolom bucket bisa dipakai di WHERE luar.

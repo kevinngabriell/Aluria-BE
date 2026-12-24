@@ -28,9 +28,10 @@ function calculatePurchaseInvoiceTotal($conn, $purchase_invoice_id) {
 }
 
 // BE-TRX-14: mata uang PO sumber invoice. Null = tidak diisi (diperlakukan sebagai IDR, sama seperti
-// perilaku jurnal sebelumnya).
+// perilaku jurnal sebelumnya). Mengembalikan currency_name (label ISO), bukan currency_code: kode berisi
+// id internal (IDR = '604'), jadi tidak bisa dibandingkan dengan 'IDR'.
 function getPurchaseInvoiceCurrencyCode($conn, $company_id, $purchase_invoice_id): ?string {
-    $row = dbOne($conn, "SELECT cur.currency_code
+    $row = dbOne($conn, "SELECT cur.currency_name AS currency_code
             FROM " . APP_SCHEMA . ".purchase_invoice pi
             JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id AND po.company_id = pi.company_id
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
@@ -246,7 +247,7 @@ function createPurchaseInvoice($conn, $input, $username, $company_id) {
     $term_id_sql            = isset($input['term_id']) && trim($input['term_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['term_id']) . "'" : 'NULL';
 
     // BE-TRX-14: invoice valas wajib punya kurs, supaya jurnal IDR dan saldo hutang bisa dihitung.
-    $po_currency = dbOne($conn, "SELECT cur.currency_code FROM " . APP_SCHEMA . ".purchase_order po
+    $po_currency = dbOne($conn, "SELECT cur.currency_name AS currency_code FROM " . APP_SCHEMA . ".purchase_order po
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
             WHERE po.id = ? AND po.company_id = ? LIMIT 1", [$input['purchase_order_id'], $company_id]);
     $po_currency_code = $po_currency && $po_currency['currency_code'] !== null ? strtoupper((string)$po_currency['currency_code']) : null;

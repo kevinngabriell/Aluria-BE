@@ -140,7 +140,7 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
     }
 
     // D: nilai voucher dalam mata uang rekening. Rekening valas wajib punya kurs ke IDR.
-    $bank_info = dbOne($conn, "SELECT ba.is_active, cur.currency_code FROM " . APP_SCHEMA . ".bank_account ba
+    $bank_info = dbOne($conn, "SELECT ba.is_active, cur.currency_name FROM " . APP_SCHEMA . ".bank_account ba
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
             WHERE ba.id = ? AND ba.company_id = ? AND ba.deleted_at IS NULL LIMIT 1", [(string)$input['bank_account_id'], (string)$company_id]);
     if (!$bank_info) {
@@ -152,7 +152,7 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
         jsonResponse(409, 'Rekening bank nonaktif (diarsipkan) tidak bisa dipakai untuk voucher baru');
         return;
     }
-    $exchange_rate_sql = financeTransactionRateSql($bank_info['currency_code'], $input['exchange_rate'] ?? null);
+    $exchange_rate_sql = financeTransactionRateSql($bank_info['currency_name'], $input['exchange_rate'] ?? null);
     if ($exchange_rate_sql === null) {
         jsonResponse(400, 'exchange_rate wajib diisi untuk voucher rekening valas dan harus lebih besar dari 0');
         return;
@@ -283,7 +283,7 @@ function updateFinanceTransaction($conn, $finance_transaction_id, $input, $usern
         $bank_id = isset($input['bank_account_id'])
             ? (string)$input['bank_account_id']
             : (string)($current_voucher['bank_account_id'] ?? '');
-        $bank_info = dbOne($conn, "SELECT ba.is_active, cur.currency_code FROM " . APP_SCHEMA . ".bank_account ba
+        $bank_info = dbOne($conn, "SELECT ba.is_active, cur.currency_name FROM " . APP_SCHEMA . ".bank_account ba
                 LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
                 WHERE ba.id = ? AND ba.company_id = ? AND ba.deleted_at IS NULL LIMIT 1", [$bank_id, (string)$company_id]);
         if (!$bank_info) {
@@ -296,7 +296,7 @@ function updateFinanceTransaction($conn, $finance_transaction_id, $input, $usern
         }
         if (isset($input['exchange_rate']) || isset($input['bank_account_id'])) {
             $rate_input = $input['exchange_rate'] ?? null;
-            $rate_sql = financeTransactionRateSql($bank_info['currency_code'], $rate_input);
+            $rate_sql = financeTransactionRateSql($bank_info['currency_name'], $rate_input);
             if ($rate_sql === null) {
                 jsonResponse(400, 'exchange_rate wajib diisi untuk voucher rekening valas dan harus lebih besar dari 0');
                 return;

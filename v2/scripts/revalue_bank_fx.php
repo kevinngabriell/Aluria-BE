@@ -7,7 +7,7 @@ if (PHP_SAPI !== "cli") { http_response_code(404); exit; }
  * Default = DRY-RUN: hitung dan cetak penyesuaian per rekening valas, tanpa tulisan ke database.
  * --apply : posting jurnal selisih kurs per rekening dan catat di fx_revaluation.
  *
- * --rates-file (CSV: currency_code,period_end,rate) mengisi/memperbarui kurs penutupan di currency_closing_rate
+ * --rates-file (CSV: currency_code,period_end,rate; kolom pertama = label ISO / currency_name) mengisi/memperbarui kurs penutupan di currency_closing_rate
  * sebelum dihitung. Kurs yang belum ada untuk rekening valas membuat rekening itu dilaporkan 'error', bukan dilewati diam-diam.
  *
  * Usage:
@@ -60,7 +60,7 @@ if ($rates_path) {
     echo "Kurs penutupan dari " . basename($rates_path) . ": $loaded baris" . ($apply ? ' (disimpan)' : ' (dry-run, dibatalkan di akhir)') . "\n\n";
 }
 
-$banks = mysqli_fetch_all(mysqli_query($conn, "SELECT ba.id, ba.bank_name, ba.bank_number, cur.currency_code
+$banks = mysqli_fetch_all(mysqli_query($conn, "SELECT ba.id, ba.bank_name, ba.bank_number, cur.currency_name AS currency_code
     FROM " . APP_SCHEMA . ".bank_account ba
     LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
     WHERE ba.company_id = '$cid' AND ba.deleted_at IS NULL

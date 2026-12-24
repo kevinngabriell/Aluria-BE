@@ -750,7 +750,7 @@ function postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $
 // kurs NULL di sales_invoice berarti IDR, sama dengan jurnal pengakuan.
 function getSalesInvoiceRecognitionRate($conn, string $company_id, ?string $invoice_number): ?array {
     if ($invoice_number === null || $invoice_number === '') return null;
-    $row = dbOne($conn, "SELECT si.kurs, cur.currency_code
+    $row = dbOne($conn, "SELECT si.kurs, cur.currency_name AS currency_code
             FROM " . APP_SCHEMA . ".sales_invoice si
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = si.currency_id
             WHERE si.invoice_display_number = ? AND si.company_id = ? AND si.deleted_at IS NULL
@@ -763,7 +763,7 @@ function getSalesInvoiceRecognitionRate($conn, string $company_id, ?string $invo
 // Kurs dan mata uang invoice pembelian untuk pelunasan (BE-TRX-14). Null kalau invoice tidak ditemukan.
 function getPurchaseInvoiceRecognitionRate($conn, string $company_id, ?string $invoice_number): ?array {
     if ($invoice_number === null || $invoice_number === '') return null;
-    $row = dbOne($conn, "SELECT pi.kurs, cur.currency_code
+    $row = dbOne($conn, "SELECT pi.kurs, cur.currency_name AS currency_code
             FROM " . APP_SCHEMA . ".purchase_invoice pi
             JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id AND po.company_id = pi.company_id
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id

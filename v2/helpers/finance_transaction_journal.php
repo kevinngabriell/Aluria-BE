@@ -18,9 +18,11 @@ require_once __DIR__ . '/db.php';
 class VoucherJournalException extends RuntimeException {}
 
 // Kurs voucher yang akan disimpan. Rekening IDR selalu 1. Rekening valas wajib kurs > 0.
+// $currency_name = currency.currency_name (label ISO: IDR, USD, ...). currency_code berisi id internal
+// (IDR = '604' di data sekarang), jadi tidak bisa dipakai untuk mengenali rupiah.
 // Mengembalikan string desimal, atau null kalau input tidak valid.
-function financeTransactionRateSql(?string $currency_code, $input_rate): ?string {
-    if (strtoupper((string)$currency_code) === '' || strtoupper((string)$currency_code) === 'IDR') {
+function financeTransactionRateSql(?string $currency_name, $input_rate): ?string {
+    if (strtoupper((string)$currency_name) === '' || strtoupper((string)$currency_name) === 'IDR') {
         return '1';
     }
     if ($input_rate === null || $input_rate === '' || !isSqlDecimal($input_rate, false)) {
@@ -89,7 +91,7 @@ function postFinanceTransactionJournal($conn, string $company_id, string $financ
     if ($existing) return null;
 
     $voucher = dbOne($conn, "SELECT ft.voucher_number, ft.transaction_date, ft.amount, ft.exchange_rate, ft.memo,
-            ba.account_code_id AS bank_account_code_id, fc.category_type, cur.currency_code
+            ba.account_code_id AS bank_account_code_id, fc.category_type, cur.currency_name
         FROM " . APP_SCHEMA . ".finance_transaction ft
         JOIN " . APP_SCHEMA . ".bank_account ba ON ba.id = ft.bank_account_id
         LEFT JOIN " . APP_SCHEMA . ".finance_category fc ON fc.id = ft.finance_category_id
@@ -102,7 +104,7 @@ function postFinanceTransactionJournal($conn, string $company_id, string $financ
         throw new VoucherJournalException('Rekening bank belum dipetakan ke akun GL (account_code_id), sehingga voucher tidak bisa diposting.');
     }
 
-    $currency = strtoupper((string)($voucher['currency_code'] ?? 'IDR'));
+    $currency = strtoupper((string)($voucher['currency_name'] ?? 'IDR'));
     if ($currency === '' || $currency === 'IDR') {
         $rate = '1'; // rekening IDR: kurs yang tersimpan diabaikan
     } else {

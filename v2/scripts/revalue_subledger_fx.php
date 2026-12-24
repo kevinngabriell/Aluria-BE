@@ -8,7 +8,7 @@ if (PHP_SAPI !== "cli") { http_response_code(404); exit; }
  * --apply : posting penyesuaian pada period_end dan pembaliknya pada period_end + 1 hari.
  * --side  : ar | ap | all (default all).
  *
- * --rates-file (CSV: currency_code,period_end,rate) mengisi kurs penutupan di currency_closing_rate.
+ * --rates-file (CSV: currency_code,period_end,rate; kolom pertama = label ISO / currency_name) mengisi kurs penutupan di currency_closing_rate.
  * Dry-run berjalan dalam transaksi yang di-rollback, jadi kurs dari CSV dibaca tanpa ada yang tersimpan.
  *
  * Usage:

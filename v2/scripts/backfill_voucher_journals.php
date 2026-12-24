@@ -69,7 +69,7 @@ if ($rates_path) {
 // Voucher posted tanpa jurnal aktif. Voucher rekening valas dulu, supaya kasusnya terlihat.
 $cid = mysqli_real_escape_string($conn, $company_id);
 $result = mysqli_query($conn, "SELECT ft.id, ft.voucher_number, ft.transaction_date, ft.amount, ft.exchange_rate,
-        cur.currency_code
+        cur.currency_name AS currency_code
     FROM " . APP_SCHEMA . ".finance_transaction ft
     JOIN " . APP_SCHEMA . ".bank_account ba ON ba.id = ft.bank_account_id
     LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id

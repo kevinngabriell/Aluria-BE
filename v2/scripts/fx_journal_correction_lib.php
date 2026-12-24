@@ -116,7 +116,7 @@ function computeFxMismatchRows(mysqli $conn, ?string $company_id = null): array 
 
     $company_filter = $company_id ? "AND pi.company_id = '" . $conn->real_escape_string($company_id) . "'" : '';
     $result = $conn->query("
-        SELECT pi.id, pi.invoice_display_number, pi.kurs, gj.id AS journal_id, po.po_display_number, cur.currency_code,
+        SELECT pi.id, pi.invoice_display_number, pi.kurs, gj.id AS journal_id, po.po_display_number, cur.currency_name AS currency_code,
                (SELECT SUM(pii.total) FROM purchase_invoice_item pii WHERE pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL) AS total_fc,
                (SELECT ABS(gjd.amount) FROM general_journal_detail gjd WHERE gjd.general_journal_id = gj.id LIMIT 1) AS posted_amount
         FROM purchase_invoice pi
@@ -154,7 +154,7 @@ function computeFxMismatchRows(mysqli $conn, ?string $company_id = null): array 
 
     $company_filter = $company_id ? "AND fp.company_id = '" . $conn->real_escape_string($company_id) . "'" : '';
     $result = $conn->query("
-        SELECT fp.id, fp.invoice_number, fp.paid_amount, fp.exchange_rate, gj.id AS journal_id, po.po_display_number, cur.currency_code,
+        SELECT fp.id, fp.invoice_number, fp.paid_amount, fp.exchange_rate, gj.id AS journal_id, po.po_display_number, cur.currency_name AS currency_code,
                (SELECT ABS(gjd.amount) FROM general_journal_detail gjd WHERE gjd.general_journal_id = gj.id LIMIT 1) AS posted_amount
         FROM finance_payment fp
         JOIN general_journal gj ON gj.source_module = 'finance_payment' AND gj.source_document_id = fp.id AND gj.deleted_at IS NULL

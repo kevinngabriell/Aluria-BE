@@ -53,7 +53,7 @@ function calculateSalesInvoiceTotal($conn, $sales_invoice_id, $company_id) {
 // dan satu kurs, supaya nilai faktur di jurnal konsisten. Kurs NULL berarti IDR.
 // Mengembalikan ['currency_id' => ..., 'kurs' => ... | null, 'error' => ... | null].
 function resolveSalesInvoiceCurrency($conn, string $company_id, string $sales_order_id): array {
-    $rows = dbAll($conn, "SELECT soi.currency_id, soi.kurs, cur.currency_code
+    $rows = dbAll($conn, "SELECT soi.currency_id, soi.kurs, cur.currency_name AS currency_code
         FROM " . APP_SCHEMA . ".sales_order_item soi
         JOIN " . APP_SCHEMA . ".sales_order so ON so.id = soi.sales_order_id AND so.company_id = ?
         LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = soi.currency_id

@@ -600,7 +600,7 @@ function exportPurchaseOrder($conn, $purchase_order_id, $company_id) {
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
             LEFT JOIN " . CORE_SCHEMA . ".app_company co ON co.company_id COLLATE utf8mb4_general_ci = po.company_id";
     $result = mysqli_query($conn, "SELECT po.*, s.supplier_name, s.supplier_address, s.supplier_pic_name,
-            pt.term_name, pm.method_name, o.origin_name, pty.type_name, ppn.ppn_percentage, cur.currency_code,
+            pt.term_name, pm.method_name, o.origin_name, pty.type_name, ppn.ppn_percentage, cur.currency_name AS currency_code,
             co.company_name, co.company_address
             FROM $from WHERE po.id = '$purchase_order_id' AND po.company_id = '$company_id' AND po.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {

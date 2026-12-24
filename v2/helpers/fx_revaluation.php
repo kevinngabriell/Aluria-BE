@@ -58,7 +58,7 @@ function bankValasBalance($conn, string $company_id, string $bank_account_id, st
 // Hitung penyesuaian satu rekening tanpa menulis apa pun. Mengembalikan array dengan status:
 //   'ok' (siap diposting), 'skip' (tidak perlu, mis. rekening IDR atau sudah nol), atau 'error' (alasannya di 'message').
 function computeBankRevaluation($conn, string $company_id, string $bank_account_id, string $period_end): array {
-    $bank = dbOne($conn, "SELECT ba.id, ba.account_code_id, cur.currency_code, cur.id AS currency_id
+    $bank = dbOne($conn, "SELECT ba.id, ba.account_code_id, cur.currency_name AS currency_code, cur.id AS currency_id
         FROM " . APP_SCHEMA . ".bank_account ba
         LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
         WHERE ba.id = ? AND ba.company_id = ? AND ba.deleted_at IS NULL LIMIT 1", [$bank_account_id, $company_id]);
@@ -141,7 +141,8 @@ function postBankRevaluation($conn, string $company_id, string $bank_account_id,
     return array_merge($calc, ['status' => 'posted', 'general_journal_id' => $gj_id]);
 }
 
-// Impor kurs penutupan dari CSV (currency_code,period_end,rate). Baris pertama boleh header.
+// Impor kurs penutupan dari CSV (currency_code,period_end,rate). Kolom pertama berisi label ISO
+// (currency_name, mis. USD/EUR/IDR), bukan id internal currency_code. Baris pertama boleh header.
 // Upsert ke currency_closing_rate. Mengembalikan jumlah baris. Melempar RuntimeException kalau ada baris tidak valid.
 // Pemanggil yang menjalankan dry-run wajib membungkusnya dalam transaksi yang di-rollback.
 function importClosingRatesCsv($conn, string $company_id, string $path, string $username): int {
@@ -161,7 +162,7 @@ function importClosingRatesCsv($conn, string $company_id, string $path, string $
             if (!$d || $d->format('Y-m-d') !== $date || !preg_match('/^\d+(\.\d+)?$/', $rate) || bccomp($rate, '0', 6) <= 0) {
                 throw new RuntimeException("Baris $line_no di " . basename($path) . " tidak valid");
             }
-            $cur = dbOne($conn, "SELECT id FROM " . APP_SCHEMA . ".currency WHERE currency_code = ? AND deleted_at IS NULL LIMIT 1", [$code]);
+            $cur = dbOne($conn, "SELECT id FROM " . APP_SCHEMA . ".currency WHERE currency_name = ? AND deleted_at IS NULL LIMIT 1", [$code]);
             if (!$cur) throw new RuntimeException("Baris $line_no: mata uang $code tidak ada");
             dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".currency_closing_rate (id, company_id, currency_id, period_end, rate, created_by, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, NOW())

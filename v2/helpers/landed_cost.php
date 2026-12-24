@@ -46,7 +46,7 @@ function postInventoryMovementJournal($conn, string $company_id, string $date, s
  */
 function postGoodsReceiptJournal($conn, string $company_id, string $purchase_receive_id, string $receiving_date,
         string $po_display_number, string $username): void {
-    $cur = dbOne($conn, "SELECT cur.currency_code FROM " . APP_SCHEMA . ".purchase_receive pr
+    $cur = dbOne($conn, "SELECT cur.currency_name AS currency_code FROM " . APP_SCHEMA . ".purchase_receive pr
         JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pr.purchase_order_id AND po.company_id = pr.company_id
         LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
         WHERE pr.id = ? AND pr.company_id = ? LIMIT 1", [$purchase_receive_id, $company_id]);

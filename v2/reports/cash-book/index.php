@@ -209,7 +209,7 @@ function exportCashBookDetail($conn, $bank_account_id, $company_id, $params) {
     // Export returns binary .xlsx content — bypasses jsonResponse()
     $bank_account_id = mysqli_real_escape_string($conn, $bank_account_id);
 
-    $bank_result = mysqli_query($conn, "SELECT ba.id AS bank_account_id, ba.bank_name, ba.bank_number, COALESCE(cur.currency_code, 'IDR') AS currency_code
+    $bank_result = mysqli_query($conn, "SELECT ba.id AS bank_account_id, ba.bank_name, ba.bank_number, COALESCE(cur.currency_name, 'IDR') AS currency_code
         FROM " . APP_SCHEMA . ".bank_account ba
         LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
         WHERE ba.id = '$bank_account_id' AND ba.company_id = '$company_id' AND ba.deleted_at IS NULL LIMIT 1");

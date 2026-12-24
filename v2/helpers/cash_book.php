@@ -7,7 +7,7 @@
 
 // Kurs voucher untuk buku kas. Sama dengan helpers/finance_transaction_journal.php: rekening IDR selalu 1,
 // rekening valas memakai exchange_rate voucher (NULL/0 memakai 1 sampai di-backfill).
-const VOUCHER_RATE_SQL = "IF(COALESCE(UPPER(vcur.currency_code), 'IDR') = 'IDR', 1, COALESCE(NULLIF(ft.exchange_rate, 0), 1))";
+const VOUCHER_RATE_SQL = "IF(COALESCE(UPPER(vcur.currency_name), 'IDR') = 'IDR', 1, COALESCE(NULLIF(ft.exchange_rate, 0), 1))";
 
 // BE-RPT-04: pembayaran valas dikali exchange_rate, sama dengan nilai IDR di jurnal pelunasan.
 // v77 (D/E): voucher kas/bank juga dalam IDR. Nilai voucher dikali exchange_rate voucher, dibulatkan

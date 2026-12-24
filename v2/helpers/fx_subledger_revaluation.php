@@ -60,13 +60,13 @@ function subledgerOpenItems($conn, string $company_id, string $side, string $as_
 
     if ($side === 'ar') {
         $info_sql = "SELECT si.invoice_display_number AS invoice_number, si.invoice_date, si.kurs, si.currency_id,
-                COALESCE(cur.currency_code, 'IDR') AS currency_code
+                COALESCE(cur.currency_name, 'IDR') AS currency_code
             FROM " . APP_SCHEMA . ".sales_invoice si
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = si.currency_id
             WHERE si.company_id = '$cid' AND si.deleted_at IS NULL ORDER BY si.created_at ASC";
     } else {
         $info_sql = "SELECT pi.invoice_display_number AS invoice_number, pi.invoice_date, pi.kurs, po.currency_id,
-                COALESCE(cur.currency_code, 'IDR') AS currency_code
+                COALESCE(cur.currency_name, 'IDR') AS currency_code
             FROM " . APP_SCHEMA . ".purchase_invoice pi
             LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
