@@ -3,6 +3,7 @@
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/accounting_period.php';
+require_once __DIR__ . '/../../helpers/audit_log.php'; // insertAuditLog() dipakai saat tutup/buka periode
 
 // BE-TRX-21: tutup dan buka periode akuntansi. Periode 'closed' menolak posting jurnal baru
 // (lihat assertAccountingPeriodOpen()). Setiap perubahan status dicatat di audit log.
@@ -11,10 +12,13 @@ require_once __DIR__ . '/../../helpers/accounting_period.php';
 //   POST /accounting-period  {period, status: "open"|"closed"}           (accounting_period.manage)
 
 function getAllAccountingPeriods($conn, $company_id) {
-    $rows = dbAll($conn, "SELECT period, status, closed_by, closed_at
-        FROM " . APP_SCHEMA . ".accounting_period
-        WHERE company_id = ? AND deleted_at IS NULL
-        ORDER BY period DESC LIMIT 120", [$company_id]);
+    // closed_by_name: nama penutup dari app_user (pola yang sama dengan sales-sppb). Kosong jika user tidak ditemukan.
+    $rows = dbAll($conn, "SELECT ap.period, ap.status, ap.closed_by, ap.closed_at,
+            TRIM(CONCAT_WS(' ', cu.first_name, cu.last_name)) AS closed_by_name
+        FROM " . APP_SCHEMA . ".accounting_period ap
+        LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = ap.closed_by
+        WHERE ap.company_id = ? AND ap.deleted_at IS NULL
+        ORDER BY ap.period DESC LIMIT 120", [$company_id]);
     jsonResponse(200, 'Accounting periods found', $rows);
 }
 

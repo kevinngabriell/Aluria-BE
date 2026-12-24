@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/landed_cost.php';
+require_once __DIR__ . '/notification.php'; // checkReorderPointAndNotify() dipanggil dari createWarehouseStockMovement
 
 // Shared stock-movement logic used both by the manual Warehouse Transaction
 // endpoint (v2/warehouse/warehouse-transaction/index.php) and by the automatic
