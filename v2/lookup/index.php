@@ -1,6 +1,7 @@
 <?php
 // Reference lookups for dropdowns and labels on transaction screens (BE-HR-02 follow-up).
 //   GET /v2/lookup/{entity}?search=&page=&limit=   -> { data: [...], pagination: {...} }
+//   GET /v2/lookup/{supplier|customer}?sort=outstanding -> same, partners with an open balance first
 //   GET /v2/lookup/{entity}/{id}                   -> one row
 //
 // Rows have the same shape as the master list/detail (same columns, same outstanding fields on
@@ -81,14 +82,29 @@ try {
     $select = 't.*';
     $join   = '';
     if (!empty($config['outstanding'])) {
-        $fk     = $config['outstanding'];
+        $fk      = $config['outstanding'];
+        $balance = financeInvoiceBalanceSql($fk, $company);
+        // outstanding_amount: every open invoice (the AR/AP report figure), pending approval included.
+        // payable_amount: only open invoices with no payment waiting for approval, i.e. what can still be paid.
         $join   = "LEFT JOIN (
                 SELECT party_id AS $fk, SUM(outstanding) AS outstanding_amount
-                FROM (" . financeInvoiceBalanceSql($fk, $company) . ") b
+                FROM ($balance) b
                 WHERE b.outstanding > 0
                 GROUP BY party_id
-            ) fpo ON fpo.$fk = t.id";
-        $select = 't.*, COALESCE(fpo.outstanding_amount, 0) AS outstanding_amount';
+            ) fpo ON fpo.$fk = t.id
+            LEFT JOIN (
+                SELECT b.party_id AS $fk, SUM(b.outstanding) AS payable_amount
+                FROM ($balance) b
+                WHERE b.outstanding > 0
+                  AND NOT EXISTS (
+                    SELECT 1 FROM " . APP_SCHEMA . ".finance_payment p
+                    WHERE p.company_id = '$company' AND p.$fk = b.party_id AND p.invoice_number = b.invoice_number
+                      AND p.payment_date IS NOT NULL AND p.transaction_status IN ('draft', 'submitted', 'partially_approved')
+                      AND p.deleted_at IS NULL
+                  )
+                GROUP BY b.party_id
+            ) fpp ON fpp.$fk = t.id";
+        $select = 't.*, COALESCE(fpo.outstanding_amount, 0) AS outstanding_amount, COALESCE(fpp.payable_amount, 0) AS payable_amount';
     }
 
     $page   = max(1, (int)($_GET['page'] ?? 1));
@@ -102,7 +118,16 @@ try {
         $where  .= ' AND (' . implode(' OR ', $clauses) . ')';
     }
 
-    $result = mysqli_query($conn, "SELECT $select FROM $table t $join WHERE $where ORDER BY t.{$config['order']} ASC LIMIT $limit OFFSET $offset");
+    // sort=outstanding (customer/supplier only): partners with a payable balance first, then partners whose
+    // balance is only waiting for approval, then the rest by name. Sorted in SQL so pagination and search stay consistent.
+    $order = "t.{$config['order']} ASC";
+    if (($_GET['sort'] ?? '') === 'outstanding' && !empty($config['outstanding'])) {
+        $order = "COALESCE(fpp.payable_amount, 0) > 0 DESC, COALESCE(fpp.payable_amount, 0) DESC,
+            COALESCE(fpo.outstanding_amount, 0) > 0 DESC, COALESCE(fpo.outstanding_amount, 0) DESC,
+            t.{$config['order']} ASC";
+    }
+
+    $result = mysqli_query($conn, "SELECT $select FROM $table t $join WHERE $where ORDER BY $order LIMIT $limit OFFSET $offset");
     $count  = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $table t WHERE $where");
     $total  = $count ? (int)mysqli_fetch_assoc($count)['total'] : 0;
 
@@ -112,6 +137,8 @@ try {
             if (!empty($config['outstanding'])) {
                 $row['outstanding_amount'] = bcadd((string)$row['outstanding_amount'], '0', 2);
                 $row['has_outstanding']    = bccomp($row['outstanding_amount'], '0', 2) > 0;
+                $row['payable_amount']          = bcadd((string)$row['payable_amount'], '0', 2);
+                $row['has_payable_outstanding'] = bccomp($row['payable_amount'], '0', 2) > 0;
             }
             $data[] = $row;
         }

@@ -7,6 +7,43 @@ Intended audience: frontend developers.
 
 ---
 
+## [2026-12-24 WIB] — Daftar pembayaran: sembunyikan baris baseline
+
+### Changed
+- `GET /finance-payment` (daftar penerimaan/pembayaran mitra) hanya mengembalikan baris yang punya `payment_date`. Baris baseline tagihan (dibuat saat invoice di-approve, tanpa tanggal bayar) tidak lagi muncul sebagai pembayaran dengan nilai Rp 0. `total` ikut berkurang.
+
+## [2026-12-24 WIB] — Outstanding invoice customer: kurs dan mata uang
+
+### Added
+- `GET /finance-payment/outstanding-invoices?customer_id=` menambah `kurs`, `currency_code`, dan `currency_name` per invoice, dari sales invoice. Sebelumnya field ini hanya ada untuk supplier, sehingga halaman penerimaan piutang tidak bisa mengisi kurs per invoice.
+
+## [2026-12-24 WIB] — Lookup supplier/customer: payable vs menunggu approval
+
+### Added
+- `GET /lookup/supplier` dan `GET /lookup/customer` menambah `payable_amount` (number) dan `has_payable_outstanding` (boolean). Hanya invoice yang bisa dibayar sekarang, yaitu outstanding tanpa pembayaran `draft`, `submitted`, atau `partially_approved`.
+- `outstanding_amount` dan `has_outstanding` tidak berubah: tetap semua tagihan terbuka, sesuai laporan AR/AP.
+
+### Changed
+- `sort=outstanding` mengurutkan partner dengan `payable_amount > 0` lebih dulu, lalu yang hanya punya tagihan menunggu approval, lalu sisanya menurut nama.
+
+## [2026-12-24 WIB] — Outstanding invoices: pisahkan yang menunggu approval
+
+### Changed
+- `GET /finance-payment/outstanding-invoices` tidak lagi memasukkan invoice yang punya pembayaran berstatus `draft`, `submitted`, atau `partially_approved` (belum disetujui). Sebelumnya invoice itu tetap muncul, lalu submit ditolak dengan "sisa tagihan 0.00".
+- Invoice tersebut dikirim di field baru `pending_approval`: `[{ invoice_number, pending_amount }]`, dengan `pending_amount` = paid + diskon yang menunggu approval. Field `data` berisi invoice yang benar-benar bisa dibayar.
+
+### Frontend
+- Tampilkan `pending_approval` sebagai pemberitahuan, supaya user tahu kenapa invoice itu tidak ada di daftar.
+
+---
+
+## [2026-12-24 WIB] — Lookup supplier/customer: urutkan yang punya outstanding
+
+### Added
+- `GET /lookup/supplier` dan `GET /lookup/customer` menerima `sort=outstanding`. Partner yang punya saldo outstanding tampil paling atas (terbesar dulu), sisanya menurut nama. Urutan dihitung di SQL, jadi paging dan `search` tetap konsisten. Tanpa `sort`, urutan lama (nama, A–Z) tidak berubah.
+
+---
+
 ## [2026-12-24 WIB] — Laporan laba rugi: HPP, laba kotor, dan subtotal
 
 ### Added

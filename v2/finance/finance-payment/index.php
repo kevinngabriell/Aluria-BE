@@ -36,6 +36,8 @@ function getAllFinancePayments($conn, $company_id, $params) {
     } elseif ($partner === 'customer') {
         $where .= " AND fp.customer_id IS NOT NULL";
     }
+    // Baris baseline (tagihan yang dibuat saat invoice di-approve) tidak punya payment_date dan bukan pembayaran.
+    $where .= " AND fp.payment_date IS NOT NULL";
     if (isset($params['customer_id']) && trim($params['customer_id']) !== '') {
         $customer_id = mysqli_real_escape_string($conn, $params['customer_id']);
         $where .= " AND fp.customer_id = '$customer_id'";
@@ -46,7 +48,12 @@ function getAllFinancePayments($conn, $company_id, $params) {
     }
     if (isset($params['transaction_status']) && trim($params['transaction_status']) !== '') {
         $transaction_status = mysqli_real_escape_string($conn, $params['transaction_status']);
-        $where .= " AND fp.transaction_status = '$transaction_status'";
+        // pending_approval: still waiting for the Owner / Treasury signatures (the approval inbox).
+        if ($transaction_status === 'pending_approval') {
+            $where .= " AND fp.transaction_status IN ('draft', 'submitted', 'partially_approved')";
+        } else {
+            $where .= " AND fp.transaction_status = '$transaction_status'";
+        }
     }
     // FE-PAGE-06: filter tanggal bayar (YYYY-MM-DD, inklusif). Dikirim FE sebagai string, bukan Date, supaya tidak bergeser zona waktu.
     foreach (['date_from' => '>=', 'date_to' => '<='] as $param => $op) {
@@ -150,31 +157,64 @@ function getOutstandingInvoices($conn, $company_id, $params) {
         $balance = financeInvoiceBalanceSql('customer_id', $company_id, $customer_id);
         $result  = mysqli_query($conn, "SELECT b.invoice_number, si.invoice_date,
                 b.due_amount AS invoice_value, b.paid_amount, b.discount_amount, b.outstanding,
+                MAX(si.kurs) AS kurs,
+                MAX(cur.currency_code) AS currency_code,
+                MAX(cur.currency_name) AS currency_name,
                 MAX(ss.status_name) AS status_name
             FROM ($balance) b
             LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON si.invoice_display_number = b.invoice_number
                 AND si.company_id = '$company_id' AND si.customer_id = '$customer_id' AND si.deleted_at IS NULL
+            LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = si.currency_id
             LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id
             WHERE b.outstanding > 0
             GROUP BY b.invoice_number, b.due_amount, b.paid_amount, b.discount_amount, b.outstanding, si.invoice_date
             ORDER BY si.invoice_date ASC");
     }
 
-    if ($result && mysqli_num_rows($result) > 0) {
-        $invoices = mysqli_fetch_all($result, MYSQLI_ASSOC);
-        foreach ($invoices as &$invoice) {
-            $invoice['invoice_value']    = (float)$invoice['invoice_value'];
-            $invoice['paid_amount']      = (float)$invoice['paid_amount'];
-            $invoice['discount_amount']  = (float)$invoice['discount_amount'];
-            $invoice['outstanding']      = (float)$invoice['outstanding'];
-            if (array_key_exists('kurs', $invoice)) {
-                $invoice['kurs'] = isset($invoice['kurs']) ? (float)$invoice['kurs'] : null;
-            }
+    $invoices = $result ? mysqli_fetch_all($result, MYSQLI_ASSOC) : [];
+    foreach ($invoices as &$invoice) {
+        $invoice['invoice_value']    = (float)$invoice['invoice_value'];
+        $invoice['paid_amount']      = (float)$invoice['paid_amount'];
+        $invoice['discount_amount']  = (float)$invoice['discount_amount'];
+        $invoice['outstanding']      = (float)$invoice['outstanding'];
+        if (array_key_exists('kurs', $invoice)) {
+            $invoice['kurs'] = isset($invoice['kurs']) ? (float)$invoice['kurs'] : null;
         }
-        jsonResponse(200, 'Outstanding invoices found', ['data' => $invoices]);
-    } else {
-        jsonResponse(200, 'Outstanding invoices found', ['data' => []]);
     }
+    unset($invoice);
+
+    // An invoice with a payment still waiting for approval (draft / submitted / partially_approved) is
+    // not offered for payment: the backend would reject it as "sisa tagihan 0". It is listed separately
+    // in pending_approval so the screen can say why it is missing.
+    $party_column = $supplier_id !== '' ? 'supplier_id' : 'customer_id';
+    $party_value  = $supplier_id !== '' ? $supplier_id : $customer_id;
+    $pending      = [];
+    $pending_result = mysqli_query($conn, "SELECT invoice_number,
+            SUM(COALESCE(paid_amount, 0) + COALESCE(discount_amount, 0)) AS pending_amount
+        FROM " . APP_SCHEMA . ".finance_payment
+        WHERE company_id = '$company_id' AND $party_column = '$party_value' AND payment_date IS NOT NULL
+          AND transaction_status IN ('draft', 'submitted', 'partially_approved') AND deleted_at IS NULL
+        GROUP BY invoice_number");
+    if ($pending_result) {
+        foreach (mysqli_fetch_all($pending_result, MYSQLI_ASSOC) as $row) {
+            $pending[$row['invoice_number']] = (float)$row['pending_amount'];
+        }
+    }
+
+    $data             = [];
+    $pending_approval = [];
+    foreach ($invoices as $invoice) {
+        if (array_key_exists($invoice['invoice_number'], $pending)) {
+            $pending_approval[] = [
+                'invoice_number' => $invoice['invoice_number'],
+                'pending_amount' => $pending[$invoice['invoice_number']],
+            ];
+        } else {
+            $data[] = $invoice;
+        }
+    }
+
+    jsonResponse(200, 'Outstanding invoices found', ['data' => $data, 'pending_approval' => $pending_approval]);
 }
 
 function exportFinancePayments($conn, $company_id, $params) {
@@ -194,7 +234,12 @@ function exportFinancePayments($conn, $company_id, $params) {
 
     if (isset($params['transaction_status']) && trim($params['transaction_status']) !== '') {
         $transaction_status = mysqli_real_escape_string($conn, $params['transaction_status']);
-        $where .= " AND fp.transaction_status = '$transaction_status'";
+        // pending_approval: still waiting for the Owner / Treasury signatures (the approval inbox).
+        if ($transaction_status === 'pending_approval') {
+            $where .= " AND fp.transaction_status IN ('draft', 'submitted', 'partially_approved')";
+        } else {
+            $where .= " AND fp.transaction_status = '$transaction_status'";
+        }
     }
 
     $from = APP_SCHEMA . ".finance_payment fp
