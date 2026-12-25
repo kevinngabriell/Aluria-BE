@@ -4,7 +4,8 @@
  * Run: TEST_DB_PORT=3306 php tests/master_usage_test.php   (exit 0 = all passed, 0 = skipped)
  *
  * Membuat schema aluria_master_usage_test sendiri dan menghapusnya di akhir. Tidak menyentuh
- * schema lain. Tanpa MySQL yang bisa dihubungi, tes dilewati (exit 0) dengan pesan SKIP.
+ * schema lain. Tanpa MySQL yang bisa dihubungi, tes dilewati (exit 0) dengan pesan SKIP, kecuali
+ * REQUIRE_DB_TESTS=1 (CI): maka gagal (exit 1).
  *
  * Env yang dipakai (sama dengan tests/security/bootstrap.php): TEST_DB_HOST, TEST_DB_PORT,
  * TEST_DB_USER, TEST_DB_PASS.
@@ -22,6 +23,11 @@ $pass = getenv('TEST_DB_PASS') ?: '';
 mysqli_report(MYSQLI_REPORT_OFF);
 $probe = @mysqli_connect($host, $user, $pass, '', $port);
 if (!$probe) {
+    // CI (REQUIRE_DB_TESTS=1) tidak boleh melewati tes ini diam-diam: database yang tidak ada adalah kegagalan.
+    if (getenv('REQUIRE_DB_TESTS') === '1') {
+        echo "FAIL: MySQL tidak bisa dihubungi di $host:$port (" . mysqli_connect_error() . "); REQUIRE_DB_TESTS=1\n";
+        exit(1);
+    }
     echo "SKIP: MySQL tidak bisa dihubungi di $host:$port (" . mysqli_connect_error() . ")\n";
     exit(0);
 }

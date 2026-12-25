@@ -57,9 +57,22 @@ jobs:
       - name: PHP syntax check
         run: find . -path ./vendor -prune -o -name '*.php' -print0 | xargs -0 -n1 php -l
 
+      # Same MySQL service as the PHPUnit step below. REQUIRE_DB_TESTS=1 turns an unreachable database
+      # into a failure instead of a silent SKIP (R2-BE-83). doc_flow_db_test.php is not run here: it checks
+      # the schema of a migrated dev or prod database, which this service does not have. Run it by hand:
+      # TEST_DB_NAME=aluria_dev php v2/tests/doc_flow_db_test.php
       - name: Unit tests (CLI scripts, exit 0 = pass)
+        env:
+          REQUIRE_DB_TESTS: "1"
+          TEST_DB_HOST: 127.0.0.1
+          TEST_DB_PORT: "3306"
+          TEST_DB_USER: root
+          TEST_DB_PASS: test-root
         run: |
           for f in tests/*_test.php v2/tests/*_test.php; do
+            if [ "$f" = "v2/tests/doc_flow_db_test.php" ]; then
+              continue
+            fi
             echo "== $f"
             php "$f"
           done

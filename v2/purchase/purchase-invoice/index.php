@@ -6,6 +6,7 @@ require_once __DIR__ . '/../../helpers/invoice_void.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
+require_once __DIR__ . '/../../helpers/document_list.php'; // R2-BE-81: daftar dan detail dokumen
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/word_export.php';
@@ -123,61 +124,31 @@ function postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id
         'purchase_invoice', $purchase_invoice_id, $lines, $username);
 }
 
+function purchaseInvoiceDocSpec(): array {
+    $s = APP_SCHEMA;
+    return [
+        'label'         => 'Purchase invoice',
+        'plural'        => 'Purchase invoices',
+        'table'         => 'purchase_invoice',
+        'alias'         => 'pi',
+        'join'          => "LEFT JOIN $s.purchase_order po ON po.id = pi.purchase_order_id AND po.company_id = pi.company_id
+            LEFT JOIN $s.supplier s ON s.id = pi.supplier_id AND s.company_id = pi.company_id
+            LEFT JOIN $s.payment_term pt ON pt.id = pi.term_id
+            LEFT JOIN $s.purchase_status ps ON ps.id = pi.status_id",
+        // FE-68: status PO ikut di daftar agar FE tidak mengambil PO satu per satu. Detail tidak memuatnya.
+        'select'        => 'po.po_display_number, po.status_id AS po_status_id, s.supplier_name, pt.term_name, ps.status_name',
+        'detail_select' => 'po.po_display_number, s.supplier_name, pt.term_name, ps.status_name',
+        'search'        => [['pi.invoice_display_number', 'prefix']],
+        'search_escape' => true,
+        'filters'       => ['supplier_id' => 'pi.supplier_id', 'status_id' => 'pi.status_id'],
+        'date'          => ['col' => 'pi.invoice_date', 'from_suffix' => '', 'to_suffix' => ''],
+        'order'         => 'pi.created_at DESC',
+        'items'         => ['table' => 'purchase_invoice_item', 'alias' => 'pii', 'fk' => 'purchase_invoice_id', 'order' => 'pii.created_at ASC'],
+    ];
+}
+
 function getAllPurchaseInvoices($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
-    $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
-    $search = str_replace(['%', '_'], ['\%', '\_'], $search);
-
-    $where = "pi.company_id = '$company_id' AND pi.deleted_at IS NULL";
-    if ($search) {
-        $where .= " AND pi.invoice_display_number LIKE '$search%' ESCAPE '\\\\'";
-    }
-    if (isset($params['supplier_id']) && trim($params['supplier_id']) !== '') {
-        $supplier_id = mysqli_real_escape_string($conn, $params['supplier_id']);
-        $where .= " AND pi.supplier_id = '$supplier_id'";
-    }
-    if (isset($params['status_id']) && trim($params['status_id']) !== '') {
-        $status_id = mysqli_real_escape_string($conn, $params['status_id']);
-        $where .= " AND pi.status_id = '$status_id'";
-    }
-    if (isset($params['date_from']) && trim($params['date_from']) !== '') {
-        $date_from = mysqli_real_escape_string($conn, $params['date_from']);
-        $where .= " AND pi.invoice_date >= '$date_from'";
-    }
-    if (isset($params['date_to']) && trim($params['date_to']) !== '') {
-        $date_to = mysqli_real_escape_string($conn, $params['date_to']);
-        $where .= " AND pi.invoice_date <= '$date_to'";
-    }
-
-    $from = APP_SCHEMA . ".purchase_invoice pi
-            LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id AND po.company_id = pi.company_id
-            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pi.supplier_id AND s.company_id = pi.company_id
-            LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = pi.term_id
-            LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = pi.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pi.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pi.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = pi.approved_by";
-
-    // FE-68: status PO ikut di daftar agar FE tidak mengambil PO satu per satu.
-    $result       = mysqli_query($conn, "SELECT pi.*, po.po_display_number, po.status_id AS po_status_id, s.supplier_name, pt.term_name, ps.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE $where ORDER BY pi.created_at DESC " . sqlLimitClause($paging));
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".purchase_invoice pi WHERE $where");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
-
-    if ($result && mysqli_num_rows($result) > 0) {
-        jsonResponse(200, 'Purchase invoices found', [
-            'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    } else {
-        jsonResponse(200, 'Purchase invoices found', [
-            'data'       => [],
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    }
+    documentList($conn, purchaseInvoiceDocSpec(), $company_id, $params);
 }
 
 function createPurchaseInvoice($conn, $input, $username, $company_id) {
@@ -342,36 +313,10 @@ function createPurchaseInvoice($conn, $input, $username, $company_id) {
 }
 
 function getDetailPurchaseInvoice($conn, $purchase_invoice_id, $company_id) {
-    $purchase_invoice_id = mysqli_real_escape_string($conn, $purchase_invoice_id);
-
-    $from   = APP_SCHEMA . ".purchase_invoice pi
-            LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id AND po.company_id = pi.company_id
-            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pi.supplier_id AND s.company_id = pi.company_id
-            LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = pi.term_id
-            LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = pi.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pi.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pi.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = pi.approved_by";
-    $result = mysqli_query($conn, "SELECT pi.*, po.po_display_number, s.supplier_name, pt.term_name, ps.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE pi.id = '$purchase_invoice_id' AND pi.company_id = '$company_id' AND pi.deleted_at IS NULL LIMIT 1");
-    if (!$result || mysqli_num_rows($result) === 0) {
-        jsonResponse(404, 'Purchase invoice not found');
+    $purchase_invoice = documentDetail($conn, purchaseInvoiceDocSpec(), $purchase_invoice_id, $company_id);
+    if ($purchase_invoice === null) {
         return;
     }
-
-    $purchase_invoice = mysqli_fetch_assoc($result);
-
-    $items_from   = APP_SCHEMA . ".purchase_invoice_item pii
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pii.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pii.updated_by";
-    $items_result = mysqli_query($conn, "SELECT pii.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
-            FROM $items_from WHERE pii.purchase_invoice_id = '$purchase_invoice_id' AND pii.deleted_at IS NULL ORDER BY pii.created_at ASC");
-    $purchase_invoice['items'] = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
 
     jsonResponse(200, 'Purchase invoice found', $purchase_invoice);
 }

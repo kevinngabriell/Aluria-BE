@@ -22,14 +22,16 @@ try {
 } catch (mysqli_sql_exception $e) {
     $probe = null;
 }
+// REQUIRE_DB_TESTS=1 mengubah SKIP menjadi FAIL (exit 1), sama seperti tests/security.
+$require_db = getenv('REQUIRE_DB_TESTS') === '1';
 if (!$probe) {
-    echo 'SKIP: MySQL tidak bisa dihubungi di ' . $host . ':' . $port . ' (set TEST_DB_HOST/PORT/USER/PASS)' . PHP_EOL;
-    exit(0);
+    echo ($require_db ? 'FAIL' : 'SKIP') . ': MySQL tidak bisa dihubungi di ' . $host . ':' . $port . ' (set TEST_DB_HOST/PORT/USER/PASS)' . PHP_EOL;
+    exit($require_db ? 1 : 0);
 }
 $schema_ok = mysqli_select_db($probe, $db);
 if (!$schema_ok) {
-    echo "SKIP: skema $db tidak ada di server ini" . PHP_EOL;
-    exit(0);
+    echo ($require_db ? 'FAIL' : 'SKIP') . ": skema $db tidak ada di server ini" . PHP_EOL;
+    exit($require_db ? 1 : 0);
 }
 
 $checks = [

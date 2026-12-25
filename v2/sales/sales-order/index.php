@@ -9,6 +9,7 @@ require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
+require_once __DIR__ . '/../../helpers/document_list.php'; // R2-BE-81: daftar dan detail dokumen
 require_once __DIR__ . '/../../helpers/ppn.php';
 require_once __DIR__ . '/../../helpers/document_item_input.php'; // BE-29, BE-65, BE-66: validasi item bersama
 require_once __DIR__ . '/../../helpers/warehouse_stock.php'; // R2-BE-17: resolveDocumentItemProduct() untuk ubah item
@@ -43,60 +44,29 @@ function generateSalesOrderNumber($conn, $company_id) {
     jsonResponse(200, 'Sales order number generated successfully', ['so_display_number' => $so_display_number]);
 }
 
+function salesOrderDocSpec($conn, string $company_id): array {
+    $s = APP_SCHEMA;
+    return [
+        'label'         => 'Sales order',
+        'plural'        => 'Sales orders',
+        'table'         => 'sales_order',
+        'alias'         => 'so',
+        'join'          => "LEFT JOIN $s.customer c ON c.id = so.customer_id AND c.company_id = so.company_id
+            LEFT JOIN $s.ppn_type pt ON pt.id = so.ppn_type_id
+            LEFT JOIN $s.sales_status ss ON ss.id = so.status_id",
+        'select'        => 'c.customer_name, pt.ppn_name, ss.status_name',
+        'search'        => [['so.so_display_number', 'prefix']],
+        'filters'       => ['status_id' => 'so.status_id', 'customer_id' => 'so.customer_id'],
+        'date'          => ['col' => 'so.so_date', 'from_suffix' => '', 'to_suffix' => ''],
+        'order'         => 'so.created_at DESC',
+        // R2-BE-77: kunci baris (product_id atau nama) dipakai untuk menghitung qty terkirim dan difakturkan.
+        'items'         => ['table' => 'sales_order_item', 'alias' => 'soi', 'fk' => 'sales_order_id', 'order' => 'soi.created_at ASC',
+                            'select' => documentLineKeySql($conn, $company_id, 'soi') . ' AS line_key'],
+    ];
+}
+
 function getAllSalesOrders($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
-    $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
-    $search = str_replace(['%', '_'], ['\%', '\_'], $search);
-
-    $where = "so.company_id = '$company_id' AND so.deleted_at IS NULL";
-    if ($search) {
-        $where .= " AND so.so_display_number LIKE '$search%'";
-    }
-    if (isset($params['status_id']) && trim($params['status_id']) !== '') {
-        $status_id = mysqli_real_escape_string($conn, $params['status_id']);
-        $where .= " AND so.status_id = '$status_id'";
-    }
-    if (isset($params['customer_id']) && trim($params['customer_id']) !== '') {
-        $customer_id = mysqli_real_escape_string($conn, $params['customer_id']);
-        $where .= " AND so.customer_id = '$customer_id'";
-    }
-    if (isset($params['date_from']) && trim($params['date_from']) !== '') {
-        $date_from = mysqli_real_escape_string($conn, $params['date_from']);
-        $where .= " AND so.so_date >= '$date_from'";
-    }
-    if (isset($params['date_to']) && trim($params['date_to']) !== '') {
-        $date_to = mysqli_real_escape_string($conn, $params['date_to']);
-        $where .= " AND so.so_date <= '$date_to'";
-    }
-
-    $from = APP_SCHEMA . ".sales_order so
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id AND c.company_id = so.company_id
-            LEFT JOIN " . APP_SCHEMA . ".ppn_type pt ON pt.id = so.ppn_type_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = so.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = so.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = so.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = so.approved_by";
-
-    $result       = mysqli_query($conn, "SELECT so.*, c.customer_name, pt.ppn_name, ss.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE $where ORDER BY so.created_at DESC" . sqlLimitClause($paging));
-    // BE-TRX-22: all WHERE conditions are on the base table, so COUNT does not need the joins.
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_order so WHERE $where");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
-
-    if ($result && mysqli_num_rows($result) > 0) {
-        jsonResponse(200, 'Sales orders found', [
-            'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    } else {
-        jsonResponse(200, 'Sales orders found', [
-            'data'       => [],
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    }
+    documentList($conn, salesOrderDocSpec($conn, $company_id), $company_id, $params);
 }
 
 function createSalesOrder($conn, $input, $username, $company_id) {
@@ -249,39 +219,13 @@ function createSalesOrder($conn, $input, $username, $company_id) {
 }
 
 function getDetailSalesOrder($conn, $sales_order_id, $company_id) {
-    $sales_order_id = mysqli_real_escape_string($conn, $sales_order_id);
-
-    $from = APP_SCHEMA . ".sales_order so
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id AND c.company_id = so.company_id
-            LEFT JOIN " . APP_SCHEMA . ".ppn_type pt ON pt.id = so.ppn_type_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = so.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = so.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = so.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = so.approved_by";
-
-    $result = mysqli_query($conn, "SELECT so.*, c.customer_name, pt.ppn_name, ss.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE so.id = '$sales_order_id' AND so.company_id = '$company_id' AND so.deleted_at IS NULL LIMIT 1");
-    if (!$result || mysqli_num_rows($result) === 0) {
-        jsonResponse(404, 'Sales order not found');
+    $sales_order = documentDetail($conn, salesOrderDocSpec($conn, $company_id), $sales_order_id, $company_id);
+    if ($sales_order === null) {
         return;
     }
 
-    $sales_order = mysqli_fetch_assoc($result);
-
-    $items_from   = APP_SCHEMA . ".sales_order_item soi
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = soi.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = soi.updated_by";
-    $line_key_sql = documentLineKeySql($conn, $company_id, 'soi');
-    $items_result = mysqli_query($conn, "SELECT soi.*, $line_key_sql AS line_key,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
-            FROM $items_from WHERE soi.sales_order_id = '$sales_order_id' AND soi.deleted_at IS NULL ORDER BY soi.created_at ASC");
-    $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
-
     // R2-BE-77: qty terkirim (bersih retur) dan qty difakturkan per baris, dari tiga agregasi per SO (bukan per item).
+    $items    = $sales_order['items'];
     $line_qty = salesOrderLineQuantities($conn, $company_id, $sales_order_id, $items);
     foreach ($items as &$item) {
         $qty = $line_qty[(string)$item['id']] ?? ['delivered_quantity' => '0', 'invoiced_quantity' => '0'];

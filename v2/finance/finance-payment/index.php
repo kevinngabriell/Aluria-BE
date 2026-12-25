@@ -980,6 +980,11 @@ function approveFinancePayment($conn, $finance_payment_id, $input, $username, $a
         txRollback($conn);
         jsonResponse($e->getCode(), $e->getMessage());
         return;
+    } catch (BusinessRuleException $e) {
+        // R2-BE-82: aturan bisnis (mis. periode akuntansi ditutup, 409) adalah kesalahan pengguna, bukan 500.
+        txRollback($conn);
+        jsonResponse($e->getCode(), $e->getMessage());
+        return;
     } catch (Exception $e) {
         txRollback($conn);
         error_log('Finance payment approval failed: ' . $e->getMessage());

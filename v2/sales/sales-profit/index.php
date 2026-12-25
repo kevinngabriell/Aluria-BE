@@ -8,6 +8,7 @@ require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
+require_once __DIR__ . '/../../helpers/document_list.php'; // R2-BE-81: daftar dan detail dokumen
 require_once __DIR__ . '/../../helpers/permission.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
@@ -21,65 +22,30 @@ function calculateSalesProfitTotal($conn, $sales_profit_id) {
     return $result ? (string)(mysqli_fetch_assoc($result)['total_profit'] ?? '0') : '0';
 }
 
+function salesProfitDocSpec(): array {
+    $s = APP_SCHEMA;
+    return [
+        'label'         => 'Sales profit',
+        'plural'        => 'Sales profits',
+        'table'         => 'sales_profit',
+        'alias'         => 'sp',
+        'join'          => "LEFT JOIN $s.sales_order so ON so.id = sp.sales_order_id
+            LEFT JOIN $s.customer c ON c.id = sp.customer_id
+            LEFT JOIN $s.sales_status ss ON ss.id = sp.status_id",
+        'select'        => 'so.so_display_number, c.customer_name, ss.status_name',
+        // BE-79: COUNT hanya butuh join SO (untuk filter nomor SO). Join lain tidak mengubah jumlah baris.
+        'count_join'    => " LEFT JOIN $s.sales_order so ON so.id = sp.sales_order_id",
+        'search'        => [['so.so_display_number', 'prefix']],
+        'filters'       => ['status_id' => 'sp.status_id', 'customer_id' => 'sp.customer_id', 'sales_order_id' => 'sp.sales_order_id'],
+        // Kolom created_at dipakai untuk rentang tanggal, dengan batas hari penuh.
+        'date'          => ['col' => 'sp.created_at', 'from_suffix' => ' 00:00:00', 'to_suffix' => ' 23:59:59'],
+        'order'         => 'sp.created_at DESC',
+        'items'         => ['table' => 'sales_profit_item', 'alias' => 'spi', 'fk' => 'sales_profit_id', 'order' => 'spi.created_at ASC'],
+    ];
+}
+
 function getAllSalesProfits($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
-    $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
-    $search = str_replace(['%', '_'], ['\%', '\_'], $search);
-
-    $where = "sp.company_id = '$company_id' AND sp.deleted_at IS NULL";
-    if ($search) {
-        $where .= " AND so.so_display_number LIKE '$search%'";
-    }
-    if (isset($params['status_id']) && trim($params['status_id']) !== '') {
-        $status_id = mysqli_real_escape_string($conn, $params['status_id']);
-        $where .= " AND sp.status_id = '$status_id'";
-    }
-    if (isset($params['customer_id']) && trim($params['customer_id']) !== '') {
-        $customer_id = mysqli_real_escape_string($conn, $params['customer_id']);
-        $where .= " AND sp.customer_id = '$customer_id'";
-    }
-    if (isset($params['sales_order_id']) && trim($params['sales_order_id']) !== '') {
-        $sales_order_id = mysqli_real_escape_string($conn, $params['sales_order_id']);
-        $where .= " AND sp.sales_order_id = '$sales_order_id'";
-    }
-    if (isset($params['date_from']) && trim($params['date_from']) !== '') {
-        $date_from = mysqli_real_escape_string($conn, $params['date_from']);
-        $where .= " AND sp.created_at >= '$date_from 00:00:00'";
-    }
-    if (isset($params['date_to']) && trim($params['date_to']) !== '') {
-        $date_to = mysqli_real_escape_string($conn, $params['date_to']);
-        $where .= " AND sp.created_at <= '$date_to 23:59:59'";
-    }
-
-    $from = APP_SCHEMA . ".sales_profit sp
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = sp.sales_order_id
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = sp.customer_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sp.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sp.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sp.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = sp.approved_by";
-
-    $result       = mysqli_query($conn, "SELECT sp.*, so.so_display_number, c.customer_name, ss.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE $where ORDER BY sp.created_at DESC" . sqlLimitClause($paging));
-    // BE-79: COUNT hanya butuh join SO (untuk filter nomor SO). Join lain tidak mengubah jumlah baris.
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_profit sp
-        LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = sp.sales_order_id WHERE $where");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
-
-    if ($result && mysqli_num_rows($result) > 0) {
-        jsonResponse(200, 'Sales profits found', [
-            'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    } else {
-        jsonResponse(200, 'Sales profits found', [
-            'data'       => [],
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    }
+    documentList($conn, salesProfitDocSpec(), $company_id, $params);
 }
 
 function createSalesProfit($conn, $input, $username, $company_id) {
@@ -203,35 +169,10 @@ function createSalesProfit($conn, $input, $username, $company_id) {
 }
 
 function getDetailSalesProfit($conn, $sales_profit_id, $company_id) {
-    $sales_profit_id = mysqli_real_escape_string($conn, $sales_profit_id);
-
-    $from   = APP_SCHEMA . ".sales_profit sp
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = sp.sales_order_id
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = sp.customer_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sp.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sp.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sp.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = sp.approved_by";
-    $result = mysqli_query($conn, "SELECT sp.*, so.so_display_number, c.customer_name, ss.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE sp.id = '$sales_profit_id' AND sp.company_id = '$company_id' AND sp.deleted_at IS NULL LIMIT 1");
-    if (!$result || mysqli_num_rows($result) === 0) {
-        jsonResponse(404, 'Sales profit not found');
+    $sales_profit = documentDetail($conn, salesProfitDocSpec(), $sales_profit_id, $company_id);
+    if ($sales_profit === null) {
         return;
     }
-
-    $sales_profit = mysqli_fetch_assoc($result);
-
-    $items_from   = APP_SCHEMA . ".sales_profit_item spi
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = spi.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = spi.updated_by";
-    $items_result = mysqli_query($conn, "SELECT spi.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
-            FROM $items_from WHERE spi.sales_profit_id = '$sales_profit_id' AND spi.deleted_at IS NULL ORDER BY spi.created_at ASC");
-    $sales_profit['items'] = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
 
     jsonResponse(200, 'Sales profit found', $sales_profit);
 }

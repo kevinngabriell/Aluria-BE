@@ -105,6 +105,16 @@ function getAllFinanceTransactions($conn, $company_id, $params) {
 }
 
 function createFinanceTransaction($conn, $input, $username, $company_id) {
+    // R2-BE-82: nilai skalar yang dikirim sebagai array/objek (JSON bentuk salah) harus 400. Tanpa ini,
+    // (string) dan mysqli_real_escape_string() memicu warning/TypeError dan berakhir sebagai 500.
+    foreach (['bank_account_id', 'transaction_date', 'amount', 'finance_category_id', 'transfer_to_bank_account_id',
+              'exchange_rate', 'voucher_number', 'memo', 'cheque_number', 'payee'] as $field) {
+        if (isset($input[$field]) && !is_scalar($input[$field])) {
+            jsonResponse(400, "$field must be a string or number");
+            return;
+        }
+    }
+
     // BE-96: kategori transfer tidak punya rincian akun; kakinya adalah rekening tujuan.
     $kind        = financeVoucherKindOf($conn, isset($input['finance_category_id']) ? (string)$input['finance_category_id'] : null);
     $is_transfer = $kind === 'transfer';
@@ -141,6 +151,16 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
 
     $detail_sum = '0';
     foreach ($input['details'] as $detail) {
+        if (!is_array($detail)) {
+            jsonResponse(400, 'details must be objects');
+            return;
+        }
+        foreach (['account_code_id', 'amount', 'memo'] as $field) {
+            if (isset($detail[$field]) && !is_scalar($detail[$field])) {
+                jsonResponse(400, "details.$field must be a string or number");
+                return;
+            }
+        }
         $detail_required = ['account_code_id', 'amount'];
         foreach ($detail_required as $field) {
             if (!isset($detail[$field]) || (is_string($detail[$field]) && trim($detail[$field]) === '')) {
@@ -256,8 +276,16 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
 
         insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, 'created', $username);
         txCommit($conn);
+    } catch (Exception $e) {
+        txRollback($conn);
+        jsonResponse(500, 'Failed to create finance transaction', safeErrorResponse($e));
+        return;
+    }
 
-        $voucher_display = isset($input['voucher_number']) && trim($input['voucher_number']) !== '' ? trim($input['voucher_number']) : $finance_transaction_id;
+    // R2-BE-82: notifikasi dikirim sesudah commit. Voucher sudah tersimpan, jadi kegagalan notifikasi hanya
+    // dicatat dan tidak membalas 500 (sebelumnya klien menerima 500 untuk voucher yang sebenarnya berhasil).
+    $voucher_display = isset($input['voucher_number']) && trim($input['voucher_number']) !== '' ? trim($input['voucher_number']) : $finance_transaction_id;
+    try {
         notify($conn, [
             'company_id'         => $company_id,
             'type'               => 'approval_pending',
@@ -268,12 +296,11 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
             'created_by'         => $username,
             'recipients'         => resolveApprovalRecipients($conn, $company_id, 'finance_transaction'),
         ]);
-
-        jsonResponse(201, 'Finance transaction created successfully', ['finance_transaction_id' => $finance_transaction_id]);
     } catch (Exception $e) {
-        txRollback($conn);
-        jsonResponse(500, 'Failed to create finance transaction', safeErrorResponse($e));
+        error_log('Finance transaction approval notification failed: ' . $e->getMessage());
     }
+
+    jsonResponse(201, 'Finance transaction created successfully', ['finance_transaction_id' => $finance_transaction_id]);
 }
 
 function getDetailFinanceTransaction($conn, $finance_transaction_id, $company_id) {

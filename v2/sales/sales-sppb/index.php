@@ -8,6 +8,7 @@ require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
+require_once __DIR__ . '/../../helpers/document_list.php'; // R2-BE-81: daftar dan detail dokumen
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/warehouse_stock.php'; // R2-BE-17: resolveDocumentItemProduct() untuk revisi item
 
@@ -29,64 +30,27 @@ function generateSalesSppbNumber($conn, $company_id) {
     jsonResponse(200, 'Sales SPPB number generated successfully', ['sppb_display_number' => $sppb_display_number]);
 }
 
+function salesSppbDocSpec(): array {
+    $s = APP_SCHEMA;
+    return [
+        'label'         => 'Sales SPPB',
+        'plural'        => 'Sales SPPBs',
+        'table'         => 'sales_sppb',
+        'alias'         => 'ssp',
+        'join'          => "LEFT JOIN $s.customer c ON c.id = ssp.customer_id AND c.company_id = ssp.company_id
+            LEFT JOIN $s.sales_order so ON so.id = ssp.sales_order_id AND so.company_id = ssp.company_id
+            LEFT JOIN $s.sales_status ss ON ss.id = ssp.status_id",
+        'select'        => 'c.customer_name, so.so_display_number, ss.status_name',
+        'search'        => [['ssp.sppb_display_number', 'prefix']],
+        'filters'       => ['status_id' => 'ssp.status_id', 'customer_id' => 'ssp.customer_id', 'sales_order_id' => 'ssp.sales_order_id'],
+        'date'          => ['col' => 'ssp.sppb_date', 'from_suffix' => '', 'to_suffix' => ''],
+        'order'         => 'ssp.created_at DESC',
+        'items'         => ['table' => 'sales_sppb_item', 'alias' => 'sspi', 'fk' => 'sales_sppb_id', 'order' => 'sspi.created_at ASC'],
+    ];
+}
+
 function getAllSalesSppbs($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
-    $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
-    $search = str_replace(['%', '_'], ['\%', '\_'], $search);
-
-    $where = "ssp.company_id = '$company_id' AND ssp.deleted_at IS NULL";
-    if ($search) {
-        $where .= " AND ssp.sppb_display_number LIKE '$search%'";
-    }
-    if (isset($params['status_id']) && trim($params['status_id']) !== '') {
-        $status_id = mysqli_real_escape_string($conn, $params['status_id']);
-        $where .= " AND ssp.status_id = '$status_id'";
-    }
-    if (isset($params['customer_id']) && trim($params['customer_id']) !== '') {
-        $customer_id = mysqli_real_escape_string($conn, $params['customer_id']);
-        $where .= " AND ssp.customer_id = '$customer_id'";
-    }
-    if (isset($params['sales_order_id']) && trim($params['sales_order_id']) !== '') {
-        $sales_order_id = mysqli_real_escape_string($conn, $params['sales_order_id']);
-        $where .= " AND ssp.sales_order_id = '$sales_order_id'";
-    }
-    if (isset($params['date_from']) && trim($params['date_from']) !== '') {
-        $date_from = mysqli_real_escape_string($conn, $params['date_from']);
-        $where .= " AND ssp.sppb_date >= '$date_from'";
-    }
-    if (isset($params['date_to']) && trim($params['date_to']) !== '') {
-        $date_to = mysqli_real_escape_string($conn, $params['date_to']);
-        $where .= " AND ssp.sppb_date <= '$date_to'";
-    }
-
-    $from = APP_SCHEMA . ".sales_sppb ssp
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = ssp.customer_id AND c.company_id = ssp.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = ssp.sales_order_id AND so.company_id = ssp.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = ssp.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = ssp.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = ssp.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = ssp.approved_by";
-
-    $result       = mysqli_query($conn, "SELECT ssp.*, c.customer_name, so.so_display_number, ss.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE $where ORDER BY ssp.created_at DESC" . sqlLimitClause($paging));
-    // BE-79: semua kondisi WHERE ada di tabel utama, jadi COUNT tidak perlu join.
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_sppb ssp WHERE $where");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
-
-    if ($result && mysqli_num_rows($result) > 0) {
-        jsonResponse(200, 'Sales SPPBs found', [
-            'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    } else {
-        jsonResponse(200, 'Sales SPPBs found', [
-            'data'       => [],
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    }
+    documentList($conn, salesSppbDocSpec(), $company_id, $params);
 }
 
 function createSalesSppb($conn, $input, $username, $company_id) {
@@ -234,35 +198,10 @@ function createSalesSppb($conn, $input, $username, $company_id) {
 }
 
 function getDetailSalesSppb($conn, $sales_sppb_id, $company_id) {
-    $sales_sppb_id = mysqli_real_escape_string($conn, $sales_sppb_id);
-
-    $from   = APP_SCHEMA . ".sales_sppb ssp
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = ssp.customer_id AND c.company_id = ssp.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = ssp.sales_order_id AND so.company_id = ssp.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = ssp.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = ssp.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = ssp.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = ssp.approved_by";
-    $result = mysqli_query($conn, "SELECT ssp.*, c.customer_name, so.so_display_number, ss.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE ssp.id = '$sales_sppb_id' AND ssp.company_id = '$company_id' AND ssp.deleted_at IS NULL LIMIT 1");
-    if (!$result || mysqli_num_rows($result) === 0) {
-        jsonResponse(404, 'Sales SPPB not found');
+    $sales_sppb = documentDetail($conn, salesSppbDocSpec(), $sales_sppb_id, $company_id);
+    if ($sales_sppb === null) {
         return;
     }
-
-    $sales_sppb = mysqli_fetch_assoc($result);
-
-    $items_from   = APP_SCHEMA . ".sales_sppb_item sspi
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sspi.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sspi.updated_by";
-    $items_result = mysqli_query($conn, "SELECT sspi.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
-            FROM $items_from WHERE sspi.sales_sppb_id = '$sales_sppb_id' AND sspi.deleted_at IS NULL ORDER BY sspi.created_at ASC");
-    $sales_sppb['items'] = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
 
     jsonResponse(200, 'Sales SPPB found', $sales_sppb);
 }

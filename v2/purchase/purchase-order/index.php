@@ -4,6 +4,7 @@ require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
+require_once __DIR__ . '/../../helpers/document_list.php'; // R2-BE-81: daftar dan detail dokumen
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/document_state.php';
 require_once __DIR__ . '/../../helpers/document_void.php'; // R2-BE-76: tutup PO
@@ -109,79 +110,39 @@ function updateShippingMarksDefault($conn, $input, $username, $company_id) {
     jsonResponse(200, 'Shipping marks default updated successfully', ['shipping_marks_default' => $shipping_marks_default]);
 }
 
+function purchaseOrderDocSpec(): array {
+    $s = APP_SCHEMA;
+    return [
+        'label'         => 'Purchase order',
+        'plural'        => 'Purchase orders',
+        'table'         => 'purchase_order',
+        'alias'         => 'po',
+        'max_page_size' => MASTER_LIST_MAX_PAGE_SIZE,
+        'join'          => "LEFT JOIN $s.supplier s ON s.id = po.supplier_id AND s.company_id = po.company_id
+            LEFT JOIN $s.purchase_status ps ON ps.id = po.status_id
+            LEFT JOIN $s.payment_term pt ON pt.id = po.term_id
+            LEFT JOIN $s.payment_method pm ON pm.id = po.payment_method_id
+            LEFT JOIN $s.origin o ON o.id = po.origin_id
+            LEFT JOIN $s.purchase_type pty ON pty.id = po.type_id
+            LEFT JOIN $s.currency cur ON cur.id = po.currency_id
+            LEFT JOIN $s.ppn_type ppn ON ppn.id = po.ppn_type_id
+            LEFT JOIN $s.shipment_period sp ON sp.id = po.shipment_period_id",
+        'select'        => 's.supplier_name, ps.status_name, pt.term_name, pm.method_name, o.origin_name, pty.type_name, cur.currency_code, cur.currency_name, ppn.ppn_name, sp.period_name',
+        // BE-TRX-22: COUNT hanya join supplier dan origin (dipakai pencarian). Join lain many-to-one, tidak mengubah jumlah.
+        'count_join'    => " LEFT JOIN $s.supplier s ON s.id = po.supplier_id AND s.company_id = po.company_id
+            LEFT JOIN $s.origin o ON o.id = po.origin_id",
+        'search'        => [['po.po_display_number', 'prefix'], ['s.supplier_name', 'contains'], ['o.origin_name', 'contains']],
+        'search_escape' => true,
+        'filters'       => ['status_id' => 'po.status_id', 'supplier_id' => 'po.supplier_id', 'type_id' => 'po.type_id'],
+        'date'          => ['col' => 'po.po_date', 'from_suffix' => '', 'to_suffix' => ''],
+        'order'         => 'po.created_at DESC',
+        'items'         => ['table' => 'purchase_order_item', 'alias' => 'poi', 'fk' => 'purchase_order_id', 'order' => 'poi.created_at ASC'],
+    ];
+}
+
 function getAllPurchaseOrders($conn, $company_id, $params) {
     // R2-FE-20: daftar PO (mis. di halaman supplier) boleh meminta page size sampai 100, bukan 15 diam-diam.
-    // Respons selalu memuat pagination.total dan pagination.limit yang dipakai, sehingga pemanggil tahu batasnya.
-    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
-    $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
-    $search = str_replace(['%', '_'], ['\%', '\_'], $search);
-
-    $where = "po.company_id = '$company_id' AND po.deleted_at IS NULL";
-    if ($search) {
-        $where .= " AND (po.po_display_number LIKE '$search%' ESCAPE '\\\\'
-                      OR s.supplier_name LIKE '%$search%' ESCAPE '\\\\'
-                      OR o.origin_name LIKE '%$search%' ESCAPE '\\\\')";
-    }
-    if (isset($params['status_id']) && trim($params['status_id']) !== '') {
-        $status_id = mysqli_real_escape_string($conn, $params['status_id']);
-        $where .= " AND po.status_id = '$status_id'";
-    }
-    if (isset($params['supplier_id']) && trim($params['supplier_id']) !== '') {
-        $supplier_id = mysqli_real_escape_string($conn, $params['supplier_id']);
-        $where .= " AND po.supplier_id = '$supplier_id'";
-    }
-    if (isset($params['type_id']) && trim($params['type_id']) !== '') {
-        $type_id = mysqli_real_escape_string($conn, $params['type_id']);
-        $where .= " AND po.type_id = '$type_id'";
-    }
-    if (isset($params['date_from']) && trim($params['date_from']) !== '') {
-        $date_from = mysqli_real_escape_string($conn, $params['date_from']);
-        $where .= " AND po.po_date >= '$date_from'";
-    }
-    if (isset($params['date_to']) && trim($params['date_to']) !== '') {
-        $date_to = mysqli_real_escape_string($conn, $params['date_to']);
-        $where .= " AND po.po_date <= '$date_to'";
-    }
-
-    $from = APP_SCHEMA . ".purchase_order po
-            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id AND s.company_id = po.company_id
-            LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = po.status_id
-            LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = po.term_id
-            LEFT JOIN " . APP_SCHEMA . ".payment_method pm ON pm.id = po.payment_method_id
-            LEFT JOIN " . APP_SCHEMA . ".origin o ON o.id = po.origin_id
-            LEFT JOIN " . APP_SCHEMA . ".purchase_type pty ON pty.id = po.type_id
-            LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
-            LEFT JOIN " . APP_SCHEMA . ".ppn_type ppn ON ppn.id = po.ppn_type_id
-            LEFT JOIN " . APP_SCHEMA . ".shipment_period sp ON sp.id = po.shipment_period_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = po.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = po.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = po.approved_by";
-
-    $result       = mysqli_query($conn, "SELECT po.*, s.supplier_name, ps.status_name, pt.term_name, pm.method_name,
-            o.origin_name, pty.type_name, cur.currency_code, cur.currency_name, ppn.ppn_name, sp.period_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE $where ORDER BY po.created_at DESC " . sqlLimitClause($paging));
-    // BE-TRX-22: COUNT only joins what WHERE uses (search on supplier and origin). The other joins are
-    // many-to-one on id and do not change the row count, so they are skipped.
-    $count_from   = APP_SCHEMA . ".purchase_order po
-            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id AND s.company_id = po.company_id
-            LEFT JOIN " . APP_SCHEMA . ".origin o ON o.id = po.origin_id";
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $count_from WHERE $where");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
-
-    if ($result && mysqli_num_rows($result) > 0) {
-        jsonResponse(200, 'Purchase orders found', [
-            'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    } else {
-        jsonResponse(200, 'Purchase orders found', [
-            'data'       => [],
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    }
+    documentList($conn, purchaseOrderDocSpec(), $company_id, $params);
 }
 
 function createPurchaseOrder($conn, $input, $username, $company_id) {
@@ -345,42 +306,10 @@ function createPurchaseOrder($conn, $input, $username, $company_id) {
 }
 
 function getDetailPurchaseOrder($conn, $purchase_order_id, $company_id) {
-    $purchase_order_id = mysqli_real_escape_string($conn, $purchase_order_id);
-
-    $from   = APP_SCHEMA . ".purchase_order po
-            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id AND s.company_id = po.company_id
-            LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = po.status_id
-            LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = po.term_id
-            LEFT JOIN " . APP_SCHEMA . ".payment_method pm ON pm.id = po.payment_method_id
-            LEFT JOIN " . APP_SCHEMA . ".origin o ON o.id = po.origin_id
-            LEFT JOIN " . APP_SCHEMA . ".purchase_type pty ON pty.id = po.type_id
-            LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
-            LEFT JOIN " . APP_SCHEMA . ".ppn_type ppn ON ppn.id = po.ppn_type_id
-            LEFT JOIN " . APP_SCHEMA . ".shipment_period sp ON sp.id = po.shipment_period_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = po.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = po.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = po.approved_by";
-    $result = mysqli_query($conn, "SELECT po.*, s.supplier_name, ps.status_name, pt.term_name, pm.method_name,
-            o.origin_name, pty.type_name, cur.currency_code, cur.currency_name, ppn.ppn_name, sp.period_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE po.id = '$purchase_order_id' AND po.company_id = '$company_id' AND po.deleted_at IS NULL LIMIT 1");
-    if (!$result || mysqli_num_rows($result) === 0) {
-        jsonResponse(404, 'Purchase order not found');
+    $purchase_order = documentDetail($conn, purchaseOrderDocSpec(), $purchase_order_id, $company_id);
+    if ($purchase_order === null) {
         return;
     }
-
-    $purchase_order = mysqli_fetch_assoc($result);
-
-    $items_from   = APP_SCHEMA . ".purchase_order_item poi
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = poi.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = poi.updated_by";
-    $items_result = mysqli_query($conn, "SELECT poi.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
-            FROM $items_from WHERE poi.purchase_order_id = '$purchase_order_id' AND poi.deleted_at IS NULL ORDER BY poi.created_at ASC");
-    $purchase_order['items'] = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
 
     // FE-PAGE-13: qty yang sudah diterima per item, dari penerimaan barang aktif (tidak Rejected/Voided).
     // Dicocokkan per nama produk yang dinormalisasi, sama dengan validasi BE-TRX-16 (documentChildTotals).

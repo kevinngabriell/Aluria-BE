@@ -9,6 +9,8 @@
 // - Field header bersifat opsional; yang dikirim saja yang diubah dan divalidasi.
 // - items wajib berisi SEMUA item aktif (diubah). Item yang dihapus didaftarkan di removed_item_ids.
 //   Item aktif yang tidak terdaftar di keduanya ditolak (400), supaya tidak ada item yang terlewat.
+// - Item tanpa id adalah item baru (R2-BE-78): wajib menyebut produk, packaging_size, quantity, dan unit_price.
+//   Vat dan total-nya dihitung dari ppn_type PO, sama seperti createPurchaseOrderItem.
 // - Vat dan total item dihitung ulang server-side (FE-PAGE-02).
 
 function revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $username, $company_id) {
@@ -58,31 +60,37 @@ function revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $userna
     $rows = [];
     $seen = [];
     foreach ($items as $i => $item) {
-        if (!is_array($item) || trim((string)($item['id'] ?? '')) === '') {
-            jsonResponse(400, "items[$i].id is required");
-            return;
+        if (!is_array($item)) { jsonResponse(400, "items[$i] must be an object"); return; }
+        // R2-BE-78: item tanpa id adalah item baru.
+        $item_id = trim((string)($item['id'] ?? ''));
+        $is_new  = $item_id === '';
+        if (!$is_new) {
+            if (isset($seen[$item_id])) {
+                jsonResponse(400, "items[$i].id is duplicated");
+                return;
+            }
+            $seen[$item_id] = true;
         }
-        $item_id = trim((string)$item['id']);
-        if (isset($seen[$item_id])) {
-            jsonResponse(400, "items[$i].id is duplicated");
-            return;
-        }
-        $seen[$item_id] = true;
 
         // R2-BE-17: product_id dan nama ditulis bersama dari master. Produk dicari lewat product_id bila dikirim,
         // bila tidak lewat nama. Dengan begitu id dan nama tidak pernah berbeda di satu baris.
         $product = null;
-        if (array_key_exists('product_name', $item) || array_key_exists('product_id', $item)) {
+        if ($is_new || array_key_exists('product_name', $item) || array_key_exists('product_id', $item)) {
             $product = resolveDocumentItemProduct($conn, $company_id, $item['product_id'] ?? null, $item['product_name'] ?? null);
             if ($product === null) { jsonResponse(404, 'Product not found'); return; }
             if ($product['product_name'] === '') { jsonResponse(400, "items[$i].product_name cannot be empty"); return; }
         }
-        $rows[] = [
-            'id'           => $item_id,
-            'product'      => $product,
-            'quantity'     => sqlPositiveDecimal((string)($item['quantity'] ?? ''), "items[$i].quantity"),
-            'unit_price'   => sqlDecimal((string)($item['unit_price'] ?? ''), "items[$i].unit_price", false),
+        $row = [
+            'id'             => $is_new ? null : $item_id,
+            'product'        => $product,
+            'quantity'       => sqlPositiveDecimal((string)($item['quantity'] ?? ''), "items[$i].quantity"),
+            'unit_price'     => sqlDecimal((string)($item['unit_price'] ?? ''), "items[$i].unit_price", false),
+            'packaging_size' => null,
         ];
+        if ($is_new) {
+            $row['packaging_size'] = sqlDecimal((string)($item['packaging_size'] ?? ''), "items[$i].packaging_size");
+        }
+        $rows[] = $row;
     }
 
     $removed_ids = [];
@@ -141,8 +149,11 @@ function revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $userna
                 }
             }
 
-            // 3. Edit item
+            // 3. Edit item (item baru dibuat di langkah 5)
             foreach ($rows as $row) {
+                if ($row['id'] === null) {
+                    continue;
+                }
                 $item_sql = mysqli_real_escape_string($conn, $row['id']);
                 $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_order_item
                     WHERE id = '$item_sql' AND purchase_order_id = '$id_sql' AND deleted_at IS NULL LIMIT 1");
@@ -179,6 +190,23 @@ function revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $userna
                 if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_order_item
                         SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now'
                         WHERE id = '$item_sql' AND purchase_order_id = '$id_sql'")) {
+                    throw new Exception(mysqli_error($conn));
+                }
+            }
+
+            // 5. Item baru (R2-BE-78): vat dan total dari ppn_type PO, sama seperti createPurchaseOrderItem.
+            foreach ($rows as $row) {
+                if ($row['id'] !== null) {
+                    continue;
+                }
+                $amounts  = purchaseLineAmounts($conn, $ppn_type_id, $row['quantity'], $row['unit_price']);
+                $new_id   = generateUUID();
+                $name_sql = mysqli_real_escape_string($conn, $row['product']['product_name']);
+                $pid_sql  = $row['product']['product_id'] !== null ? "'" . mysqli_real_escape_string($conn, $row['product']['product_id']) . "'" : 'NULL';
+                if (!mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".purchase_order_item
+                        (id, purchase_order_id, product_name, product_id, quantity, packaging_size, unit_price, vat, total, created_by, created_at)
+                        VALUES ('$new_id', '$id_sql', '$name_sql', $pid_sql, {$row['quantity']}, {$row['packaging_size']}, {$row['unit_price']},
+                                '{$amounts['vat']}', '{$amounts['total']}', '$user_sql', '$now')")) {
                     throw new Exception(mysqli_error($conn));
                 }
             }

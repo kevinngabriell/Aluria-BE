@@ -10,6 +10,7 @@ require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
+require_once __DIR__ . '/../../helpers/document_list.php'; // R2-BE-81: daftar dan detail dokumen
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/warehouse_stock.php';
 require_once __DIR__ . '/../../helpers/document_common.php';
@@ -51,64 +52,27 @@ function generateSalesDeliveryNumber($conn, $company_id) {
     jsonResponse(200, 'Sales delivery number generated successfully', ['do_display_number' => $do_display_number]);
 }
 
+function salesDeliveryDocSpec(): array {
+    $s = APP_SCHEMA;
+    return [
+        'label'         => 'Sales delivery',
+        'plural'        => 'Sales deliveries',
+        'table'         => 'sales_delivery',
+        'alias'         => 'sd',
+        'join'          => "LEFT JOIN $s.customer c ON c.id = sd.customer_id AND c.company_id = sd.company_id
+            LEFT JOIN $s.sales_order so ON so.id = sd.sales_order_id AND so.company_id = sd.company_id
+            LEFT JOIN $s.sales_status ss ON ss.id = sd.status_id",
+        'select'        => 'c.customer_name, so.so_display_number, ss.status_name',
+        'search'        => [['sd.do_display_number', 'prefix']],
+        'filters'       => ['status_id' => 'sd.status_id', 'customer_id' => 'sd.customer_id', 'sales_order_id' => 'sd.sales_order_id'],
+        'date'          => ['col' => 'sd.delivery_date', 'from_suffix' => '', 'to_suffix' => ''],
+        'order'         => 'sd.created_at DESC',
+        'items'         => ['table' => 'sales_delivery_item', 'alias' => 'sdi', 'fk' => 'sales_delivery_id', 'order' => 'sdi.created_at ASC'],
+    ];
+}
+
 function getAllSalesDeliveries($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
-    $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
-    $search = str_replace(['%', '_'], ['\%', '\_'], $search);
-
-    $where = "sd.company_id = '$company_id' AND sd.deleted_at IS NULL";
-    if ($search) {
-        $where .= " AND sd.do_display_number LIKE '$search%'";
-    }
-    if (isset($params['status_id']) && trim($params['status_id']) !== '') {
-        $status_id = mysqli_real_escape_string($conn, $params['status_id']);
-        $where .= " AND sd.status_id = '$status_id'";
-    }
-    if (isset($params['customer_id']) && trim($params['customer_id']) !== '') {
-        $customer_id = mysqli_real_escape_string($conn, $params['customer_id']);
-        $where .= " AND sd.customer_id = '$customer_id'";
-    }
-    if (isset($params['sales_order_id']) && trim($params['sales_order_id']) !== '') {
-        $sales_order_id = mysqli_real_escape_string($conn, $params['sales_order_id']);
-        $where .= " AND sd.sales_order_id = '$sales_order_id'";
-    }
-    if (isset($params['date_from']) && trim($params['date_from']) !== '') {
-        $date_from = mysqli_real_escape_string($conn, $params['date_from']);
-        $where .= " AND sd.delivery_date >= '$date_from'";
-    }
-    if (isset($params['date_to']) && trim($params['date_to']) !== '') {
-        $date_to = mysqli_real_escape_string($conn, $params['date_to']);
-        $where .= " AND sd.delivery_date <= '$date_to'";
-    }
-
-    $from = APP_SCHEMA . ".sales_delivery sd
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = sd.customer_id AND c.company_id = sd.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = sd.sales_order_id AND so.company_id = sd.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sd.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sd.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sd.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = sd.approved_by";
-
-    $result       = mysqli_query($conn, "SELECT sd.*, c.customer_name, so.so_display_number, ss.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE $where ORDER BY sd.created_at DESC" . sqlLimitClause($paging));
-    // BE-TRX-22: all WHERE conditions are on the base table, so COUNT does not need the joins.
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_delivery sd WHERE $where");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
-
-    if ($result && mysqli_num_rows($result) > 0) {
-        jsonResponse(200, 'Sales deliveries found', [
-            'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    } else {
-        jsonResponse(200, 'Sales deliveries found', [
-            'data'       => [],
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    }
+    documentList($conn, salesDeliveryDocSpec(), $company_id, $params);
 }
 
 function createSalesDelivery($conn, $input, $username, $company_id) {
@@ -283,35 +247,10 @@ function createSalesDelivery($conn, $input, $username, $company_id) {
 }
 
 function getDetailSalesDelivery($conn, $sales_delivery_id, $company_id) {
-    $sales_delivery_id = mysqli_real_escape_string($conn, $sales_delivery_id);
-
-    $from   = APP_SCHEMA . ".sales_delivery sd
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = sd.customer_id AND c.company_id = sd.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = sd.sales_order_id AND so.company_id = sd.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sd.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sd.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sd.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = sd.approved_by";
-    $result = mysqli_query($conn, "SELECT sd.*, c.customer_name, so.so_display_number, ss.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE sd.id = '$sales_delivery_id' AND sd.company_id = '$company_id' AND sd.deleted_at IS NULL LIMIT 1");
-    if (!$result || mysqli_num_rows($result) === 0) {
-        jsonResponse(404, 'Sales delivery not found');
+    $sales_delivery = documentDetail($conn, salesDeliveryDocSpec(), $sales_delivery_id, $company_id);
+    if ($sales_delivery === null) {
         return;
     }
-
-    $sales_delivery = mysqli_fetch_assoc($result);
-
-    $items_from   = APP_SCHEMA . ".sales_delivery_item sdi
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sdi.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sdi.updated_by";
-    $items_result = mysqli_query($conn, "SELECT sdi.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
-            FROM $items_from WHERE sdi.sales_delivery_id = '$sales_delivery_id' AND sdi.deleted_at IS NULL ORDER BY sdi.created_at ASC");
-    $sales_delivery['items'] = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
 
     jsonResponse(200, 'Sales delivery found', $sales_delivery);
 }

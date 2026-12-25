@@ -8,6 +8,7 @@ require_once __DIR__ . '/../../helpers/document_void.php'; // R2-BE-76: void pen
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
+require_once __DIR__ . '/../../helpers/document_list.php'; // R2-BE-81: daftar dan detail dokumen
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/word_export.php';
@@ -126,66 +127,37 @@ function getPurchaseReceiveLotsByItemIds($conn, array $item_ids): array {
     return $by_item;
 }
 
+function purchaseReceiveDocSpec(): array {
+    $s = APP_SCHEMA;
+    $joins = "LEFT JOIN $s.supplier s ON s.id = pr.supplier_id AND s.company_id = pr.company_id
+            LEFT JOIN $s.ship_via sv ON sv.id = pr.ship_via_id
+            LEFT JOIN $s.purchase_status ps ON ps.id = pr.status_id";
+    return [
+        'label'         => 'Purchase receive',
+        'plural'        => 'Purchase receives',
+        'table'         => 'purchase_receive',
+        'alias'         => 'pr',
+        'join'          => "LEFT JOIN $s.purchase_order po ON pr.purchase_order_id = po.id
+            $joins",
+        // Detail mencocokkan induk dengan company, daftar tidak. Dipertahankan apa adanya.
+        'detail_join'   => "LEFT JOIN $s.purchase_order po ON po.id = pr.purchase_order_id AND po.company_id = pr.company_id
+            $joins",
+        // FE-68: status PO ikut di daftar agar FE tidak mengambil PO satu per satu.
+        'select'        => 'po.po_display_number, po.status_id AS po_status_id, s.supplier_name, sv.ship_name, ps.status_name',
+        'detail_select' => 'po.po_display_number, s.supplier_name, sv.ship_name, ps.status_name',
+        // BE-79: COUNT hanya butuh join PO (untuk filter nomor PO).
+        'count_join'    => " LEFT JOIN $s.purchase_order po ON pr.purchase_order_id = po.id",
+        'search'        => [['po.po_display_number', 'prefix']],
+        'search_escape' => true,
+        'filters'       => ['purchase_order_id' => 'pr.purchase_order_id', 'supplier_id' => 'pr.supplier_id', 'status_id' => 'pr.status_id'],
+        'date'          => ['col' => 'pr.receiving_date', 'from_suffix' => '', 'to_suffix' => ''],
+        'order'         => 'pr.created_at DESC',
+        'items'         => ['table' => 'purchase_receive_item', 'alias' => 'pri', 'fk' => 'purchase_receive_id', 'order' => 'pri.created_at ASC'],
+    ];
+}
+
 function getAllPurchaseReceives($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
-    $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
-    $search = str_replace(['%', '_'], ['\%', '\_'], $search);
-
-    $where = "pr.company_id = '$company_id' AND pr.deleted_at IS NULL";
-    if ($search) {
-        $where .= " AND po.po_display_number LIKE '$search%' ESCAPE '\\\\'";
-    }
-    if (isset($params['purchase_order_id']) && trim($params['purchase_order_id']) !== '') {
-        $purchase_order_id = mysqli_real_escape_string($conn, $params['purchase_order_id']);
-        $where .= " AND pr.purchase_order_id = '$purchase_order_id'";
-    }
-    if (isset($params['supplier_id']) && trim($params['supplier_id']) !== '') {
-        $supplier_id = mysqli_real_escape_string($conn, $params['supplier_id']);
-        $where .= " AND pr.supplier_id = '$supplier_id'";
-    }
-    if (isset($params['status_id']) && trim($params['status_id']) !== '') {
-        $status_id = mysqli_real_escape_string($conn, $params['status_id']);
-        $where .= " AND pr.status_id = '$status_id'";
-    }
-    if (isset($params['date_from']) && trim($params['date_from']) !== '') {
-        $date_from = mysqli_real_escape_string($conn, $params['date_from']);
-        $where .= " AND pr.receiving_date >= '$date_from'";
-    }
-    if (isset($params['date_to']) && trim($params['date_to']) !== '') {
-        $date_to = mysqli_real_escape_string($conn, $params['date_to']);
-        $where .= " AND pr.receiving_date <= '$date_to'";
-    }
-
-    $from = APP_SCHEMA . ".purchase_receive pr LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON pr.purchase_order_id = po.id
-            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pr.supplier_id AND s.company_id = pr.company_id
-            LEFT JOIN " . APP_SCHEMA . ".ship_via sv ON sv.id = pr.ship_via_id
-            LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = pr.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pr.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pr.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = pr.approved_by";
-
-    // FE-68: status PO ikut di daftar agar FE tidak mengambil PO satu per satu.
-    $result       = mysqli_query($conn, "SELECT pr.*, po.po_display_number, po.status_id AS po_status_id, s.supplier_name, sv.ship_name, ps.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE $where ORDER BY pr.created_at DESC " . sqlLimitClause($paging));
-    // BE-79: COUNT hanya butuh join PO (untuk filter nomor PO). Supplier, gudang, status, dan user tidak mengubah jumlah.
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".purchase_receive pr
-        LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON pr.purchase_order_id = po.id WHERE $where");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
-
-    if ($result && mysqli_num_rows($result) > 0) {
-        jsonResponse(200, 'Purchase receives found', [
-            'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    } else {
-        jsonResponse(200, 'Purchase receives found', [
-            'data'       => [],
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    }
+    documentList($conn, purchaseReceiveDocSpec(), $company_id, $params);
 }
 
 function createPurchaseReceive($conn, $input, $username, $company_id) {
@@ -368,36 +340,12 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
 }
 
 function getDetailPurchaseReceive($conn, $purchase_receive_id, $company_id) {
-    $purchase_receive_id = mysqli_real_escape_string($conn, $purchase_receive_id);
-
-    $from   = APP_SCHEMA . ".purchase_receive pr
-            LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pr.purchase_order_id AND po.company_id = pr.company_id
-            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pr.supplier_id AND s.company_id = pr.company_id
-            LEFT JOIN " . APP_SCHEMA . ".ship_via sv ON sv.id = pr.ship_via_id
-            LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = pr.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pr.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pr.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = pr.approved_by";
-    $result = mysqli_query($conn, "SELECT pr.*, po.po_display_number, s.supplier_name, sv.ship_name, ps.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE pr.id = '$purchase_receive_id' AND pr.company_id = '$company_id' AND pr.deleted_at IS NULL LIMIT 1");
-    if (!$result || mysqli_num_rows($result) === 0) {
-        jsonResponse(404, 'Purchase receive not found');
+    $purchase_receive = documentDetail($conn, purchaseReceiveDocSpec(), $purchase_receive_id, $company_id);
+    if ($purchase_receive === null) {
         return;
     }
 
-    $purchase_receive = mysqli_fetch_assoc($result);
-
-    $items_from   = APP_SCHEMA . ".purchase_receive_item pri
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pri.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pri.updated_by";
-    $items_result = mysqli_query($conn, "SELECT pri.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
-            FROM $items_from WHERE pri.purchase_receive_id = '$purchase_receive_id' AND pri.deleted_at IS NULL ORDER BY pri.created_at ASC");
-    $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
+    $items = $purchase_receive['items'];
     $lots_by_item = getPurchaseReceiveLotsByItemIds($conn, array_column($items, 'id'));
     foreach ($items as &$item) {
         $item['lots'] = $lots_by_item[(string)$item['id']] ?? [];

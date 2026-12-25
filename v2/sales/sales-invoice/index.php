@@ -12,6 +12,7 @@ require_once __DIR__ . '/../../helpers/ppn.php';
 require_once __DIR__ . '/../../helpers/invoice_tax_split.php';
 require_once __DIR__ . '/../../helpers/tax_accounts.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
+require_once __DIR__ . '/../../helpers/document_list.php'; // R2-BE-81: daftar dan detail dokumen
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/finance_payment.php';
 require_once __DIR__ . '/../../helpers/general_journal.php';
@@ -125,65 +126,28 @@ function salesInvoiceNetTotal($conn, string $company_id, string $sales_invoice_i
     return $net;
 }
 
+function salesInvoiceDocSpec(): array {
+    $s = APP_SCHEMA;
+    return [
+        'label'         => 'Sales invoice',
+        'plural'        => 'Sales invoices',
+        'table'         => 'sales_invoice',
+        'alias'         => 'si',
+        'join'          => "LEFT JOIN $s.customer c ON c.id = si.customer_id AND c.company_id = si.company_id
+            LEFT JOIN $s.sales_order so ON so.id = si.sales_order_id AND so.company_id = si.company_id
+            LEFT JOIN $s.sales_delivery sdel ON sdel.id = si.sales_delivery_id
+            LEFT JOIN $s.sales_status ss ON ss.id = si.status_id",
+        'select'        => 'c.customer_name, so.so_display_number, sdel.do_display_number, ss.status_name',
+        'search'        => [['si.invoice_display_number', 'prefix']],
+        'filters'       => ['status_id' => 'si.status_id', 'customer_id' => 'si.customer_id', 'sales_order_id' => 'si.sales_order_id'],
+        'date'          => ['col' => 'si.invoice_date', 'from_suffix' => '', 'to_suffix' => ''],
+        'order'         => 'si.created_at DESC',
+        'items'         => ['table' => 'sales_invoice_item', 'alias' => 'sii', 'fk' => 'sales_invoice_id', 'order' => 'sii.created_at ASC'],
+    ];
+}
+
 function getAllSalesInvoices($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
-    $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
-    $search = str_replace(['%', '_'], ['\%', '\_'], $search);
-
-    $where = "si.company_id = '$company_id' AND si.deleted_at IS NULL";
-    if ($search) {
-        $where .= " AND si.invoice_display_number LIKE '$search%'";
-    }
-    if (isset($params['status_id']) && trim($params['status_id']) !== '') {
-        $status_id = mysqli_real_escape_string($conn, $params['status_id']);
-        $where .= " AND si.status_id = '$status_id'";
-    }
-    if (isset($params['customer_id']) && trim($params['customer_id']) !== '') {
-        $customer_id = mysqli_real_escape_string($conn, $params['customer_id']);
-        $where .= " AND si.customer_id = '$customer_id'";
-    }
-    if (isset($params['sales_order_id']) && trim($params['sales_order_id']) !== '') {
-        $sales_order_id = mysqli_real_escape_string($conn, $params['sales_order_id']);
-        $where .= " AND si.sales_order_id = '$sales_order_id'";
-    }
-    if (isset($params['date_from']) && trim($params['date_from']) !== '') {
-        $date_from = mysqli_real_escape_string($conn, $params['date_from']);
-        $where .= " AND si.invoice_date >= '$date_from'";
-    }
-    if (isset($params['date_to']) && trim($params['date_to']) !== '') {
-        $date_to = mysqli_real_escape_string($conn, $params['date_to']);
-        $where .= " AND si.invoice_date <= '$date_to'";
-    }
-
-    $from = APP_SCHEMA . ".sales_invoice si
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id AND c.company_id = si.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = si.sales_order_id AND so.company_id = si.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_delivery sdel ON sdel.id = si.sales_delivery_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = si.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = si.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = si.approved_by";
-
-    $result       = mysqli_query($conn, "SELECT si.*, c.customer_name, so.so_display_number, sdel.do_display_number, ss.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE $where ORDER BY si.created_at DESC" . sqlLimitClause($paging));
-    // BE-TRX-22: all WHERE conditions are on the base table, so COUNT does not need the joins.
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_invoice si WHERE $where");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
-
-    if ($result && mysqli_num_rows($result) > 0) {
-        jsonResponse(200, 'Sales invoices found', [
-            'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    } else {
-        jsonResponse(200, 'Sales invoices found', [
-            'data'       => [],
-            'pagination' => buildPagination($paging, $total),
-        ]);
-    }
+    documentList($conn, salesInvoiceDocSpec(), $company_id, $params);
 }
 
 // D4: baris item SO sebagai sumber harga faktur. Kunci: product_id dan nama yang dinormalisasi.
@@ -379,36 +343,10 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
 }
 
 function getDetailSalesInvoice($conn, $sales_invoice_id, $company_id) {
-    $sales_invoice_id = mysqli_real_escape_string($conn, $sales_invoice_id);
-
-    $from   = APP_SCHEMA . ".sales_invoice si
-            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id AND c.company_id = si.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = si.sales_order_id AND so.company_id = si.company_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_delivery sdel ON sdel.id = si.sales_delivery_id
-            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = si.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = si.updated_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = si.approved_by";
-    $result = mysqli_query($conn, "SELECT si.*, c.customer_name, so.so_display_number, sdel.do_display_number, ss.status_name,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
-            CONCAT(au.first_name, ' ', au.last_name) AS approved_by
-            FROM $from WHERE si.id = '$sales_invoice_id' AND si.company_id = '$company_id' AND si.deleted_at IS NULL LIMIT 1");
-    if (!$result || mysqli_num_rows($result) === 0) {
-        jsonResponse(404, 'Sales invoice not found');
+    $sales_invoice = documentDetail($conn, salesInvoiceDocSpec(), $sales_invoice_id, $company_id);
+    if ($sales_invoice === null) {
         return;
     }
-
-    $sales_invoice = mysqli_fetch_assoc($result);
-
-    $items_from   = APP_SCHEMA . ".sales_invoice_item sii
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sii.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sii.updated_by";
-    $items_result = mysqli_query($conn, "SELECT sii.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
-            FROM $items_from WHERE sii.sales_invoice_id = '$sales_invoice_id' AND sii.deleted_at IS NULL ORDER BY sii.created_at ASC");
-    $sales_invoice['items'] = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
 
     jsonResponse(200, 'Sales invoice found', $sales_invoice);
 }
