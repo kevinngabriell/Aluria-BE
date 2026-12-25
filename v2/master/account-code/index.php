@@ -51,6 +51,7 @@ function getAllAccountCodes($conn, $company_id, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -58,12 +59,20 @@ function getAllAccountCodes($conn, $company_id, $params) {
     ]);
 }
 
-const DEFAULT_ACCOUNT_FLAGS = ['is_default_receivable', 'is_default_payable', 'is_default_sales_revenue', 'is_default_purchase_expense'];
+// R2-BE-96: flag diskon pelunasan, PPh, dan biaya bank juga bisa diatur di sini (sebelumnya hanya lewat DB).
+// Selisih kurs tidak ada di sini karena tipe akunnya bisa asset, expense, atau revenue.
+const DEFAULT_ACCOUNT_FLAGS = ['is_default_receivable', 'is_default_payable', 'is_default_sales_revenue', 'is_default_purchase_expense',
+    'is_default_payment_discount', 'is_default_withholding_receivable', 'is_default_withholding_payable', 'is_default_bank_fee', 'is_default_customer_advance'];
 const DEFAULT_ACCOUNT_FLAG_TYPES = [
-    'is_default_receivable'       => 'asset',
-    'is_default_payable'          => 'liability',
-    'is_default_sales_revenue'    => 'revenue',
-    'is_default_purchase_expense' => 'expense',
+    'is_default_receivable'              => 'asset',
+    'is_default_payable'                 => 'liability',
+    'is_default_sales_revenue'           => 'revenue',
+    'is_default_purchase_expense'        => 'expense',
+    'is_default_payment_discount'        => 'expense',
+    'is_default_withholding_receivable'  => 'asset',
+    'is_default_withholding_payable'     => 'liability',
+    'is_default_bank_fee'                => 'expense',
+    'is_default_customer_advance'        => 'liability',
 ];
 
 // Only one account per company can hold a given default-account flag (e.g. one

@@ -1,5 +1,7 @@
 <?php
 
+require_once __DIR__ . '/fx_rate.php'; // SQL_KURS_FINANCE_PAYMENT (dipakai buildCashBookUnion)
+
 // ── Sumber buku kas (BE-DSH-02) ───────────────────────────────────────────────
 // Satu sumber untuk buku kas, saldo kas di dashboard, dan analytics overview.
 // Sebelumnya dashboard menjumlahkan ft.amount tanpa tanda, sehingga pengeluaran terhitung masuk dan
@@ -26,8 +28,34 @@ function buildCashBookDescriptionSql($company_id) {
         GROUP BY ftd2.finance_transaction_id";
 }
 
+// Batas tanggal opsional (YYYY-MM-DD, inklusif) dipasang di kedua cabang UNION sebelum agregasi.
+// Dengan batas, baris di luar periode tidak dibaca. Tanpa batas, seluruh riwayat dibaca (dipakai untuk
+// saldo "sampai sekarang", yang memang butuh semua baris).
+function cashBookDateFilterSql(string $col, ?string $date_from, ?string $date_to): string {
+    $sql = '';
+    if ($date_from !== null) {
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date_from)) throw new InvalidArgumentException('date_from buku kas harus YYYY-MM-DD');
+        $sql .= " AND $col >= '$date_from'";
+    }
+    if ($date_to !== null) {
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date_to)) throw new InvalidArgumentException('date_to buku kas harus YYYY-MM-DD');
+        $sql .= " AND $col <= '$date_to'";
+    }
+    return $sql;
+}
+
+// Filter satu baris sumber (id voucher atau pembayaran). Dipakai helpers/cash_balance_snapshot.php.
+// Id divalidasi sebagai UUID karena nilainya langsung masuk SQL.
+function cashBookRowFilterSql(string $col, ?string $row_id): string {
+    if ($row_id === null) return '';
+    if (!preg_match('/^[0-9a-fA-F-]{36}$/', $row_id)) throw new InvalidArgumentException('row_id buku kas harus UUID');
+    return " AND $col = '$row_id'";
+}
+
 // Setiap baris: bank_account_id, transaction_date, signed_amount (+ masuk, - keluar), dan kolom pendukung.
-function buildCashBookUnion($company_id) {
+// BE-94: pemanggil yang hanya butuh satu periode (buku kas, arus kas, snapshot bulan berjalan) mengirim
+// $date_from / $date_to supaya riwayat di luar periode tidak ikut dibaca. $row_id membatasi ke satu baris.
+function buildCashBookUnion($company_id, ?string $date_from = null, ?string $date_to = null, ?string $row_id = null) {
     return "
         SELECT ft.bank_account_id, ft.transaction_date, ft.created_at, ft.voucher_number AS reference_number,
                ft.cheque_number, ft.payee AS party_name, ft.memo,
@@ -38,7 +66,9 @@ function buildCashBookUnion($company_id) {
         LEFT JOIN " . APP_SCHEMA . ".bank_account vba ON vba.id = ft.bank_account_id
         LEFT JOIN " . APP_SCHEMA . ".currency vcur ON vcur.id = vba.currency_id
         LEFT JOIN " . APP_SCHEMA . ".finance_category fc ON fc.id = ft.finance_category_id
-        WHERE ft.company_id = '$company_id' AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
+        WHERE ft.company_id = '$company_id' AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'"
+        . cashBookDateFilterSql('ft.transaction_date', $date_from, $date_to)
+        . cashBookRowFilterSql('ft.id', $row_id) . "
 
         UNION ALL
 
@@ -49,6 +79,8 @@ function buildCashBookUnion($company_id) {
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
         LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
         WHERE fp.company_id = '$company_id' AND fp.deleted_at IS NULL AND fp.bank_account_id IS NOT NULL
-          AND fp.transaction_status = 'posted'
+          AND fp.transaction_status = 'posted'"
+        . cashBookDateFilterSql('fp.payment_date', $date_from, $date_to)
+        . cashBookRowFilterSql('fp.id', $row_id) . "
     ";
 }

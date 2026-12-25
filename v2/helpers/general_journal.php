@@ -35,6 +35,10 @@ const DEFAULT_ACCOUNT_FLAG_COLUMNS = [
     'is_default_purchase_expense',
     'is_default_exchange_difference',
     'is_default_payment_discount', // v71 (BE-TRX-08): diskon pelunasan, tipe expense
+    'is_default_withholding_receivable', // R2-BE-96: PPh 23/4(2) dibayar dimuka (pelanggan memotong), tipe asset
+    'is_default_withholding_payable',    // R2-BE-96: hutang PPh yang kita potong dari supplier, tipe liability
+    'is_default_bank_fee',               // R2-BE-96: biaya admin bank pelunasan, tipe expense
+    'is_default_customer_advance',        // R2-BE-96: uang muka pelanggan (liabilitas), dipakai penerimaan dan pelunasan dari uang muka
 ];
 
 function getDefaultAccountCode($conn, $company_id, string $flag_column): ?array {

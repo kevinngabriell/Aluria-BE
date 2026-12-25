@@ -10,6 +10,10 @@ require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/approval_step_up.php';
 require_once __DIR__ . '/../../helpers/finance_transaction_journal.php';
 require_once __DIR__ . '/../../helpers/finance_void.php';
+require_once __DIR__ . '/../../helpers/cash_balance_snapshot.php'; // R2-BE-94: snapshot saldo kas per bulan
+require_once __DIR__ . '/../../helpers/document_common.php'; // getCompanyCode, romanMonthLabel (R2-BE-96)
+require_once __DIR__ . '/../../helpers/document_number.php'; // nomor voucher otomatis (R2-BE-96)
+require_once __DIR__ . '/../../helpers/customer_advance.php'; // uang muka pelanggan (R2-BE-96)
 
 function getAllFinanceTransactions($conn, $company_id, $params) {
     // BE-TRX-28: paging seragam lewat resolveListPaging (maks 15 per halaman; limit=all dibatasi LIST_ALL_MAX_ROWS).
@@ -86,6 +90,7 @@ function getAllFinanceTransactions($conn, $company_id, $params) {
             'data'       => $finance_transactions,
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -96,12 +101,54 @@ function getAllFinanceTransactions($conn, $company_id, $params) {
             'data'       => [],
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
             ],
         ]);
     }
+}
+
+// R2-BE-96: nomor voucher otomatis. Template: {seq}/{KODE}-BB/{BULAN_ROMAWI}/{TAHUN}, 4 digit per periode.
+// BB = bukti bank (satu seri untuk semua voucher kas/bank, termasuk transfer dan biaya bank).
+const FINANCE_VOUCHER_NUMBER_DIGITS = 4;
+
+function financeVoucherNumberTemplate(string $company_code): string {
+    return "{seq}/$company_code-BB/" . romanMonthLabel((int)date('n')) . '/' . date('Y');
+}
+
+// Pratinjau nomor voucher berikutnya. Tidak menaikkan counter; nomor final dialokasikan saat create.
+function generateFinanceVoucherNumber($conn, $company_id) {
+    $company_code = getCompanyCode($conn, $company_id);
+    if (!$company_code) {
+        jsonResponse(404, 'Company not found');
+        return;
+    }
+    $voucher_number = previewDocumentNumber($conn, (string)$company_id, 'finance_transaction', DOCUMENT_NUMBER_NO_TYPE,
+        financeVoucherNumberTemplate((string)$company_code), FINANCE_VOUCHER_NUMBER_DIGITS);
+    jsonResponse(200, 'Finance voucher number generated successfully', ['voucher_number' => $voucher_number]);
+}
+
+// R2-BE-96: daftar uang muka posted milik satu pelanggan, dengan sisa dalam IDR.
+function listCustomerAdvances($conn, $company_id, $params) {
+    $customer_id = trim((string)($params['customer_id'] ?? ''));
+    if ($customer_id === '') {
+        jsonResponse(400, 'customer_id is required');
+        return;
+    }
+    $rows = dbAll($conn, "SELECT ft.id, ft.voucher_number, ft.transaction_date, ft.amount, ft.exchange_rate, ft.memo
+        FROM " . APP_SCHEMA . ".finance_transaction ft
+        JOIN " . APP_SCHEMA . ".finance_category fc ON fc.id = ft.finance_category_id AND fc.voucher_kind = 'customer_advance'
+        WHERE ft.company_id = ? AND ft.customer_id = ? AND ft.transaction_status = 'posted' AND ft.deleted_at IS NULL
+        ORDER BY ft.transaction_date ASC, ft.created_at ASC", [(string)$company_id, $customer_id]);
+    $total_remaining = '0.00';
+    foreach ($rows as &$row) {
+        $row['remaining'] = customerAdvanceRemainingFor($conn, (string)$company_id, $row['id']);
+        $total_remaining  = bcadd($total_remaining, $row['remaining'], 2);
+    }
+    unset($row);
+    jsonResponse(200, 'Customer advances found', ['data' => $rows, 'total_remaining' => $total_remaining]);
 }
 
 function createFinanceTransaction($conn, $input, $username, $company_id) {
@@ -238,22 +285,63 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
         return;
     }
 
-    $voucher_number_sql = isset($input['voucher_number']) && trim($input['voucher_number']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['voucher_number']) . "'" : 'NULL';
+    // R2-BE-96: voucher_number boleh kosong. Kalau kosong, nomor dialokasikan server di dalam transaksi create.
+    $voucher_number_input = isset($input['voucher_number']) && trim($input['voucher_number']) !== '' ? trim($input['voucher_number']) : null;
     $memo_sql           = isset($input['memo']) && trim($input['memo']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['memo']) . "'" : 'NULL';
     $cheque_number_sql  = isset($input['cheque_number']) && trim($input['cheque_number']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['cheque_number']) . "'" : 'NULL';
     $payee_sql          = isset($input['payee']) && trim($input['payee']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['payee']) . "'" : 'NULL';
     $transfer_sql       = $is_transfer ? "'" . mysqli_real_escape_string($conn, trim((string)$input['transfer_to_bank_account_id'])) . "'" : 'NULL';
 
+    // R2-BE-96: uang muka pelanggan wajib punya pelanggan, dan semua baris memakai akun uang muka default.
+    $customer_sql = 'NULL';
+    if ($kind === 'customer_advance') {
+        $customer_value = isset($input['customer_id']) ? trim((string)$input['customer_id']) : '';
+        if ($customer_value === '') {
+            jsonResponse(400, 'customer_id wajib diisi untuk uang muka pelanggan');
+            return;
+        }
+        $customer_exists = dbOne($conn, "SELECT 1 FROM " . APP_SCHEMA . ".customer WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$customer_value, (string)$company_id]);
+        if (!$customer_exists) {
+            jsonResponse(404, 'Customer not found');
+            return;
+        }
+        $advance_account = getCustomerAdvanceAccount($conn, (string)$company_id);
+        if (!$advance_account) {
+            jsonResponse(409, 'Akun default uang muka pelanggan (is_default_customer_advance) belum diatur');
+            return;
+        }
+        foreach ($input['details'] as $detail) {
+            if ((string)$detail['account_code_id'] !== (string)$advance_account['id']) {
+                jsonResponse(400, 'Uang muka pelanggan hanya boleh memakai akun default uang muka pelanggan');
+                return;
+            }
+        }
+        $customer_sql = "'" . mysqli_real_escape_string($conn, $customer_value) . "'";
+    }
+
     $finance_transaction_id = generateUUID();
     $now                    = date('Y-m-d H:i:s');
 
+    $company_code = null;
+    if ($voucher_number_input === null) {
+        $company_code = getCompanyCode($conn, $company_id);
+        if (!$company_code) {
+            jsonResponse(404, 'Company not found');
+            return;
+        }
+    }
+
     txBegin($conn);
     try {
+        $voucher_number = $voucher_number_input ?? allocateDocumentNumber($conn, (string)$company_id, 'finance_transaction', DOCUMENT_NUMBER_NO_TYPE,
+            financeVoucherNumberTemplate((string)$company_code), FINANCE_VOUCHER_NUMBER_DIGITS, $username);
+        $voucher_number_sql = "'" . mysqli_real_escape_string($conn, $voucher_number) . "'";
+
         $sql = "INSERT INTO " . APP_SCHEMA . ".finance_transaction
                 (id, company_id, voucher_number, bank_account_id, transaction_date, memo, amount, exchange_rate, finance_category_id,
-                 transfer_to_bank_account_id, created_by, created_at)
+                 transfer_to_bank_account_id, customer_id, created_by, created_at)
                 VALUES ('$finance_transaction_id', '$company_id', $voucher_number_sql, '$bank_account_id', '$transaction_date', $memo_sql, $amount, '$exchange_rate_sql', '$finance_category_id',
-                        $transfer_sql, '$username', '$now')";
+                        $transfer_sql, $customer_sql, '$username', '$now')";
 
         if (!mysqli_query($conn, $sql)) {
             throw new Exception(mysqli_error($conn));
@@ -274,6 +362,7 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
             }
         }
 
+        cashBalanceSyncRow($conn, $company_id, $finance_transaction_id); // R2-BE-94
         insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, 'created', $username);
         txCommit($conn);
     } catch (Exception $e) {
@@ -284,7 +373,7 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
 
     // R2-BE-82: notifikasi dikirim sesudah commit. Voucher sudah tersimpan, jadi kegagalan notifikasi hanya
     // dicatat dan tidak membalas 500 (sebelumnya klien menerima 500 untuk voucher yang sebenarnya berhasil).
-    $voucher_display = isset($input['voucher_number']) && trim($input['voucher_number']) !== '' ? trim($input['voucher_number']) : $finance_transaction_id;
+    $voucher_display = $voucher_number ?? $finance_transaction_id;
     try {
         notify($conn, [
             'company_id'         => $company_id,
@@ -308,12 +397,14 @@ function getDetailFinanceTransaction($conn, $finance_transaction_id, $company_id
 
     $from   = APP_SCHEMA . ".finance_transaction ft
             LEFT JOIN " . APP_SCHEMA . ".bank_account ba ON ba.id = ft.bank_account_id
+            LEFT JOIN " . APP_SCHEMA . ".currency bcur ON bcur.id = ba.currency_id
             LEFT JOIN " . APP_SCHEMA . ".finance_category fc ON fc.id = ft.finance_category_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = ft.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = ft.updated_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user ow ON ow.user_id COLLATE utf8mb4_general_ci = ft.approved_by_owner_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user tr ON tr.user_id COLLATE utf8mb4_general_ci = ft.approved_by_treasury_id";
     $result = mysqli_query($conn, "SELECT ft.*, ba.bank_name, ba.bank_number, fc.category_name,
+            COALESCE(bcur.currency_name, 'IDR') AS currency_name,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
             CONCAT(ow.first_name, ' ', ow.last_name) AS approved_by_owner,
@@ -360,7 +451,23 @@ function updateFinanceTransaction($conn, $finance_transaction_id, $input, $usern
         return;
     }
 
-    $string_fields = ['voucher_number', 'memo', 'cheque_number', 'payee'];
+    // R2-FE-56: nomor voucher tidak pernah disimpan NULL. Kalau dikosongkan, server memberi nomor baru
+    // (sama seperti create, R2-BE-96). Nomor dialokasikan di dalam kunci dokumen di bawah.
+    $voucher_clear    = isset($input['voucher_number']) && trim((string)$input['voucher_number']) === '';
+    $voucher_template = null;
+    if ($voucher_clear) {
+        $voucher_company_code = getCompanyCode($conn, $company_id);
+        if (!$voucher_company_code) {
+            jsonResponse(404, 'Company not found');
+            return;
+        }
+        $voucher_template = financeVoucherNumberTemplate((string)$voucher_company_code);
+    } elseif (isset($input['voucher_number'])) {
+        $voucher_val = trim(mysqli_real_escape_string($conn, $input['voucher_number']));
+        $updates[] = "voucher_number = '$voucher_val'";
+    }
+
+    $string_fields = ['memo', 'cheque_number', 'payee'];
     foreach ($string_fields as $field) {
         if (isset($input[$field])) {
             $val = trim(mysqli_real_escape_string($conn, $input[$field]));
@@ -419,7 +526,7 @@ function updateFinanceTransaction($conn, $finance_transaction_id, $input, $usern
         $updates[] = "amount = $val";
     }
 
-    if (empty($updates)) {
+    if (empty($updates) && !$voucher_clear) {
         jsonResponse(400, 'No fields provided for update');
         return;
     }
@@ -431,13 +538,21 @@ function updateFinanceTransaction($conn, $finance_transaction_id, $input, $usern
     // Dokumen yang sudah posted tidak boleh diubah (BE-TRX-04). Dokumen partially_approved
     // boleh diubah, tapi tanda tangan approval-nya direset supaya approver menandatangani isi terbaru.
     withDocumentLock($conn, APP_SCHEMA . '.finance_transaction', null, $finance_transaction_id, $company_id, ['draft', 'partially_approved'], 'Finance transaction', 'update',
-        function ($status) use ($conn, $finance_transaction_id, $company_id, $username, $updates, $now) {
+        function ($status) use ($conn, $finance_transaction_id, $company_id, $username, $updates, $now, $voucher_template) {
             $id_sql = mysqli_real_escape_string($conn, $finance_transaction_id);
             $cid_sql = mysqli_real_escape_string($conn, $company_id);
 
-            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_transaction SET " . implode(', ', $updates) . " WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
+            $sql_updates = $updates;
+            if ($voucher_template !== null) {
+                $new_voucher = allocateDocumentNumber($conn, (string)$company_id, 'finance_transaction', DOCUMENT_NUMBER_NO_TYPE,
+                    $voucher_template, FINANCE_VOUCHER_NUMBER_DIGITS, $username);
+                array_unshift($sql_updates, "voucher_number = '" . mysqli_real_escape_string($conn, $new_voucher) . "'");
+            }
+
+            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_transaction SET " . implode(', ', $sql_updates) . " WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
                 throw new Exception(mysqli_error($conn));
             }
+            cashBalanceSyncRow($conn, $company_id, $finance_transaction_id); // R2-BE-94: rekening, tanggal, atau jumlah bisa berubah
 
             $was_partially_approved = $status === 'partially_approved';
             if ($was_partially_approved) {
@@ -475,6 +590,7 @@ function deleteFinanceTransaction($conn, $finance_transaction_id, $username, $co
                 throw new Exception(mysqli_error($conn));
             }
 
+            cashBalanceSyncRow($conn, $company_id, $finance_transaction_id); // R2-BE-94: baris terhapus keluar dari snapshot
             insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, 'deleted', $username);
             return ['code' => 200, 'message' => 'Finance transaction deleted successfully'];
         });
@@ -773,7 +889,15 @@ try {
     $company_id = mysqli_real_escape_string($conn, $company_id);
     $username = mysqli_real_escape_string($conn, $username);
 
-    if ($finance_transaction_id && $sub_action === 'details') {
+    if ($finance_transaction_id === 'generate-number' && $sub_action === '') {
+        if ($method !== 'GET') { methodNotAllowed(['GET']); }
+        generateFinanceVoucherNumber($conn, $company_id);
+
+    } elseif ($finance_transaction_id === 'customer-advance' && $sub_action === '') {
+        if ($method !== 'GET') { methodNotAllowed(['GET']); }
+        listCustomerAdvances($conn, $company_id, $_GET);
+
+    } elseif ($finance_transaction_id && $sub_action === 'details') {
         require __DIR__ . '/details.php';
 
     } elseif ($finance_transaction_id && $sub_action !== '') {

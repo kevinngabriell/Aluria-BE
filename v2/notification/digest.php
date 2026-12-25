@@ -10,7 +10,8 @@
 //
 // Crontab line (not installed by this script — see
 // v2/docs/migrations/v23_notification_schema.md's post-migration checklist):
-//   0 8 * * * php /home/ubuntu/apps/erpAPI-dev/v2/notification/digest.php >> /var/log/notification_digest.log 2>&1
+//   0 8 * * * flock -n /tmp/notification_digest.lock php /home/ubuntu/apps/erpAPI-dev/v2/notification/digest.php >> /var/log/notification_digest.log 2>&1
+// flock -n stops a second run from starting while the first one is still going (R2-BE-110).
 
 require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../connection/db.php';
@@ -42,6 +43,26 @@ function digestOptedOut($conn, string $user_id): bool {
     } catch (Throwable $e) {
         error_log('[digest] opt-out lookup failed: ' . $e->getMessage());
         return false;
+    }
+}
+
+/**
+ * R2-BE-110: true when a digest was already stored for this user today (cron run twice, or a ?debug=1
+ * run after the cron). The date comes from PHP, the same clock that stamps created_at. On a lookup error
+ * it returns true, so a failing check skips the send instead of risking a duplicate.
+ */
+function digestAlreadySentToday($conn, string $company_id, string $user_id): bool {
+    try {
+        $since = date('Y-m-d 00:00:00');
+        $stmt  = $conn->prepare("SELECT 1 FROM " . APP_SCHEMA . ".notification WHERE company_id = ? AND target_user_id = ? AND type = 'digest_daily' AND created_at >= ? LIMIT 1");
+        $stmt->bind_param('sss', $company_id, $user_id, $since);
+        $stmt->execute();
+        $found = $stmt->get_result()->fetch_row() !== null;
+        $stmt->close();
+        return $found;
+    } catch (Throwable $e) {
+        error_log('[digest] duplicate check failed: ' . $e->getMessage());
+        return true;
     }
 }
 
@@ -194,42 +215,42 @@ function runDigestForCompany($conn, $company) {
         if (digestOptedOut($conn, (string)$user_id)) {
             continue;
         }
+        // Pencegah kirim ganda: rekap yang sudah tersimpan hari ini tidak dikirim lagi (R2-BE-110).
+        if (digestAlreadySentToday($conn, $company_id, (string)$user_id)) {
+            continue;
+        }
         $is_finance_holder = in_array($user_id, resolveApprovalRecipients($conn, $company_id, 'finance_transaction'), true);
         $ar_ap_summary     = $is_finance_holder ? getArApDueSoon($conn, $company_id) : null;
 
         $body = buildDigestMessage($items, $ar_ap_summary);
         $now  = date('Y-m-d H:i:s');
 
-        $notification_id  = $userNotificationId[$user_id];
-        $company_id_sql   = mysqli_real_escape_string($conn, $company_id);
-        $user_id_sql      = mysqli_real_escape_string($conn, $user_id);
-        $body_sql         = mysqli_real_escape_string($conn, $body);
+        $notification_id = $userNotificationId[$user_id];
 
-        mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".notification
+        // Semua INSERT di sini memakai parameter terikat. Nomor HP, isi pesan, dan id tidak lagi disisipkan
+        // ke SQL sebagai teks, jadi angka 0 di depan nomor tidak bisa hilang (R2-BE-110).
+        $stmt = $conn->prepare("INSERT INTO " . APP_SCHEMA . ".notification
                 (id, company_id, type, source_module, source_document_id, title, body, target_user_id, created_by, created_at)
-                VALUES ('$notification_id', '$company_id_sql', 'digest_daily', 'notification', 'digest', 'Rekap Pending Approval', '$body_sql', '$user_id_sql', 'system_digest_cron', '$now')");
+                VALUES (?, ?, 'digest_daily', 'notification', 'digest', 'Rekap Pending Approval', ?, ?, 'system_digest_cron', ?)");
+        $stmt->bind_param('sssss', $notification_id, $company_id, $body, $user_id, $now);
+        $stmt->execute();
+        $stmt->close();
 
         // The message goes to notification_outbox like every other WhatsApp notification (notifyNow() in
         // helpers/notification.php). The worker sends it, retries it, and sends each row only once. No WAHA
         // call happens inside this loop (R2-BE-110). Status 'queued' is what notifyNow() writes too.
         $phone       = getUserPhone($conn, $user_id);
         $delivery_id = generateUUID();
-        if ($phone) {
-            $wa_status   = 'queued';
-            $sent_at_sql = 'NULL';
-            $error_sql   = 'NULL';
-            // Quoted: an unquoted phone lost its leading 0 (the number is a text column).
-            $phone_sql   = "'" . mysqli_real_escape_string($conn, $phone) . "'";
-        } else {
-            $wa_status   = 'skipped';
-            $sent_at_sql = 'NULL';
-            $error_sql   = "'No phone number on file'";
-            $phone_sql   = 'NULL';
-        }
+        $wa_status   = $phone ? 'queued' : 'skipped';
+        $error       = $phone ? null : 'No phone number on file';
+        $phone_db    = $phone ? (string)$phone : null;
 
-        mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".notification_delivery
+        $stmt = $conn->prepare("INSERT INTO " . APP_SCHEMA . ".notification_delivery
                 (id, notification_id, company_id, channel, recipient_user_id, recipient_phone, status, error_message, sent_at, created_by, created_at)
-                VALUES ('$delivery_id', '$notification_id', '$company_id_sql', 'whatsapp', '$user_id_sql', $phone_sql, '$wa_status', $error_sql, $sent_at_sql, 'system_digest_cron', '$now')");
+                VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, ?, NULL, 'system_digest_cron', ?)");
+        $stmt->bind_param('ssssssss', $delivery_id, $notification_id, $company_id, $user_id, $phone_db, $wa_status, $error, $now);
+        $stmt->execute();
+        $stmt->close();
 
         if ($wa_status === 'queued') {
             enqueueWhatsAppOutbox($conn, [[

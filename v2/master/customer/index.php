@@ -56,6 +56,7 @@ function getAllCustomers($conn, $company_id, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),

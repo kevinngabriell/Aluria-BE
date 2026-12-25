@@ -4,6 +4,7 @@ require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/cash_balance_snapshot.php'; // R2-BE-94
 
 function getAllFinanceCategories($conn, $params) {
     $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
@@ -37,6 +38,7 @@ function getAllFinanceCategories($conn, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -132,6 +134,11 @@ function updateFinanceCategory($conn, $finance_category_id, $input, $username) {
     $updates[] = "updated_at = '$now'";
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_category SET " . implode(', ', $updates) . " WHERE id = '$finance_category_id'");
+    // R2-BE-94: tipe debit/kredit menentukan tanda kas setiap voucher yang memakai kategori ini.
+    $companies = mysqli_query($conn, "SELECT DISTINCT company_id FROM " . APP_SCHEMA . ".finance_transaction WHERE finance_category_id = '$finance_category_id'");
+    foreach (mysqli_fetch_all($companies, MYSQLI_ASSOC) as $c) {
+        cashBalanceRebuildIfBuilt($conn, $c['company_id']);
+    }
     jsonResponse(200, 'Finance category updated successfully');
 }
 

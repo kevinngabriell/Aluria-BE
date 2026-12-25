@@ -220,6 +220,15 @@ switch ($module) {
     case 'accounting-period': // BE-TRX-21
         require __DIR__ . '/finance/accounting-period/index.php';
         break;
+    case 'budget': // R2-BE-97: anggaran laba rugi per akun per bulan, dan anggaran vs realisasi
+        require __DIR__ . '/finance/budget/index.php';
+        break;
+    case 'auto-reversal': // R2-BE-97: jurnal pembalik otomatis
+        require __DIR__ . '/finance/auto-reversal/index.php';
+        break;
+    case 'month-end': // R2-BE-97: checklist tutup bulan (hanya baca)
+        require __DIR__ . '/reports/month-end/index.php';
+        break;
 
     // ── Warehouse ────────────────────────────────────────────────────────────
     case 'warehouse-lot':
@@ -242,6 +251,9 @@ switch ($module) {
         break;
     case 'warehouse-summary':
         require __DIR__ . '/warehouse/warehouse-summary/index.php';
+        break;
+    case 'stock-card': // FE-69: kartu stok dengan saldo berjalan di BE
+        require __DIR__ . '/warehouse/stock-card/index.php';
         break;
     case 'unit-cost-gaps': // K1: lot bersaldo tanpa harga beli
         require __DIR__ . '/warehouse/unit-cost-gaps/index.php';

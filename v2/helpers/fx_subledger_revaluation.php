@@ -52,7 +52,8 @@ function subledgerOpenItems($conn, string $company_id, string $side, string $as_
     $balances = mysqli_query($conn, "SELECT fp.$party AS party_id, fp.invoice_number,
             COALESCE(MAX(CASE WHEN fp.payment_date IS NULL THEN fp.due_amount END), MAX(fp.due_amount)) AS due,
             SUM(CASE WHEN fp.transaction_status = 'posted' AND fp.payment_date IS NOT NULL THEN COALESCE(fp.paid_amount, 0) ELSE 0 END) AS paid,
-            SUM(CASE WHEN fp.transaction_status = 'posted' AND fp.payment_date IS NOT NULL THEN COALESCE(fp.discount_amount, 0) ELSE 0 END) AS disc
+            SUM(CASE WHEN fp.transaction_status = 'posted' AND fp.payment_date IS NOT NULL THEN COALESCE(fp.discount_amount, 0) ELSE 0 END) AS disc,
+            SUM(CASE WHEN fp.transaction_status = 'posted' AND fp.payment_date IS NOT NULL THEN COALESCE(fp.withholding_tax_amount, 0) ELSE 0 END) AS wh
         FROM " . APP_SCHEMA . ".finance_payment fp
         WHERE fp.company_id = '$cid' AND fp.$party IS NOT NULL AND fp.deleted_at IS NULL
           AND (fp.payment_date IS NULL OR fp.payment_date <= '$asof')
@@ -83,7 +84,8 @@ function subledgerOpenItems($conn, string $company_id, string $side, string $as_
     $items  = [];
     $errors = [];
     foreach ($balance_rows as $b) {
-        $valas = bcsub(bcsub((string)$b['due'], (string)$b['paid'], 6), (string)$b['disc'], 2);
+        // R2-BE-96: PPh yang dipotong juga melunasi tagihan, sama dengan FINANCE_INVOICE_OUTSTANDING_SQL.
+        $valas = bcsub(bcsub(bcsub((string)$b['due'], (string)$b['paid'], 6), (string)$b['disc'], 6), (string)$b['wh'], 2);
         if (bccomp($valas, '0', 2) <= 0) continue;
 
         $inv = $info[$b['party_id'] . '|' . $b['invoice_number']] ?? null;

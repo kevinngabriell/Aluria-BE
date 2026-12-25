@@ -6,6 +6,9 @@ require_once __DIR__ . '/../../helpers/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/cash_book.php';
+require_once __DIR__ . '/../../helpers/excel_export.php'; // BE-97: export xlsx
+require_once __DIR__ . '/../../helpers/period_compare.php'; // R2-BE-97
+require_once __DIR__ . '/../../helpers/fx_rate.php'; // SQL_KURS_FINANCE_PAYMENT dipakai helpers/cash_book.php
 
 // BE-GAP-01: laporan arus kas metode langsung. Sumbernya sama dengan buku kas (buildCashBookUnion),
 // jadi saldo akhir kas di sini sama dengan saldo buku kas.
@@ -36,7 +39,7 @@ function buildCashFlowData($conn, string $company_id, $params): array {
         throw new InvalidArgumentException('date_from harus sebelum atau sama dengan date_to');
     }
 
-    $union = buildCashBookUnion($company_id);
+    $union = buildCashBookUnion($company_id, null, $date_to); // BE-94: saldo awal (< date_from) dan periode (<= date_to)
 
     $opening = dbOne($conn, "SELECT COALESCE(SUM(cb.signed_amount), 0) AS total
         FROM ($union) cb WHERE cb.transaction_date < ?", [$date_from]);
@@ -74,6 +77,86 @@ function buildCashFlowData($conn, string $company_id, $params): array {
     ];
 }
 
+// BE-97: export arus kas metode langsung ke xlsx.
+function exportCashFlow($conn, string $company_id, $params): void {
+    $data = buildCashFlowData($conn, $company_id, $params);
+
+    $spreadsheet = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
+    $sheet       = $spreadsheet->getActiveSheet();
+    $sheet->setTitle('Arus Kas');
+    $sheet->setCellValue('A1', 'LAPORAN ARUS KAS (' . $data['date_from'] . ' s.d. ' . $data['date_to'] . ')');
+    $sheet->getStyle('A1')->getFont()->setBold(true);
+
+    $sheet->fromArray(['Keterangan', 'Jumlah'], null, 'A3');
+    $sheet->getStyle('A3:B3')->getFont()->setBold(true);
+
+    $row = 4;
+    setNumericCell($sheet, "B$row", $data['opening_cash'], 2);
+    $sheet->setCellValue("A$row", 'Saldo kas awal');
+    $row++;
+    foreach ($data['items'] as $item) {
+        $sheet->setCellValue("A$row", $item['label']);
+        setNumericCell($sheet, "B$row", $item['amount'], 2);
+        $row++;
+    }
+    $sheet->setCellValue("A$row", 'Kenaikan (penurunan) kas bersih');
+    setNumericCell($sheet, "B$row", $data['net_change'], 2);
+    $sheet->getStyle("A$row:B$row")->getFont()->setBold(true);
+    $row++;
+    $sheet->setCellValue("A$row", 'Saldo kas akhir');
+    setNumericCell($sheet, "B$row", $data['closing_cash'], 2);
+    $sheet->getStyle("A$row:B$row")->getFont()->setBold(true);
+
+    foreach (['A', 'B'] as $col) {
+        $sheet->getColumnDimension($col)->setAutoSize(true);
+    }
+    streamXlsx($spreadsheet, 'arus_kas_' . sanitizeFilename($data['date_from'] . '_' . $data['date_to']) . '.xlsx');
+}
+
+// R2-BE-97: perbandingan arus kas dua rentang (GET /cash-flow/compare, /cash-flow/compare-export).
+// Periode A dari date_from/date_to, periode B dari compare_from/compare_to.
+function buildCashFlowComparison($conn, $company_id, $params): array {
+    $from_b = trim((string)($params['compare_from'] ?? ''));
+    $to_b   = trim((string)($params['compare_to'] ?? ''));
+    if ($from_b === '' || $to_b === '') {
+        throw new InvalidArgumentException('compare_from dan compare_to wajib diisi');
+    }
+    foreach (['compare_from' => $from_b, 'compare_to' => $to_b] as $field => $value) {
+        if (!isValidYmdDate($value)) {
+            throw new InvalidArgumentException("$field harus berformat YYYY-MM-DD");
+        }
+    }
+    if ($from_b > $to_b) {
+        throw new InvalidArgumentException('compare_from harus sebelum atau sama dengan compare_to');
+    }
+    $A = buildCashFlowData($conn, $company_id, $params);
+    $B = buildCashFlowData($conn, $company_id, ['date_from' => $from_b, 'date_to' => $to_b]);
+
+    $lines = [periodCompareLine('opening_cash', 'Saldo kas awal', (string)$A['opening_cash'], (string)$B['opening_cash'])];
+    foreach ($A['items'] as $i => $item) {
+        $lines[] = periodCompareLine($item['key'], $item['label'], (string)$item['amount'], (string)$B['items'][$i]['amount']);
+    }
+    $lines[] = periodCompareLine('net_change', 'Kenaikan (penurunan) kas bersih', (string)$A['net_change'], (string)$B['net_change']);
+    $lines[] = periodCompareLine('closing_cash', 'Saldo kas akhir', (string)$A['closing_cash'], (string)$B['closing_cash']);
+
+    return [
+        'period_a' => ['date_from' => $A['date_from'], 'date_to' => $A['date_to']],
+        'period_b' => ['date_from' => $from_b, 'date_to' => $to_b],
+        'lines'    => $lines,
+    ];
+}
+
+function getCashFlowComparison($conn, $company_id, $params) {
+    jsonResponse(200, 'Cash flow comparison found', buildCashFlowComparison($conn, $company_id, $params));
+}
+
+function exportCashFlowComparison($conn, $company_id, $params): void {
+    $d = buildCashFlowComparison($conn, $company_id, $params);
+    periodCompareXlsx('Perbandingan Arus Kas', $d['period_a']['date_from'] . ' s.d. ' . $d['period_a']['date_to'],
+        $d['period_b']['date_from'] . ' s.d. ' . $d['period_b']['date_to'], $d['lines'], [],
+        'perbandingan_arus_kas_' . sanitizeFilename($d['period_a']['date_from'] . '_' . $d['period_b']['date_from']) . '.xlsx');
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
@@ -99,7 +182,15 @@ try {
         return;
     }
 
-    jsonResponse(200, 'Cash flow report found', buildCashFlowData($conn, $company_id, $_GET));
+    if (route_action() === 'export') {
+        exportCashFlow($conn, $company_id, $_GET);
+    } elseif (route_action() === 'compare') {
+        getCashFlowComparison($conn, $company_id, $_GET);
+    } elseif (route_action() === 'compare-export') {
+        exportCashFlowComparison($conn, $company_id, $_GET);
+    } else {
+        jsonResponse(200, 'Cash flow report found', buildCashFlowData($conn, $company_id, $_GET));
+    }
 } catch (InvalidArgumentException $e) {
     jsonResponse(400, $e->getMessage());
 } catch (Exception $e) {

@@ -47,7 +47,9 @@ function arApSourceSql($conn, string $company_id_sql, string $as_of): string {
     $posted_as_of  = "(fp.transaction_status = 'posted' OR (fp.transaction_status = 'voided' AND DATE(fp.voided_at) > '$as_of'))";
     $paid_as_of    = "SUM(CASE WHEN $posted_as_of THEN COALESCE(fp.paid_amount, 0) ELSE 0 END)";
     $disc_as_of    = "SUM(CASE WHEN $posted_as_of THEN COALESCE(fp.discount_amount, 0) ELSE 0 END)";
-    $outstanding_as_of = "(" . FINANCE_INVOICE_DUE_SQL . " - $paid_as_of - $disc_as_of)";
+    // R2-BE-96: PPh yang dipotong juga melunasi tagihan.
+    $wh_as_of      = "SUM(CASE WHEN $posted_as_of THEN COALESCE(fp.withholding_tax_amount, 0) ELSE 0 END)";
+    $outstanding_as_of = "(" . FINANCE_INVOICE_DUE_SQL . " - $paid_as_of - $disc_as_of - $wh_as_of)";
 
     $ar = "SELECT 'ar' AS type, fp.invoice_number, c.customer_name AS partner_name, c.id AS partner_id, si.invoice_date, si.id AS document_id,
             " . "ROUND(" . $outstanding_as_of . " * COALESCE(NULLIF(MAX(si.kurs), 0), 1), 2)" . " AS outstanding,

@@ -42,6 +42,7 @@ function getAllNotifications($conn, $company_id, $username, $params) {
         'data'       => $result ? mysqli_fetch_all($result, MYSQLI_ASSOC) : [],
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),

@@ -271,6 +271,21 @@ function createReturnDocument($conn, string $kind, array $input, string $usernam
     jsonResponse(201, "{$cfg['label']} created", ['id' => $return_id, 'return_display_number' => $number]);
 }
 
+// Mata uang faktur induk untuk kolom currency_name di daftar dan detail retur (FE-50). Retur tidak menyimpan
+// mata uang sendiri: total retur dihitung dari harga item faktur, jadi ikut mata uang faktur (lewat order untuk pembelian).
+function returnCurrencySelectSql(array $cfg): string {
+    $schema = APP_SCHEMA;
+    if ($cfg['kind'] === 'purchase') {
+        return "(SELECT cur.currency_name FROM $schema.purchase_invoice pi
+            JOIN $schema.purchase_order po ON po.id = pi.purchase_order_id AND po.company_id = pi.company_id
+            LEFT JOIN $schema.currency cur ON cur.id = po.currency_id
+            WHERE pi.id = r.{$cfg['parent_fk']} LIMIT 1) AS currency_name";
+    }
+    return "(SELECT cur.currency_name FROM $schema.sales_invoice si
+        LEFT JOIN $schema.currency cur ON cur.id = si.currency_id
+        WHERE si.id = r.{$cfg['parent_fk']} LIMIT 1) AS currency_name";
+}
+
 function listReturnDocuments($conn, string $kind, string $company_id, array $params): void {
     $cfg    = returnKindConfig($kind);
     $page   = max(1, (int)($params['page'] ?? 1));
@@ -279,7 +294,8 @@ function listReturnDocuments($conn, string $kind, string $company_id, array $par
 
     $total = dbOne($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".{$cfg['table']} r
         WHERE r.company_id = ? AND r.deleted_at IS NULL", [$company_id]);
-    $rows = dbAll($conn, "SELECT r.*, st.status_name, st.status_code
+    $rows = dbAll($conn, "SELECT r.*, st.status_name, st.status_code,
+        " . returnCurrencySelectSql($cfg) . "
         FROM " . APP_SCHEMA . ".{$cfg['table']} r
         LEFT JOIN " . APP_SCHEMA . ".{$cfg['status_table']} st ON st.id = r.status_id
         WHERE r.company_id = ? AND r.deleted_at IS NULL
@@ -298,7 +314,8 @@ function listReturnDocuments($conn, string $kind, string $company_id, array $par
 
 function getReturnDocument($conn, string $kind, string $id, string $company_id): void {
     $cfg = returnKindConfig($kind);
-    $row = dbOne($conn, "SELECT r.*, st.status_name, st.status_code
+    $row = dbOne($conn, "SELECT r.*, st.status_name, st.status_code,
+        " . returnCurrencySelectSql($cfg) . "
         FROM " . APP_SCHEMA . ".{$cfg['table']} r
         LEFT JOIN " . APP_SCHEMA . ".{$cfg['status_table']} st ON st.id = r.status_id
         WHERE r.id = ? AND r.company_id = ? AND r.deleted_at IS NULL LIMIT 1", [$id, $company_id]);
@@ -320,7 +337,7 @@ function getReturnDocument($conn, string $kind, string $id, string $company_id):
 function invoiceOutstanding($conn, string $company_id, string $party_column, string $party_id, string $invoice_number): string {
     assertFinancePartyColumn($party_column);
     $due  = lockFinanceInvoiceDue($conn, $company_id, $party_column, $party_id, $invoice_number) ?? '0';
-    $settled = dbOne($conn, "SELECT COALESCE(SUM(COALESCE(paid_amount, 0) + COALESCE(discount_amount, 0)), 0) AS settled
+    $settled = dbOne($conn, "SELECT COALESCE(SUM(" . FINANCE_PAYMENT_SETTLEMENT_ROW_SQL . "), 0) AS settled
         FROM " . APP_SCHEMA . ".finance_payment
         WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NOT NULL
           AND transaction_status = 'posted' AND deleted_at IS NULL", [$company_id, $invoice_number, $party_id]);

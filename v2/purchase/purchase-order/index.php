@@ -334,14 +334,22 @@ function updatePurchaseOrder($conn, $purchase_order_id, $input, $username, $comp
 
     $string_fields = [
         'po_display_number', 'supplier_id', 'term_id', 'payment_method_id', 'origin_id',
-        'type_id', 'currency_id', 'ppn_type_id',
-        'container_number', 'bl_number', 'vessel_name', 'shipment_period_id',
+        'type_id', 'currency_id', 'ppn_type_id', 'shipment_period_id',
     ];
     foreach ($string_fields as $field) {
         if (isset($input[$field])) {
             $val = trim(mysqli_real_escape_string($conn, $input[$field]));
             if ($val === '') { jsonResponse(400, "$field cannot be empty"); return; }
             $updates[] = "$field = '$val'";
+        }
+    }
+
+    // R2-FE-56: info pengiriman boleh dikosongkan. FE mengirim null untuk isian yang dihapus. Dengan isset(),
+    // null diabaikan dan nilai lama kembali setelah reload, jadi kolom ini dibaca dengan array_key_exists.
+    foreach (['container_number', 'bl_number', 'vessel_name'] as $field) {
+        if (array_key_exists($field, $input)) {
+            $val = $input[$field] === null ? '' : trim(mysqli_real_escape_string($conn, (string)$input[$field]));
+            $updates[] = $val === '' ? "$field = NULL" : "$field = '$val'";
         }
     }
 
@@ -366,13 +374,18 @@ function updatePurchaseOrder($conn, $purchase_order_id, $input, $username, $comp
         }
     }
 
-    if (isset($input['shipment_method'])) {
-        $shipment_method = strtoupper(trim($input['shipment_method']));
-        if (!in_array($shipment_method, PURCHASE_ORDER_SHIPMENT_METHODS, true)) {
-            jsonResponse(400, 'shipment_method must be one of ' . implode(', ', PURCHASE_ORDER_SHIPMENT_METHODS));
-            return;
+    // R2-FE-56: null atau kosong mengosongkan metode pengiriman (lihat info pengiriman di atas).
+    if (array_key_exists('shipment_method', $input)) {
+        $shipment_method = $input['shipment_method'] === null ? '' : strtoupper(trim((string)$input['shipment_method']));
+        if ($shipment_method === '') {
+            $updates[] = "shipment_method = NULL";
+        } else {
+            if (!in_array($shipment_method, PURCHASE_ORDER_SHIPMENT_METHODS, true)) {
+                jsonResponse(400, 'shipment_method must be one of ' . implode(', ', PURCHASE_ORDER_SHIPMENT_METHODS));
+                return;
+            }
+            $updates[] = "shipment_method = '$shipment_method'";
         }
-        $updates[] = "shipment_method = '$shipment_method'";
     }
 
     if (empty($updates)) {
@@ -387,7 +400,13 @@ function updatePurchaseOrder($conn, $purchase_order_id, $input, $username, $comp
     // BE-64: bila jenis PPN berganti, vat dan total setiap item dihitung ulang dengan tarif baru.
     $ppn_type_change = isset($input['ppn_type_id']) ? trim((string)$input['ppn_type_id']) : null;
 
-    withDocumentLock($conn, APP_SCHEMA . '.purchase_order', APP_SCHEMA . '.purchase_status', $purchase_order_id, $company_id, ['Draft'], 'Purchase order', 'update',
+    // Info pengiriman (container, B/L, kapal, ETD/ETA, metode) boleh diubah juga saat Approved, karena datanya
+    // biasanya datang setelah PO disetujui. Update yang memuat field lain tetap hanya boleh saat Draft.
+    $shipping_fields = ['container_number', 'bl_number', 'vessel_name', 'shipment_method', 'etd_date', 'eta_date'];
+    $only_shipping   = array_diff(array_keys($input), $shipping_fields) === [];
+    $allowed_status  = $only_shipping ? ['Draft', 'Approved'] : ['Draft'];
+
+    withDocumentLock($conn, APP_SCHEMA . '.purchase_order', APP_SCHEMA . '.purchase_status', $purchase_order_id, $company_id, $allowed_status, 'Purchase order', 'update',
         function () use ($conn, $purchase_order_id, $company_id, $username, $updates, $ppn_type_change) {
             $id_sql  = mysqli_real_escape_string($conn, $purchase_order_id);
             $cid_sql = mysqli_real_escape_string($conn, $company_id);

@@ -6,6 +6,7 @@ require_once __DIR__ . '/../../helpers/db.php';
 require_once __DIR__ . '/../../helpers/posted_ledger.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
+require_once __DIR__ . '/../../helpers/period_compare.php'; // R2-BE-97
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
@@ -214,6 +215,68 @@ function exportBalanceSheetReport($conn, $company_id, $params) {
     streamXlsx($spreadsheet, 'neraca_' . sanitizeFilename($data['as_of_date']) . '.xlsx');
 }
 
+// R2-BE-97: perbandingan neraca dua tanggal (GET /balance-sheet/compare, /balance-sheet/compare-export).
+// Periode A dari as_of_date (default hari ini), periode B dari compare_as_of_date (wajib).
+function buildBalanceSheetComparison($conn, $company_id, $params): array {
+    $a_date = trim((string)($params['as_of_date'] ?? '')) ?: date('Y-m-d');
+    $b_date = trim((string)($params['compare_as_of_date'] ?? ''));
+    if ($b_date === '') {
+        throw new InvalidArgumentException('compare_as_of_date wajib diisi');
+    }
+    foreach (['as_of_date' => $a_date, 'compare_as_of_date' => $b_date] as $field => $value) {
+        $parsed = DateTime::createFromFormat('Y-m-d', $value);
+        if (!$parsed || $parsed->format('Y-m-d') !== $value) {
+            throw new InvalidArgumentException("$field harus berformat YYYY-MM-DD");
+        }
+    }
+
+    $A = buildBalanceSheetData($conn, $company_id, ['as_of_date' => $a_date]);
+    $B = buildBalanceSheetData($conn, $company_id, ['as_of_date' => $b_date]);
+
+    $lines = [
+        periodCompareLine('asset', 'Total aset', (string)$A['asset']['total'], (string)$B['asset']['total']),
+        periodCompareLine('liability', 'Total kewajiban', (string)$A['liability']['total'], (string)$B['liability']['total']),
+        periodCompareLine('equity', 'Total modal', (string)$A['equity']['total'], (string)$B['equity']['total']),
+        periodCompareLine('liabilities_and_equity', 'Kewajiban dan modal', (string)$A['liabilities_and_equity'], (string)$B['liabilities_and_equity']),
+    ];
+
+    $accounts = [];
+    foreach ([['a', $A], ['b', $B]] as [$side, $d]) {
+        foreach (['asset', 'liability', 'equity'] as $type) {
+            foreach ($d[$type]['by_account'] as $r) {
+                // Baris virtual ekuitas (laba ditahan, laba tahun berjalan) tidak punya id akun: pakai nama sebagai kunci.
+                $id = $r['account_code_id'] ?? ('virtual:' . $r['account_code_name']);
+                $accounts[$id] ??= ['account_code_id' => $id, 'account_code' => $r['account_code'], 'account_code_name' => $r['account_code_name'], 'a' => '0.00', 'b' => '0.00'];
+                $accounts[$id][$side] = bcadd($accounts[$id][$side], (string)$r['total'], 2);
+            }
+        }
+    }
+    $by_account = [];
+    foreach ($accounts as $r) {
+        $line = periodCompareLine($r['account_code_id'], $r['account_code_name'], $r['a'], $r['b']);
+        $by_account[] = $r + ['delta' => $line['delta'], 'pct' => $line['pct']];
+    }
+    usort($by_account, fn($x, $y) => strcmp((string)$x['account_code'], (string)$y['account_code']));
+
+    return [
+        'period_a'   => ['as_of_date' => $a_date],
+        'period_b'   => ['as_of_date' => $b_date],
+        'balanced'   => ['a' => $A['is_balanced'], 'b' => $B['is_balanced']],
+        'lines'      => $lines,
+        'by_account' => $by_account,
+    ];
+}
+
+function getBalanceSheetComparison($conn, $company_id, $params) {
+    jsonResponse(200, 'Balance sheet comparison found', buildBalanceSheetComparison($conn, $company_id, $params));
+}
+
+function exportBalanceSheetComparison($conn, $company_id, $params): void {
+    $d = buildBalanceSheetComparison($conn, $company_id, $params);
+    periodCompareXlsx('Perbandingan Neraca', $d['period_a']['as_of_date'], $d['period_b']['as_of_date'], $d['lines'], $d['by_account'],
+        'perbandingan_neraca_' . sanitizeFilename($d['period_a']['as_of_date'] . '_' . $d['period_b']['as_of_date']) . '.xlsx');
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser   = requireAuth();
@@ -241,6 +304,10 @@ try {
 
     if (route_action() === 'export') {
         exportBalanceSheetReport($conn, $company_id, $_GET);
+    } elseif (route_action() === 'compare') {
+        getBalanceSheetComparison($conn, $company_id, $_GET);
+    } elseif (route_action() === 'compare-export') {
+        exportBalanceSheetComparison($conn, $company_id, $_GET);
     } else {
         getBalanceSheetReport($conn, $company_id, $_GET);
     }

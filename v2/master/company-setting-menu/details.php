@@ -59,6 +59,7 @@ function getAllCompanySettingDetails($conn, $setting_menu_id, $company_id, $para
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),

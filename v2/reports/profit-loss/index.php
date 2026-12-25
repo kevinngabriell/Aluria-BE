@@ -7,6 +7,7 @@ require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/landed_cost.php';
+require_once __DIR__ . '/../../helpers/period_compare.php'; // R2-BE-97
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
@@ -232,6 +233,97 @@ function exportProfitLossReport($conn, $company_id, $params) {
     streamXlsx($spreadsheet, 'laba_rugi_' . sanitizeFilename("{$date_from}_{$date_to}") . '.xlsx');
 }
 
+// R2-BE-97: perbandingan laba rugi dua periode (GET /profit-loss/compare, /profit-loss/compare-export).
+// Periode A dari date_from/date_to, periode B dari compare_from/compare_to. Bentuk hasil: lihat helpers/period_compare.php.
+const PL_COMPARE_LINES = [
+    'penjualan_bersih' => 'Penjualan bersih', 'hpp' => 'HPP', 'laba_kotor' => 'Laba kotor', 'beban_usaha' => 'Beban usaha',
+    'laba_usaha' => 'Laba usaha', 'pendapatan_lain' => 'Pendapatan lain', 'beban_lain' => 'Beban lain',
+    'laba_sebelum_pajak' => 'Laba sebelum pajak', 'beban_pajak' => 'Beban pajak', 'laba_bersih' => 'Laba bersih',
+    'margin_persen' => 'Margin laba kotor',
+];
+
+function buildProfitLossComparison($conn, $company_id, $params): array {
+    [$from_a, $to_a] = resolveReportDateRange($params);
+    $from_b = trim((string)($params['compare_from'] ?? ''));
+    $to_b   = trim((string)($params['compare_to'] ?? ''));
+    if ($from_b === '' || $to_b === '') {
+        throw new InvalidArgumentException('compare_from dan compare_to wajib diisi');
+    }
+    foreach (['compare_from' => $from_b, 'compare_to' => $to_b] as $field => $value) {
+        if (!isValidYmdDate($value)) {
+            throw new InvalidArgumentException("$field harus berformat YYYY-MM-DD");
+        }
+    }
+    if ($from_b > $to_b) {
+        throw new InvalidArgumentException('compare_from harus sebelum atau sama dengan compare_to');
+    }
+
+    $period = function (string $from, string $to) use ($conn, $company_id): array {
+        $from = mysqli_real_escape_string($conn, $from);
+        $to   = mysqli_real_escape_string($conn, $to);
+        $rows = array_merge(
+            fetchAccountBreakdown($conn, $company_id, 'revenue', $from, $to),
+            fetchAccountBreakdown($conn, $company_id, 'expense', $from, $to)
+        );
+        return ['rows' => $rows, 'summary' => buildProfitLossStatement($rows)['summary']];
+    };
+    $a = $period($from_a, $to_a);
+    $b = $period($from_b, $to_b);
+
+    $lines = [];
+    foreach (PL_COMPARE_LINES as $key => $label) {
+        $va = $a['summary'][$key] ?? '0.00';
+        $vb = $b['summary'][$key] ?? '0.00';
+        if ($key === 'margin_persen') {
+            $lines[] = ['key' => $key, 'label' => $label, 'a' => null, 'b' => null, 'delta' => null, 'pct' => null,
+                'a_value' => (string)$va, 'b_value' => (string)$vb];
+            continue;
+        }
+        $lines[] = periodCompareLine($key, $label, (string)$va, (string)$vb);
+    }
+
+    $accounts = [];
+    foreach ([['a', $a['rows']], ['b', $b['rows']]] as [$side, $rows]) {
+        foreach ($rows as $r) {
+            $id = $r['account_code_id'];
+            $accounts[$id] ??= ['account_code_id' => $id, 'account_code' => $r['account_code'], 'account_code_name' => $r['account_code_name'],
+                'account_type' => $r['account_type'], 'a' => '0.00', 'b' => '0.00'];
+            $accounts[$id][$side] = $r['total'];
+        }
+    }
+    $by_account = [];
+    foreach ($accounts as $r) {
+        $line = periodCompareLine($r['account_code_id'], $r['account_code_name'], $r['a'], $r['b']);
+        $by_account[] = $r + ['delta' => $line['delta'], 'pct' => $line['pct']];
+    }
+    usort($by_account, fn($x, $y) => strcmp((string)$x['account_code'], (string)$y['account_code']));
+
+    return [
+        'period_a'   => ['date_from' => $from_a, 'date_to' => $to_a],
+        'period_b'   => ['date_from' => $from_b, 'date_to' => $to_b],
+        'lines'      => $lines,
+        'by_account' => $by_account,
+    ];
+}
+
+function getProfitLossComparison($conn, $company_id, $params) {
+    jsonResponse(200, 'Profit and loss comparison found', buildProfitLossComparison($conn, $company_id, $params));
+}
+
+function exportProfitLossComparison($conn, $company_id, $params): void {
+    $d = buildProfitLossComparison($conn, $company_id, $params);
+    // Baris margin tidak punya nilai rupiah; di xlsx ditampilkan sebagai persen di kolom periode.
+    $lines = array_map(function ($l) {
+        if ($l['key'] === 'margin_persen') {
+            return ['label' => $l['label'], 'a' => null, 'b' => null, 'delta' => null, 'pct' => null];
+        }
+        return $l;
+    }, $d['lines']);
+    periodCompareXlsx('Perbandingan Laba Rugi', $d['period_a']['date_from'] . ' s.d. ' . $d['period_a']['date_to'],
+        $d['period_b']['date_from'] . ' s.d. ' . $d['period_b']['date_to'], $lines, $d['by_account'],
+        'perbandingan_laba_rugi_' . sanitizeFilename($d['period_a']['date_from'] . '_' . $d['period_b']['date_from']) . '.xlsx');
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser   = requireAuth();
@@ -259,9 +351,15 @@ try {
 
     if (route_action() === 'export') {
         exportProfitLossReport($conn, $company_id, $_GET);
+    } elseif (route_action() === 'compare') {
+        getProfitLossComparison($conn, $company_id, $_GET);
+    } elseif (route_action() === 'compare-export') {
+        exportProfitLossComparison($conn, $company_id, $_GET);
     } else {
         getProfitLossReport($conn, $company_id, $_GET);
     }
+} catch (InvalidArgumentException $e) {
+    jsonResponse(400, $e->getMessage());
 } catch (Exception $e) {
     handleModuleException($e);
 }

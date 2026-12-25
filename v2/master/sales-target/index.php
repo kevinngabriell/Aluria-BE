@@ -4,6 +4,8 @@ require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05/06
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/fx_rate.php';                // SQL_KURS_SALES_INVOICE
+require_once __DIR__ . '/../../helpers/finance_invoice_match.php';  // salesInvoiceApprovedSql
 
 function getAllSalesTargets($conn, $company_id, $params) {
     $where = "st.company_id = '$company_id' AND st.deleted_at IS NULL";
@@ -31,7 +33,19 @@ function getAllSalesTargets($conn, $company_id, $params) {
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = st.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = st.updated_by";
 
-    $result       = mysqli_query($conn, "SELECT st.*,
+    // FE-68: pencapaian tiap tahun ikut di baris, supaya halaman tidak memanggil analitik penjualan per tahun.
+    // Rumusnya sama dengan buildSalesSummary (analytics/sales.php): faktur Approved, kurs IDR, dipotong 2 desimal.
+    // Tahun sebelum tahun ini: 1 Jan s.d. 31 Des. Tahun lain: 1 Jan s.d. tanggal hari ini di tahun itu.
+    $current_year = (int)date('Y');
+    $today_md     = date('m-d');
+    $achieved_sql = "COALESCE((SELECT TRUNCATE(SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . "), 2)
+            FROM " . APP_SCHEMA . ".sales_invoice si
+            JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
+            WHERE si.company_id = st.company_id AND si.deleted_at IS NULL AND " . salesInvoiceApprovedSql('si') . "
+              AND si.invoice_date BETWEEN CONCAT(st.target_year, '-01-01')
+                  AND IF(st.target_year < $current_year, CONCAT(st.target_year, '-12-31'), CONCAT(st.target_year, '-$today_md'))), 0) AS achieved";
+
+    $result       = mysqli_query($conn, "SELECT st.*, $achieved_sql,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
             FROM $from WHERE $where ORDER BY st.created_at DESC LIMIT $limit OFFSET $offset");
@@ -48,6 +62,7 @@ function getAllSalesTargets($conn, $company_id, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),

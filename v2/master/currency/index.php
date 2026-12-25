@@ -5,6 +5,7 @@ require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input ar
 require_once __DIR__ . '/../../helpers/master_usage.php'; // BE-MST-07
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/cash_balance_snapshot.php'; // R2-BE-94
 
 function getAllCurrencies($conn, $params) {
     $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
@@ -38,6 +39,7 @@ function getAllCurrencies($conn, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -143,6 +145,11 @@ function updateCurrency($conn, $currency_id, $input, $username) {
     $updates[] = "updated_at = '$now'";
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".currency SET " . implode(', ', $updates) . " WHERE id = '$currency_id'");
+    // R2-BE-94: nama mata uang menentukan kurs voucher rekening IDR, jadi snapshot perusahaan yang memakai mata uang ini dibangun ulang.
+    $companies = mysqli_query($conn, "SELECT DISTINCT company_id FROM " . APP_SCHEMA . ".bank_account WHERE currency_id = '$currency_id'");
+    foreach (mysqli_fetch_all($companies, MYSQLI_ASSOC) as $c) {
+        cashBalanceRebuildIfBuilt($conn, $c['company_id']);
+    }
     jsonResponse(200, 'Currency updated successfully');
 }
 

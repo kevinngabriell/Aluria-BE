@@ -3,6 +3,7 @@
 require_once __DIR__ . '/../helpers/finance_payment.php';
 require_once __DIR__ . '/../helpers/fx_rate.php'; // v77: omset dalam IDR
 require_once __DIR__ . '/../helpers/cash_book.php'; // BE-DSH-02: saldo kas
+require_once __DIR__ . '/../helpers/cash_balance_snapshot.php'; // R2-BE-94: saldo kas dari snapshot per bulan
 require_once __DIR__ . '/../helpers/sales_profit_report.php'; // BE-RPT-10: profit/margin bersama
 require_once __DIR__ . '/../helpers/report_summary.php'; // BE-07, BE-11: sumber omzet dan pembelian bersama
 require_once __DIR__ . '/../helpers/finance_invoice_match.php'; // BE-08: pencocokan pembayaran ke faktur
@@ -27,7 +28,12 @@ function buildOverviewSummary($conn, $company_id, $ytd_from, $ytd_to) {
     // scoped to the requested window, same convention as the dashboard's
     // cash_position/ar_ap_summary widgets and the ar-ap-report endpoint.
     // BE-DSH-02: saldo kas memakai sumber buku kas (tanda masuk/keluar dan pelunasan ikut dihitung).
-    $cash_result = mysqli_query($conn, "SELECT COALESCE(SUM(u.signed_amount), 0) AS total
+    // R2-BE-94: perusahaan yang sudah punya snapshot membaca jumlah dari cash_book_balance_monthly.
+    $cash_result = mysqli_query($conn, cashBalanceIsBuilt($conn, $company_id)
+        ? "SELECT COALESCE(SUM(m.amount), 0) AS total FROM " . APP_SCHEMA . ".cash_book_balance_monthly m
+           JOIN " . APP_SCHEMA . ".bank_account ba ON ba.id = m.bank_account_id AND ba.deleted_at IS NULL
+           WHERE m.company_id = '$company_id'"
+        : "SELECT COALESCE(SUM(u.signed_amount), 0) AS total
         FROM (" . buildCashBookUnion($company_id) . ") u
         JOIN " . APP_SCHEMA . ".bank_account ba ON ba.id = u.bank_account_id AND ba.deleted_at IS NULL
         WHERE ba.company_id = '$company_id'");

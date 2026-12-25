@@ -9,8 +9,11 @@ require_once __DIR__ . '/../../helpers/approval_step_up.php';
 require_once __DIR__ . '/../../helpers/general_journal.php';
 require_once __DIR__ . '/../../helpers/document_state.php';
 require_once __DIR__ . '/../../helpers/finance_payment.php';
+require_once __DIR__ . '/../../helpers/finance_payment_settlement.php'; // R2-BE-96: baris jurnal pelunasan (murni)
+require_once __DIR__ . '/../../helpers/customer_advance.php'; // R2-BE-96: uang muka pelanggan
 require_once __DIR__ . '/../../helpers/finance_invoice_match.php'; // BE-09: faktur dicocokkan per pihak
 require_once __DIR__ . '/../../helpers/finance_void.php'; // BE-33: pembatalan pembayaran
+require_once __DIR__ . '/../../helpers/cash_balance_snapshot.php'; // R2-BE-94: snapshot saldo kas per bulan
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 
@@ -80,7 +83,8 @@ function getAllFinancePayments($conn, $company_id, $params) {
             CONCAT(tr.first_name, ' ', tr.last_name) AS approved_by_treasury,
             c.customer_name AS customer_name,
             s.supplier_name AS supplier_name,
-            COALESCE(c.customer_name, s.supplier_name) AS partner_name
+            COALESCE(c.customer_name, s.supplier_name) AS partner_name,
+            " . financePaymentCurrencySelectSql() . "
             FROM $from WHERE $where ORDER BY fp.payment_date DESC, fp.created_at DESC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $from WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -90,6 +94,7 @@ function getAllFinancePayments($conn, $company_id, $params) {
             'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -100,6 +105,7 @@ function getAllFinancePayments($conn, $company_id, $params) {
             'data'       => [],
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -133,7 +139,7 @@ function getOutstandingInvoices($conn, $company_id, $params) {
 
         $balance = financeInvoiceBalanceSql('supplier_id', $company_id, $supplier_id);
         $result  = mysqli_query($conn, "SELECT b.invoice_number, pi.invoice_date,
-                b.due_amount AS invoice_value, b.paid_amount, b.discount_amount, b.outstanding,
+                b.due_amount AS invoice_value, b.paid_amount, b.discount_amount, b.withholding_amount, b.outstanding,
                 MAX(pi.purchase_order_id) AS purchase_order_id,
                 MAX(pi.kurs) AS kurs,
                 MAX(cur.currency_code) AS currency_code,
@@ -146,7 +152,7 @@ function getOutstandingInvoices($conn, $company_id, $params) {
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
             LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = pi.status_id
             WHERE b.outstanding > 0
-            GROUP BY b.invoice_number, b.due_amount, b.paid_amount, b.discount_amount, b.outstanding, pi.invoice_date
+            GROUP BY b.invoice_number, b.due_amount, b.paid_amount, b.discount_amount, b.withholding_amount, b.outstanding, pi.invoice_date
             ORDER BY pi.invoice_date ASC");
     } else {
         $customer_id = mysqli_real_escape_string($conn, $customer_id);
@@ -158,7 +164,7 @@ function getOutstandingInvoices($conn, $company_id, $params) {
 
         $balance = financeInvoiceBalanceSql('customer_id', $company_id, $customer_id);
         $result  = mysqli_query($conn, "SELECT b.invoice_number, si.invoice_date,
-                b.due_amount AS invoice_value, b.paid_amount, b.discount_amount, b.outstanding,
+                b.due_amount AS invoice_value, b.paid_amount, b.discount_amount, b.withholding_amount, b.outstanding,
                 MAX(si.kurs) AS kurs,
                 MAX(cur.currency_code) AS currency_code,
                 MAX(cur.currency_name) AS currency_name,
@@ -169,7 +175,7 @@ function getOutstandingInvoices($conn, $company_id, $params) {
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = si.currency_id
             LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id
             WHERE b.outstanding > 0
-            GROUP BY b.invoice_number, b.due_amount, b.paid_amount, b.discount_amount, b.outstanding, si.invoice_date
+            GROUP BY b.invoice_number, b.due_amount, b.paid_amount, b.discount_amount, b.withholding_amount, b.outstanding, si.invoice_date
             ORDER BY si.invoice_date ASC");
     }
 
@@ -178,6 +184,7 @@ function getOutstandingInvoices($conn, $company_id, $params) {
         $invoice['invoice_value']    = (float)$invoice['invoice_value'];
         $invoice['paid_amount']      = (float)$invoice['paid_amount'];
         $invoice['discount_amount']  = (float)$invoice['discount_amount'];
+        $invoice['withholding_amount'] = (float)$invoice['withholding_amount'];
         $invoice['outstanding']      = (float)$invoice['outstanding'];
         if (array_key_exists('kurs', $invoice)) {
             $invoice['kurs'] = isset($invoice['kurs']) ? (float)$invoice['kurs'] : null;
@@ -192,7 +199,7 @@ function getOutstandingInvoices($conn, $company_id, $params) {
     $party_value  = $supplier_id !== '' ? $supplier_id : $customer_id;
     $pending      = [];
     $pending_result = mysqli_query($conn, "SELECT invoice_number,
-            SUM(COALESCE(paid_amount, 0) + COALESCE(discount_amount, 0)) AS pending_amount
+            SUM(" . FINANCE_PAYMENT_SETTLEMENT_ROW_SQL . ") AS pending_amount
         FROM " . APP_SCHEMA . ".finance_payment
         WHERE company_id = '$company_id' AND $party_column = '$party_value' AND payment_date IS NOT NULL
           AND transaction_status IN ('draft', 'submitted', 'partially_approved') AND deleted_at IS NULL
@@ -233,6 +240,13 @@ function exportFinancePayments($conn, $company_id, $params) {
     $where = "fp.company_id = '$company_id' AND fp.deleted_at IS NULL
               AND fp.payment_date BETWEEN '$date_from' AND '$date_to'
               AND fp." . ($type === 'penerimaan' ? 'customer_id' : 'supplier_id') . " IS NOT NULL";
+
+    // FE-46: ekspor memakai pencarian yang sama dengan daftar di layar (cocok dengan klausa di list).
+    $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
+    $search = str_replace(['%', '_'], ['\%', '\_'], $search);
+    if ($search !== '') {
+        $where .= " AND (fp.invoice_number LIKE '$search%' OR c.customer_name LIKE '%$search%' OR s.supplier_name LIKE '%$search%')";
+    }
 
     if (isset($params['transaction_status']) && trim($params['transaction_status']) !== '') {
         $transaction_status = mysqli_real_escape_string($conn, $params['transaction_status']);
@@ -331,6 +345,36 @@ function invalidFinancePaymentNumber(array $input, array $fields): ?string {
     return null;
 }
 
+// R2-BE-96: validasi potongan PPh dan biaya bank pada pembayaran. Dipakai create (prepare) dan update.
+//  - PPh > 0 wajib punya jenis (pph23 / pph4_2) dan akun default PPh sesuai arah:
+//    penjualan = PPh dibayar dimuka (pelanggan memotong), pembelian = hutang PPh (kita memotong dari supplier).
+//  - Biaya bank > 0 wajib punya rekening bank, tidak boleh melebihi paid, dan butuh akun default biaya bank.
+function assertFinancePaymentWithholdingAndFee($conn, string $company_id, bool $is_supplier_payment, string $paid_amount, string $withholding_amount, ?string $withholding_type, string $bank_fee_amount, $bank_account_id): void {
+    if ($withholding_type !== null && !in_array($withholding_type, FINANCE_WITHHOLDING_TAX_TYPES, true)) {
+        throw new FinanceRuleException('withholding_tax_type harus pph23 atau pph4_2', 400);
+    }
+    if (bccomp($withholding_amount, '0', 2) > 0) {
+        if ($withholding_type === null) {
+            throw new FinanceRuleException('withholding_tax_type wajib diisi (pph23 atau pph4_2) jika ada potongan PPh', 400);
+        }
+        $flag = $is_supplier_payment ? FINANCE_PAYMENT_WITHHOLDING_PAYABLE_FLAG : FINANCE_PAYMENT_WITHHOLDING_RECEIVABLE_FLAG;
+        if (!getDefaultAccountCode($conn, $company_id, $flag)) {
+            throw new FinanceRuleException("Akun default PPh ($flag) belum diatur. Atur akun tersebut terlebih dahulu.", 400);
+        }
+    }
+    if (bccomp($bank_fee_amount, '0', 2) > 0) {
+        if (bccomp($bank_fee_amount, $paid_amount, 2) > 0) {
+            throw new FinanceRuleException('bank_fee_amount tidak boleh melebihi paid_amount', 400);
+        }
+        if ($bank_account_id === null || trim((string)$bank_account_id) === '') {
+            throw new FinanceRuleException('bank_account_id wajib diisi jika ada biaya bank', 400);
+        }
+        if (!getDefaultAccountCode($conn, $company_id, FINANCE_PAYMENT_BANK_FEE_FLAG)) {
+            throw new FinanceRuleException('Akun default biaya bank (is_default_bank_fee) belum diatur. Atur akun tersebut terlebih dahulu.', 400);
+        }
+    }
+}
+
 // Mencatat pembayaran baru (BE-TRX-08):
 //  - Pihak pembayaran harus sama dengan pihak di invoice. Kalau tidak diisi, diambil dari invoice.
 //  - paid harus > 0 dan payment_date wajib, supaya pembayaran selalu bisa diposting.
@@ -348,7 +392,7 @@ function prepareFinancePaymentInsert($conn, array $input, string $username, stri
         }
     }
 
-    $bad_number = invalidFinancePaymentNumber($input, ['paid_amount', 'due_amount', 'exchange_rate', 'cheque_amount', 'discount_amount']);
+    $bad_number = invalidFinancePaymentNumber($input, ['paid_amount', 'due_amount', 'exchange_rate', 'cheque_amount', 'discount_amount', 'withholding_tax_amount', 'bank_fee_amount']);
     if ($bad_number !== null) {
         throw new FinanceRuleException("$bad_number must be a non-negative number", 400);
     }
@@ -356,6 +400,10 @@ function prepareFinancePaymentInsert($conn, array $input, string $username, stri
     $invoice_number      = trim(mysqli_real_escape_string($conn, $input['invoice_number']));
     $paid_amount         = sqlDecimal($input['paid_amount'], 'paid_amount');
     $discount_amount     = isset($input['discount_amount']) && $input['discount_amount'] !== '' ? sqlDecimal($input['discount_amount'], 'discount_amount') : '0';
+    // R2-BE-96: PPh yang dipotong dan biaya bank, dalam mata uang pembayaran (sama seperti diskon).
+    $withholding_amount  = isset($input['withholding_tax_amount']) && $input['withholding_tax_amount'] !== '' ? sqlDecimal($input['withholding_tax_amount'], 'withholding_tax_amount', false) : '0';
+    $bank_fee_amount     = isset($input['bank_fee_amount']) && $input['bank_fee_amount'] !== '' ? sqlDecimal($input['bank_fee_amount'], 'bank_fee_amount', false) : '0';
+    $withholding_type    = isset($input['withholding_tax_type']) && trim((string)$input['withholding_tax_type']) !== '' ? trim((string)$input['withholding_tax_type']) : null;
     $is_supplier_payment = isset($input['supplier_id']) && trim($input['supplier_id']) !== '';
     $has_customer_input  = isset($input['customer_id']) && trim($input['customer_id']) !== '';
 
@@ -412,6 +460,29 @@ function prepareFinancePaymentInsert($conn, array $input, string $username, stri
     if (bccomp($discount_amount, '0', 2) > 0 && !getFinancePaymentDiscountAccount($conn, $company_id)) {
         throw new FinanceRuleException('Diskon pelunasan memerlukan akun default "Diskon pelunasan" (tipe expense). Atur akun tersebut terlebih dahulu.', 400);
     }
+    assertFinancePaymentWithholdingAndFee($conn, $company_id, $is_supplier_payment, $paid_amount, $withholding_amount, $withholding_type, $bank_fee_amount, $input['bank_account_id'] ?? null);
+
+    // R2-BE-96: pelunasan dari uang muka pelanggan. Tanpa rekening bank dan biaya bank, hanya faktur penjualan IDR.
+    $advance_id = isset($input['advance_transaction_id']) && trim((string)$input['advance_transaction_id']) !== '' ? trim((string)$input['advance_transaction_id']) : null;
+    if ($advance_id !== null) {
+        if ($is_supplier_payment) {
+            throw new FinanceRuleException('Pelunasan dari uang muka hanya untuk faktur penjualan', 400);
+        }
+        if (trim((string)($input['bank_account_id'] ?? '')) !== '') {
+            throw new FinanceRuleException('Pelunasan dari uang muka tidak memakai rekening bank', 400);
+        }
+        if (bccomp($bank_fee_amount, '0', 2) > 0) {
+            throw new FinanceRuleException('Pelunasan dari uang muka tidak memakai biaya bank', 400);
+        }
+        if (isForeignCurrencyCode(financePaymentInvoiceCurrency($conn, $company_id, trim((string)$input['invoice_number']), false))) {
+            throw new FinanceRuleException('Uang muka hanya bisa dipakai untuk faktur IDR', 400);
+        }
+        if (!getCustomerAdvanceAccount($conn, $company_id)) {
+            throw new FinanceRuleException('Akun default uang muka pelanggan (is_default_customer_advance) belum diatur', 409);
+        }
+        assertCustomerAdvanceUsable($conn, $company_id, $advance_id, (string)$customer_id, $paid_amount);
+    }
+    $advance_sql = $advance_id !== null ? "'" . mysqli_real_escape_string($conn, $advance_id) . "'" : 'NULL';
 
     $customer_id_sql       = $customer_id !== null ? "'" . mysqli_real_escape_string($conn, $customer_id) . "'" : 'NULL';
     $supplier_id_sql        = $supplier_id !== null ? "'" . mysqli_real_escape_string($conn, $supplier_id) . "'" : 'NULL';
@@ -438,13 +509,21 @@ function prepareFinancePaymentInsert($conn, array $input, string $username, stri
     $finance_payment_id = generateUUID();
     $now                = date('Y-m-d H:i:s');
 
+    // PPh hanya disimpan kalau nilainya > 0; jenisnya ikut dibersihkan kalau tidak ada PPh.
+    $has_withholding         = bccomp($withholding_amount, '0', 2) > 0;
+    $withholding_type_sql    = $has_withholding ? "'" . mysqli_real_escape_string($conn, $withholding_type) . "'" : 'NULL';
+    $withholding_amount_sql  = $has_withholding ? $withholding_amount : '0.00';
+    $bank_fee_amount_sql     = bccomp($bank_fee_amount, '0', 2) > 0 ? $bank_fee_amount : '0.00';
+
     $sql = "INSERT INTO " . APP_SCHEMA . ".finance_payment
             (id, company_id, invoice_number, paid_amount, due_amount, customer_id, supplier_id,
              payment_date, form_number, bank_account_id, exchange_rate, cheque_number, cheque_date,
-             cheque_amount, memo, recipient, discount_amount, created_by, created_at)
+             cheque_amount, memo, recipient, discount_amount, withholding_tax_type, withholding_tax_amount,
+             bank_fee_amount, advance_transaction_id, created_by, created_at)
             VALUES ('$finance_payment_id', '$company_id', '$invoice_number', $paid_amount, $due_amount_sql, $customer_id_sql, $supplier_id_sql,
                     $payment_date_sql, $form_number_sql, $bank_account_id_sql, $exchange_rate_sql, $cheque_number_sql, $cheque_date_sql,
-                    $cheque_amount_sql, $memo_sql, $recipient_sql, $discount_amount, '$username', '$now')";
+                    $cheque_amount_sql, $memo_sql, $recipient_sql, $discount_amount, $withholding_type_sql, $withholding_amount_sql,
+                    $bank_fee_amount_sql, $advance_sql, '$username', '$now')";
 
     return [
         'id'             => $finance_payment_id,
@@ -452,8 +531,27 @@ function prepareFinancePaymentInsert($conn, array $input, string $username, stri
         'invoice_number' => $invoice_number,
         'party_column'   => $is_supplier_payment ? 'supplier_id' : 'customer_id',
         'party_id'       => $party_id,
-        'amount'         => bcadd($paid_amount, $discount_amount, 2), // paid + diskon
+        'amount'         => bcadd(bcadd($paid_amount, $discount_amount, 2), $withholding_amount, 2), // paid + diskon + PPh (biaya bank tidak mengurangi tagihan)
     ];
+}
+
+// Kolom currency_name untuk list dan detail pembayaran (FE-50): mata uang faktur, dicari dengan nomor faktur
+// dan pihak seperti getPurchaseInvoiceRecognitionRate / getSalesInvoiceRecognitionRate. Tanpa faktur: IDR.
+function financePaymentCurrencySelectSql(): string {
+    return "COALESCE(CASE WHEN fp.supplier_id IS NOT NULL THEN (
+                SELECT cur.currency_name FROM " . APP_SCHEMA . ".purchase_invoice pi
+                JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id AND po.company_id = pi.company_id
+                LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
+                WHERE pi.invoice_display_number = fp.invoice_number AND pi.supplier_id = fp.supplier_id
+                  AND pi.company_id = fp.company_id AND pi.deleted_at IS NULL
+                ORDER BY pi.created_at ASC LIMIT 1)
+            ELSE (
+                SELECT cur.currency_name FROM " . APP_SCHEMA . ".sales_invoice si
+                LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = si.currency_id
+                WHERE si.invoice_display_number = fp.invoice_number AND si.customer_id = fp.customer_id
+                  AND si.company_id = fp.company_id AND si.deleted_at IS NULL
+                ORDER BY si.created_at ASC LIMIT 1)
+            END, 'IDR') AS currency_name";
 }
 
 // Mata uang invoice (ISO) untuk pembayaran. Null berarti IDR. Dipakai validasi rekening (BE-85).
@@ -494,6 +592,7 @@ function createFinancePayment($conn, $input, $username, $company_id) {
         if (!mysqli_query($conn, $row['sql'])) {
             throw new Exception(mysqli_error($conn));
         }
+        cashBalanceSyncRow($conn, $company_id, $row['id']); // R2-BE-94
         // R2-BE-48: the idempotency response is stored in the same transaction as the payment.
         stageIdempotentResponse($conn, 201, 'Finance payment created successfully', ['finance_payment_id' => $row['id']]);
         txCommit($conn);
@@ -544,6 +643,7 @@ function createFinancePaymentBatch($conn, $input, $username, $company_id) {
             if (!mysqli_query($conn, $row['sql'])) {
                 throw new Exception(mysqli_error($conn));
             }
+            cashBalanceSyncRow($conn, $company_id, $row['id']); // R2-BE-94
             $rows[] = $row;
         }
         // R2-BE-48: the batch response is staged in the same transaction, like the single endpoint.
@@ -584,7 +684,8 @@ function getDetailFinancePayment($conn, $finance_payment_id, $company_id) {
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
             CONCAT(ow.first_name, ' ', ow.last_name) AS approved_by_owner,
-            CONCAT(tr.first_name, ' ', tr.last_name) AS approved_by_treasury
+            CONCAT(tr.first_name, ' ', tr.last_name) AS approved_by_treasury,
+            " . financePaymentCurrencySelectSql() . "
             FROM $from WHERE fp.id = '$finance_payment_id' AND fp.company_id = '$company_id' AND fp.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Finance payment not found');
@@ -600,7 +701,7 @@ function getDetailFinancePayment($conn, $finance_payment_id, $company_id) {
 function updateFinancePayment($conn, $finance_payment_id, $input, $username, $company_id) {
     $finance_payment_id = mysqli_real_escape_string($conn, $finance_payment_id);
 
-    $numeric_fields = ['paid_amount', 'due_amount', 'exchange_rate', 'cheque_amount', 'discount_amount'];
+    $numeric_fields = ['paid_amount', 'due_amount', 'exchange_rate', 'cheque_amount', 'discount_amount', 'withholding_tax_amount', 'bank_fee_amount'];
     $bad_number = invalidFinancePaymentNumber($input, $numeric_fields);
     if ($bad_number !== null) {
         jsonResponse(400, "$bad_number must be a non-negative number");
@@ -609,7 +710,7 @@ function updateFinancePayment($conn, $finance_payment_id, $input, $username, $co
 
     txBegin($conn);
     try {
-        $current = dbOne($conn, "SELECT invoice_number, customer_id, supplier_id, paid_amount, discount_amount, transaction_status
+        $current = dbOne($conn, "SELECT invoice_number, customer_id, supplier_id, paid_amount, discount_amount, withholding_tax_type, withholding_tax_amount, bank_fee_amount, bank_account_id, advance_transaction_id, transaction_status
             FROM " . APP_SCHEMA . ".finance_payment WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1 FOR UPDATE",
             [$finance_payment_id, $company_id]);
         if (!$current) {
@@ -657,6 +758,12 @@ function updateFinancePayment($conn, $finance_payment_id, $input, $username, $co
             $val = trim(mysqli_real_escape_string($conn, $input['bank_account_id']));
             $updates[] = "bank_account_id = " . ($val === '' ? 'NULL' : "'$val'");
         }
+        // R2-BE-96: pelunasan dari uang muka tidak punya rekening bank, dan tidak boleh diberi rekening sekarang.
+        if (!empty($current['advance_transaction_id']) && isset($input['bank_account_id']) && trim((string)$input['bank_account_id']) !== '') {
+            txRollback($conn);
+            jsonResponse(400, 'Pelunasan dari uang muka tidak memakai rekening bank');
+            return;
+        }
         // BE-87: update memakai validasi rekening yang sama dengan create (aktif, mata uang cocok dengan invoice).
         if (isset($input['bank_account_id']) && trim((string)$input['bank_account_id']) !== '') {
             assertFinancePaymentBankAccount($conn, $company_id, trim((string)$input['bank_account_id']),
@@ -675,7 +782,13 @@ function updateFinancePayment($conn, $finance_payment_id, $input, $username, $co
             }
         }
 
-        $amounts_changed = isset($input['paid_amount']) || isset($input['discount_amount']);
+        $amounts_changed = isset($input['paid_amount']) || isset($input['discount_amount'])
+            || isset($input['withholding_tax_amount']) || isset($input['withholding_tax_type']) || isset($input['bank_fee_amount']);
+        // R2-BE-96: nilai PPh dan biaya bank, kalau tidak dikirim pakai nilai yang sudah tersimpan.
+        $new_withholding = isset($input['withholding_tax_amount']) && $input['withholding_tax_amount'] !== '' ? sqlDecimal($input['withholding_tax_amount'], 'withholding_tax_amount', false) : (string)($current['withholding_tax_amount'] ?? '0');
+        $new_bank_fee    = isset($input['bank_fee_amount']) && $input['bank_fee_amount'] !== '' ? sqlDecimal($input['bank_fee_amount'], 'bank_fee_amount', false) : (string)($current['bank_fee_amount'] ?? '0');
+        $new_wh_type     = isset($input['withholding_tax_type']) ? (trim((string)$input['withholding_tax_type']) ?: null) : ($current['withholding_tax_type'] ?? null);
+        $new_bank_id     = isset($input['bank_account_id']) ? (trim((string)$input['bank_account_id']) ?: null) : ($current['bank_account_id'] ?? null);
         $new_paid        = isset($input['paid_amount']) && $input['paid_amount'] !== '' ? sqlDecimal($input['paid_amount'], 'paid_amount') : (string)$current['paid_amount'];
         $new_discount    = isset($input['discount_amount']) && $input['discount_amount'] !== '' ? sqlDecimal($input['discount_amount'], 'discount_amount') : (string)($current['discount_amount'] ?? '0');
 
@@ -690,7 +803,14 @@ function updateFinancePayment($conn, $finance_payment_id, $input, $username, $co
                 jsonResponse(400, 'Diskon pelunasan memerlukan akun default "Diskon pelunasan" (tipe expense). Atur akun tersebut terlebih dahulu.');
                 return;
             }
-            assertFinancePaymentWithinDue($conn, $company_id, $current_party_column, $current_party_id, $current['invoice_number'], bcadd($new_paid, $new_discount, 2), $finance_payment_id);
+            assertFinancePaymentWithholdingAndFee($conn, $company_id, $current_party_column === 'supplier_id', $new_paid, $new_withholding, $new_wh_type, $new_bank_fee, $new_bank_id);
+            if (!empty($current['advance_transaction_id'])) {
+                if (bccomp($new_bank_fee, '0', 2) > 0) {
+                    throw new FinanceRuleException('Pelunasan dari uang muka tidak memakai biaya bank', 400);
+                }
+                assertCustomerAdvanceUsable($conn, $company_id, $current['advance_transaction_id'], (string)$current['customer_id'], $new_paid, $finance_payment_id);
+            }
+            assertFinancePaymentWithinDue($conn, $company_id, $current_party_column, $current_party_id, $current['invoice_number'], bcadd(bcadd($new_paid, $new_discount, 2), $new_withholding, 2), $finance_payment_id);
         }
 
         foreach (['due_amount', 'exchange_rate', 'cheque_amount'] as $field) {
@@ -704,6 +824,13 @@ function updateFinancePayment($conn, $finance_payment_id, $input, $username, $co
         }
         if (isset($input['discount_amount']) && $input['discount_amount'] !== '') {
             $updates[] = "discount_amount = $new_discount";
+        }
+        if ($amounts_changed) {
+            // assertFinancePaymentWithholdingAndFee sudah memastikan jenis PPh valid kalau nilainya > 0.
+            $wh_type_sql = (bccomp($new_withholding, '0', 2) > 0 && $new_wh_type !== null) ? "'" . mysqli_real_escape_string($conn, $new_wh_type) . "'" : 'NULL';
+            $updates[]   = "withholding_tax_type = $wh_type_sql";
+            $updates[]   = "withholding_tax_amount = " . (bccomp($new_withholding, '0', 2) > 0 ? $new_withholding : '0.00');
+            $updates[]   = "bank_fee_amount = " . (bccomp($new_bank_fee, '0', 2) > 0 ? $new_bank_fee : '0.00');
         }
 
         if (empty($updates)) {
@@ -719,6 +846,7 @@ function updateFinancePayment($conn, $finance_payment_id, $input, $username, $co
         if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_payment SET " . implode(', ', $updates) . " WHERE id = '$finance_payment_id' AND company_id = '$company_id'")) {
             throw new Exception(mysqli_error($conn));
         }
+        cashBalanceSyncRow($conn, $company_id, $finance_payment_id); // R2-BE-94: rekening, tanggal, atau jumlah bisa berubah
         if ($was_partially_approved) {
             resetFinanceApprovalSignatures($conn, APP_SCHEMA . '.finance_payment', $finance_payment_id, $company_id, $username, $now);
         }
@@ -755,6 +883,7 @@ function deleteFinancePayment($conn, $finance_payment_id, $username, $company_id
             if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_payment SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now' WHERE id = '$id_sql' AND company_id = '$cid_sql'")) {
                 throw new Exception(mysqli_error($conn));
             }
+            cashBalanceSyncRow($conn, $company_id, $finance_payment_id); // R2-BE-94: baris terhapus keluar dari snapshot
             insertAuditLog($conn, $company_id, 'finance_payment', $finance_payment_id, 'deleted', $username);
             return ['code' => 200, 'message' => 'Finance payment deleted successfully'];
         });
@@ -777,9 +906,12 @@ function deleteFinancePayment($conn, $finance_payment_id, $username, $company_id
 // kas keluar pada kurs pembayaran. Selisihnya dibukukan ke akun is_default_exchange_difference
 // sehingga akun Hutang Usaha kembali nol. Sisi piutang (customer) memakai aturan yang sama (v77):
 // piutang dilepas pada kurs sales invoice (saat diakui), kas masuk pada kurs pembayaran.
-function postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $invoice_number, $paid_amount, $discount_amount, $exchange_rate, $customer_id, $supplier_id, $bank_account_id, $transaction_date, $username) {
+// Jurnal pelunasan satu pembayaran yang sudah posted (approve tahap terakhir). Baris dibentuk di
+// helpers/finance_payment_settlement.php (murni, diuji di tests/finance_payment_settlement_test.php).
+// Di sini hanya mencari akun dan kurs. Wajib dipanggil di dalam txBegin() pemanggil.
+function postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $invoice_number, $paid_amount, $discount_amount, $withholding_amount, $bank_fee_amount, $exchange_rate, $customer_id, $supplier_id, $bank_account_id, $transaction_date, $username, $advance_transaction_id = null) {
     if (bccomp($paid_amount, '0', 2) <= 0) return;
-    if (!$bank_account_id) {
+    if ($advance_transaction_id === null && !$bank_account_id) {
         throw new FinanceRuleException('Pembayaran wajib memakai rekening bank yang sudah dipetakan ke akun GL.', 409);
     }
 
@@ -806,96 +938,103 @@ function postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $
     // BE-28: kurs pembayaran hanya berlaku untuk valas. Untuk IDR kurs dipaksa 1, walau klien mengirim angka lain.
     $kurs = ($is_foreign && $has_payment_rate) ? bcadd((string)$exchange_rate, '0', 6) : '1.000000';
 
-    $paid_amount_idr    = roundMoneyHalfUp(bcmul((string)$paid_amount, $kurs, 6), MONEY_SCALE);
-    $discount_amount_idr = bccomp((string)$discount_amount, '0', 2) > 0
-        ? roundMoneyHalfUp(bcmul((string)$discount_amount, $kurs, 6), MONEY_SCALE)
-        : '0.00';
-    $has_discount = bccomp($discount_amount_idr, '0', 2) > 0;
-
-    // BE-TRX-01 (second-order): bank_account_id comes back from the DB and was interpolated raw.
-    $bank_account_id_sql = mysqli_real_escape_string($conn, (string)$bank_account_id);
-    $bank_result = mysqli_query($conn, "SELECT account_code_id FROM " . APP_SCHEMA . ".bank_account WHERE id = '$bank_account_id_sql' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-    $bank        = $bank_result ? mysqli_fetch_assoc($bank_result) : null;
-    if (!$bank || !$bank['account_code_id']) {
-        throw new FinanceRuleException('Rekening bank belum dipetakan ke akun GL (account_code_id), sehingga pelunasan tidak bisa diposting.', 409);
+    // Kas: rekening bank (akun GL-nya), atau akun uang muka pelanggan kalau pelunasan memakai uang muka.
+    $cash_is_liability = $advance_transaction_id !== null;
+    if ($cash_is_liability) {
+        if (bccomp((string)$bank_fee_amount, '0', 2) > 0) {
+            throw new FinanceRuleException('Pelunasan dari uang muka tidak memakai biaya bank', 409);
+        }
+        $advance_account = getCustomerAdvanceAccount($conn, $company_id);
+        if (!$advance_account) {
+            throw new FinanceRuleException('Akun default uang muka pelanggan (is_default_customer_advance) belum diatur', 409);
+        }
+        // Cek ulang saat posting. Pelunasan ini tidak dihitung terhadap dirinya sendiri.
+        assertCustomerAdvanceUsable($conn, $company_id, $advance_transaction_id, (string)$customer_id, (string)$paid_amount, $finance_payment_id);
+        $cash_account_code_id = $advance_account['id'];
+    } else {
+        // BE-TRX-01 (second-order): bank_account_id comes back from the DB and was interpolated raw.
+        $bank_account_id_sql = mysqli_real_escape_string($conn, (string)$bank_account_id);
+        $bank_result = mysqli_query($conn, "SELECT account_code_id FROM " . APP_SCHEMA . ".bank_account WHERE id = '$bank_account_id_sql' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+        $bank        = $bank_result ? mysqli_fetch_assoc($bank_result) : null;
+        if (!$bank || !$bank['account_code_id']) {
+            throw new FinanceRuleException('Rekening bank belum dipetakan ke akun GL (account_code_id), sehingga pelunasan tidak bisa diposting.', 409);
+        }
+        $cash_account_code_id = $bank['account_code_id'];
     }
-    $bank_account_code_id = $bank['account_code_id'];
 
-    $discount_account_id = null;
+    $has_discount    = bccomp((string)$discount_amount, '0', 2) > 0;
+    $has_withholding = bccomp((string)$withholding_amount, '0', 2) > 0;
+    $has_bank_fee    = bccomp((string)$bank_fee_amount, '0', 2) > 0;
+    $is_customer     = (bool)$customer_id;
+
+    // Akun pihak: piutang (pelanggan) atau hutang (supplier).
+    $party_account = getDefaultAccountCode($conn, $company_id, $is_customer ? 'is_default_receivable' : 'is_default_payable');
+    if (!$party_account) {
+        throw new FinanceRuleException($is_customer
+            ? 'Akun default piutang (is_default_receivable) belum diatur.'
+            : 'Akun default hutang (is_default_payable) belum diatur.', 409);
+    }
+
+    $discount_account = null;
     if ($has_discount) {
         $discount_account = getFinancePaymentDiscountAccount($conn, $company_id);
         if (!$discount_account) {
             throw new FinanceRuleException('Akun default "Diskon pelunasan" (tipe expense) belum diatur, sehingga diskon tidak bisa diposting.', 409);
         }
-        $discount_account_id = $discount_account['id'];
     }
 
-    $settled_idr = bcadd($paid_amount_idr, $discount_amount_idr, MONEY_SCALE);
-
-    if ($customer_id) {
-        $receivable_account = getDefaultAccountCode($conn, $company_id, 'is_default_receivable');
-        if (!$receivable_account) {
-            throw new FinanceRuleException('Akun default piutang (is_default_receivable) belum diatur.', 409);
+    $withholding_account = null;
+    if ($has_withholding) {
+        $withholding_flag    = $is_customer ? FINANCE_PAYMENT_WITHHOLDING_RECEIVABLE_FLAG : FINANCE_PAYMENT_WITHHOLDING_PAYABLE_FLAG;
+        $withholding_account = getDefaultAccountCode($conn, $company_id, $withholding_flag);
+        if (!$withholding_account) {
+            throw new FinanceRuleException("Akun default PPh ($withholding_flag) belum diatur, sehingga potongan PPh tidak bisa diposting.", 409);
         }
-        // Nilai piutang yang dilepas = (paid + diskon) × kurs invoice, sama dengan saat diakui (v77).
-        $carrying_idr = roundMoneyHalfUp(bcmul(bcadd((string)$paid_amount, (string)$discount_amount, 2), $invoice_kurs, 6), MONEY_SCALE);
-        // Selisih kurs dalam arah debit: positif = rugi selisih kurs (piutang dilepas lebih besar dari kas diterima), negatif = laba.
-        $fx_debit = bcsub($carrying_idr, $settled_idr, MONEY_SCALE);
-
-        $lines = [
-            ['account_code_id' => $receivable_account['id'], 'amount' => bcmul($carrying_idr, '-1', MONEY_SCALE)],
-            ['account_code_id' => $bank_account_code_id, 'amount' => $paid_amount_idr],
-        ];
-        if ($has_discount) {
-            $lines[] = ['account_code_id' => $discount_account_id, 'amount' => $discount_amount_idr];
-        }
-        if (bccomp($fx_debit, '0', MONEY_SCALE) !== 0) {
-            $fx_account = getDefaultAccountCode($conn, $company_id, 'is_default_exchange_difference');
-            if (!$fx_account) {
-                throw new FinanceRuleException('Akun default selisih kurs (is_default_exchange_difference) belum diatur, sehingga selisih kurs pelunasan tidak bisa diposting.', 409);
-            }
-            $is_debit_normal = in_array($fx_account['account_type'], ['asset', 'expense'], true);
-            $lines[] = ['account_code_id' => $fx_account['id'], 'amount' => $is_debit_normal ? $fx_debit : bcmul($fx_debit, '-1', MONEY_SCALE)];
-        }
-        $memo = $is_foreign
-            ? "Pelunasan piutang - finance_payment $finance_payment_id (kurs invoice $invoice_kurs, kurs bayar $kurs)"
-            : "Pelunasan piutang - finance_payment $finance_payment_id";
-        postGeneralJournalEntry($conn, $company_id, substr($transaction_date, 0, 10), $memo,
-            'finance_payment', $finance_payment_id, $lines, $username);
-    } elseif ($supplier_id) {
-        $payable_account = getDefaultAccountCode($conn, $company_id, 'is_default_payable');
-        if (!$payable_account) {
-            throw new FinanceRuleException('Akun default hutang (is_default_payable) belum diatur.', 409);
-        }
-
-        // Nilai hutang yang dilepas = (paid + diskon) × kurs invoice, sama dengan saat diakui.
-        $carrying_idr = roundMoneyHalfUp(bcmul(bcadd((string)$paid_amount, (string)$discount_amount, 2), $invoice_kurs, 6), MONEY_SCALE);
-        // Selisih kurs dalam arah debit: positif = rugi selisih kurs, negatif = laba.
-        $fx_debit = bcsub($settled_idr, $carrying_idr, MONEY_SCALE);
-
-        $lines = [
-            ['account_code_id' => $payable_account['id'], 'amount' => bcmul($carrying_idr, '-1', MONEY_SCALE)],
-            ['account_code_id' => $bank_account_code_id, 'amount' => bcmul($paid_amount_idr, '-1', MONEY_SCALE)],
-        ];
-        if ($has_discount) {
-            $lines[] = ['account_code_id' => $discount_account_id, 'amount' => bcmul($discount_amount_idr, '-1', MONEY_SCALE)];
-        }
-        if (bccomp($fx_debit, '0', MONEY_SCALE) !== 0) {
-            $fx_account = getDefaultAccountCode($conn, $company_id, 'is_default_exchange_difference');
-            if (!$fx_account) {
-                throw new FinanceRuleException('Akun default selisih kurs (is_default_exchange_difference) belum diatur, sehingga selisih kurs pelunasan tidak bisa diposting.', 409);
-            }
-            // Jumlah pada baris jurnal memakai tanda saldo normal akun (asset/expense = debit positif).
-            $is_debit_normal = in_array($fx_account['account_type'], ['asset', 'expense'], true);
-            $lines[] = ['account_code_id' => $fx_account['id'], 'amount' => $is_debit_normal ? $fx_debit : bcmul($fx_debit, '-1', MONEY_SCALE)];
-        }
-
-        $memo = $is_foreign
-            ? "Pelunasan hutang - finance_payment $finance_payment_id (kurs invoice $invoice_kurs, kurs bayar $kurs)"
-            : "Pelunasan hutang - finance_payment $finance_payment_id";
-        postGeneralJournalEntry($conn, $company_id, substr($transaction_date, 0, 10), $memo,
-            'finance_payment', $finance_payment_id, $lines, $username);
     }
+
+    $bank_fee_account = null;
+    if ($has_bank_fee) {
+        $bank_fee_account = getDefaultAccountCode($conn, $company_id, FINANCE_PAYMENT_BANK_FEE_FLAG);
+        if (!$bank_fee_account) {
+            throw new FinanceRuleException('Akun default biaya bank (is_default_bank_fee) belum diatur, sehingga biaya bank tidak bisa diposting.', 409);
+        }
+    }
+
+    $build_input = [
+        'is_customer'            => $is_customer,
+        'paid'                   => (string)$paid_amount,
+        'discount'               => (string)$discount_amount,
+        'withholding'            => (string)$withholding_amount,
+        'bank_fee'               => (string)$bank_fee_amount,
+        'payment_kurs'           => $kurs,
+        'invoice_kurs'           => $invoice_kurs,
+        'bank_account_code_id'   => $cash_account_code_id,
+        'cash_is_liability'      => $cash_is_liability,
+        'party_account_id'       => $party_account['id'],
+        'discount_account_id'    => $discount_account['id'] ?? null,
+        'withholding_account_id' => $withholding_account['id'] ?? null,
+        'bank_fee_account_id'    => $bank_fee_account['id'] ?? null,
+        'fx_account_id'          => null,
+        'fx_account_type'        => null,
+    ];
+    // Akun selisih kurs hanya dicari kalau memang ada selisih (pelunasan IDR tidak menyentuhnya).
+    $built = buildFinancePaymentSettlementLines($build_input);
+    if ($built['fx_pending']) {
+        $fx_account = getDefaultAccountCode($conn, $company_id, 'is_default_exchange_difference');
+        if (!$fx_account) {
+            throw new FinanceRuleException('Akun default selisih kurs (is_default_exchange_difference) belum diatur, sehingga selisih kurs pelunasan tidak bisa diposting.', 409);
+        }
+        $build_input['fx_account_id']   = $fx_account['id'];
+        $build_input['fx_account_type'] = $fx_account['account_type'];
+        $built = buildFinancePaymentSettlementLines($build_input);
+    }
+
+    $memo_side = $is_customer ? 'Pelunasan piutang' : 'Pelunasan hutang';
+    $memo = $is_foreign
+        ? "$memo_side - finance_payment $finance_payment_id (kurs invoice $invoice_kurs, kurs bayar $kurs)"
+        : "$memo_side - finance_payment $finance_payment_id";
+    postGeneralJournalEntry($conn, $company_id, substr($transaction_date, 0, 10), $memo,
+        'finance_payment', $finance_payment_id, $built['lines'], $username);
 }
 
 // Kurs dan mata uang sales invoice untuk pelunasan piutang (v77). Null kalau invoice tidak ditemukan.
@@ -938,7 +1077,7 @@ function getPurchaseInvoiceRecognitionRate($conn, string $company_id, ?string $i
 function approveFinancePayment($conn, $finance_payment_id, $input, $username, $app_role_id, $company_id) {
     $finance_payment_id = mysqli_real_escape_string($conn, $finance_payment_id);
 
-    $doc_check = mysqli_query($conn, "SELECT invoice_number, created_by, paid_amount, discount_amount, exchange_rate, customer_id, supplier_id, bank_account_id, payment_date
+    $doc_check = mysqli_query($conn, "SELECT invoice_number, created_by, paid_amount, discount_amount, withholding_tax_amount, bank_fee_amount, advance_transaction_id, exchange_rate, customer_id, supplier_id, bank_account_id, payment_date
             FROM " . APP_SCHEMA . ".finance_payment WHERE id = '$finance_payment_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     $doc       = $doc_check ? mysqli_fetch_assoc($doc_check) : null;
 
@@ -970,8 +1109,9 @@ function approveFinancePayment($conn, $finance_payment_id, $input, $username, $a
 
                 $settlement_date = $doc['payment_date'] ?? date('Y-m-d H:i:s');
                 $paid_amount     = sqlDecimal($doc['paid_amount'], 'paid_amount');
-                postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $doc['invoice_number'], $paid_amount, $doc['discount_amount'] ?? '0', $doc['exchange_rate'] ?? null,
-                    $doc['customer_id'], $doc['supplier_id'], $doc['bank_account_id'], $settlement_date, $username);
+                postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $doc['invoice_number'], $paid_amount, $doc['discount_amount'] ?? '0',
+                    $doc['withholding_tax_amount'] ?? '0', $doc['bank_fee_amount'] ?? '0', $doc['exchange_rate'] ?? null,
+                    $doc['customer_id'], $doc['supplier_id'], $doc['bank_account_id'], $settlement_date, $username, $doc['advance_transaction_id'] ?? null);
             }
         }
 

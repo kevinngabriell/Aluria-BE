@@ -6,6 +6,7 @@ require_once __DIR__ . '/../../helpers/db.php';
 require_once __DIR__ . '/../../helpers/posted_ledger.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
+require_once __DIR__ . '/../../helpers/excel_export.php'; // BE-97: export xlsx
 
 // BE-GAP-01: Neraca Saldo (trial balance). Alat verifikasi untuk mendeteksi ketidakseimbangan (BE-RPT-02).
 // Sumber sama dengan neraca dan buku besar: postedLedgerSubquery(), jadi hanya jurnal berstatus posted.
@@ -125,6 +126,49 @@ function buildTrialBalanceData($conn, string $company_id, $params): array {
     ];
 }
 
+// BE-97: export neraca saldo ke xlsx (saldo awal, mutasi, dan saldo akhir per sisi debit dan kredit).
+function exportTrialBalance($conn, string $company_id, $params): void {
+    $data = buildTrialBalanceData($conn, $company_id, $params);
+
+    $spreadsheet = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
+    $sheet       = $spreadsheet->getActiveSheet();
+    $sheet->setTitle('Neraca Saldo');
+    $sheet->setCellValue('A1', 'NERACA SALDO (' . $data['date_from'] . ' s.d. ' . $data['date_to'] . ')');
+    $sheet->getStyle('A1')->getFont()->setBold(true);
+
+    $headers = ['Kode Akun', 'Nama Akun', 'Tipe', 'Saldo Awal Debit', 'Saldo Awal Kredit', 'Mutasi Debit', 'Mutasi Kredit', 'Saldo Akhir Debit', 'Saldo Akhir Kredit'];
+    $sheet->fromArray($headers, null, 'A3');
+    $sheet->getStyle('A3:I3')->getFont()->setBold(true);
+
+    $row = 4;
+    foreach ($data['data'] as $r) {
+        $sheet->setCellValue("A$row", $r['account_code']);
+        $sheet->setCellValue("B$row", $r['account_code_name']);
+        $sheet->setCellValue("C$row", $r['account_type']);
+        setNumericCell($sheet, "D$row", $r['opening']['debit'], 2);
+        setNumericCell($sheet, "E$row", $r['opening']['credit'], 2);
+        setNumericCell($sheet, "F$row", $r['debit'], 2);
+        setNumericCell($sheet, "G$row", $r['credit'], 2);
+        setNumericCell($sheet, "H$row", $r['closing']['debit'], 2);
+        setNumericCell($sheet, "I$row", $r['closing']['credit'], 2);
+        $row++;
+    }
+    $t = $data['totals_by_period'];
+    $sheet->setCellValue("C$row", 'Total');
+    setNumericCell($sheet, "D$row", $t['opening']['debit'], 2);
+    setNumericCell($sheet, "E$row", $t['opening']['credit'], 2);
+    setNumericCell($sheet, "F$row", $t['movement']['debit'], 2);
+    setNumericCell($sheet, "G$row", $t['movement']['credit'], 2);
+    setNumericCell($sheet, "H$row", $t['closing']['debit'], 2);
+    setNumericCell($sheet, "I$row", $t['closing']['credit'], 2);
+    $sheet->getStyle("C$row:I$row")->getFont()->setBold(true);
+
+    foreach (range('A', 'I') as $col) {
+        $sheet->getColumnDimension($col)->setAutoSize(true);
+    }
+    streamXlsx($spreadsheet, 'neraca_saldo_' . sanitizeFilename($data['date_from'] . '_' . $data['date_to']) . '.xlsx');
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
@@ -150,7 +194,11 @@ try {
         return;
     }
 
-    jsonResponse(200, 'Trial balance report found', buildTrialBalanceData($conn, $company_id, $_GET));
+    if (route_action() === 'export') {
+        exportTrialBalance($conn, $company_id, $_GET);
+    } else {
+        jsonResponse(200, 'Trial balance report found', buildTrialBalanceData($conn, $company_id, $_GET));
+    }
 } catch (InvalidArgumentException $e) {
     jsonResponse(400, $e->getMessage());
 } catch (Exception $e) {

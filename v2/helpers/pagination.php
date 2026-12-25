@@ -27,6 +27,13 @@ function sqlLimitClause(array $paging): string {
     return " LIMIT {$paging['limit']} OFFSET {$paging['offset']}";
 }
 
+// True when `limit=all` was requested and the match count is larger than what that call returns.
+// Every list response that resolves paging must carry this as pagination.truncated, so the FE can
+// warn instead of showing or exporting a partial list as if it were complete.
+function listTruncated(array $paging, int $total): bool {
+    return !empty($paging['all']) && $total > LIST_ALL_MAX_ROWS;
+}
+
 function buildPagination(array $paging, int $total): array {
     if ($paging['all']) {
         return [
@@ -34,7 +41,7 @@ function buildPagination(array $paging, int $total): array {
             'page'        => 1,
             'limit'       => LIST_ALL_MAX_ROWS,
             'total_pages' => 1,
-            'truncated'   => $total > LIST_ALL_MAX_ROWS,
+            'truncated'   => listTruncated($paging, $total),
         ];
     }
     return [

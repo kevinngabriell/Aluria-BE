@@ -7,6 +7,7 @@ require_once __DIR__ . '/../helpers/finance_payment.php';
 require_once __DIR__ . '/../helpers/fx_rate.php';
 require_once __DIR__ . '/../helpers/report_dates.php';       // isValidYmdDate (BE-HLP-02)
 require_once __DIR__ . '/../helpers/cash_book.php';          // sumber saldo kas bersama (BE-DSH-02)
+require_once __DIR__ . '/../helpers/cash_balance_snapshot.php'; // R2-BE-94: saldo kas dari snapshot per bulan
 require_once __DIR__ . '/../helpers/sales_profit_report.php'; // definisi profit/margin bersama (BE-RPT-10)
 require_once __DIR__ . '/../helpers/invoice_due_date.php';   // jatuh tempo invoice untuk aging (BE-RPT-09)
 require_once __DIR__ . '/../helpers/document_common.php';    // lookup status PO lewat status_code (BE-NIT-06)
@@ -119,7 +120,10 @@ function buildCashPosition($conn, $company_id) {
 function computeCashPosition($conn, $company_id) {
     // BE-DSH-02: saldo = jumlah signed_amount buku kas (masuk positif, keluar negatif, termasuk pelunasan).
     // FE-64: mata uang rekening ikut dikirim agar widget menampilkan saldo dalam mata uangnya.
-    $result = mysqli_query($conn, "SELECT ba.id, ba.bank_name, ba.bank_number, cur.currency_code,
+    // R2-BE-94: perusahaan yang sudah punya snapshot membaca saldo dari cash_book_balance_monthly. Yang lain tetap union.
+    $result = cashBalanceIsBuilt($conn, $company_id)
+        ? mysqli_query($conn, cashBalanceAccountTotalsSql($company_id))
+        : mysqli_query($conn, "SELECT ba.id, ba.bank_name, ba.bank_number, cur.currency_code,
             COALESCE(SUM(u.signed_amount), 0) AS balance
         FROM " . APP_SCHEMA . ".bank_account ba
         LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
@@ -285,7 +289,7 @@ function buildBukuKasSnapshot($conn, $company_id) {
     $row = mysqli_fetch_assoc(mysqli_query($conn, "SELECT
             COALESCE(SUM(CASE WHEN u.transaction_date = CURDATE() THEN u.signed_amount ELSE 0 END), 0) AS today_total,
             COALESCE(SUM(u.signed_amount), 0) AS mtd_total
-        FROM (" . buildCashBookUnion($company_id) . ") u
+        FROM (" . buildCashBookUnion($company_id, date('Y-m-01'), date('Y-m-t')) . ") u
         WHERE " . currentMonthRangeSql('u.transaction_date')));
 
     return [

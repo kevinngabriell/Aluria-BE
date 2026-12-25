@@ -8,6 +8,7 @@ require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/tax_accounts.php';
 require_once __DIR__ . '/../../helpers/excel_export.php'; // BE-97: export rincian PPN per faktur
+require_once __DIR__ . '/../../helpers/vat_detail.php'; // BE-97: rincian per dokumen, DPP, dan e-Faktur
 
 // BE-GAP-01: rekap PPN per bulan untuk dasar SPT Masa PPN.
 //  - PPN keluaran  = saldo akun PPN KELUARAN (liabilitas) dari jurnal posted, per bulan. Retur penjualan
@@ -16,8 +17,8 @@ require_once __DIR__ . '/../../helpers/excel_export.php'; // BE-97: export rinci
 //  - Selisih       = keluaran - masukan. Positif berarti kurang bayar, negatif berarti lebih bayar (kredit).
 // BE-32: rekap hanya dari jurnal faktur, retur, dan pembalikannya (VAT_INVOICE_SOURCE_MODULES).
 // Setoran dan kliring PPN tampil di 'setoran', terpisah, sehingga rekap tidak menjadi nol setelah disetor.
-// Angka ini bersumber dari buku besar (postedLedgerSubquery). Rincian per faktur pajak
-// (nomor seri, NPWP lawan) belum ada di Aluria dan tidak dihasilkan di sini.
+// Angka ini bersumber dari buku besar (postedLedgerSubquery). Rincian per dokumen (faktur dan retur)
+// ada di field 'faktur' dan di export xlsx (BE-97). NPWP lawan belum ada di Aluria.
 // Permission memakai reports.general_ledger.view (tidak ada key baru).
 
 // BE-32: modul yang membentuk PPN dari faktur dan retur, beserta pembalikannya (<modul>_void).
@@ -114,84 +115,7 @@ function buildVatReportData($conn, string $company_id, $params): array {
     ];
 }
 
-// BE-97: rincian PPN per faktur. Satu baris per faktur (penjualan = PPN keluaran, pembelian = PPN masukan) yang
-// punya jurnal PPN posted dalam rentang tanggal. PPN bersih = jumlah jurnal faktur + pembalikannya, jadi faktur
-// yang dibatalkan bernilai 0 dan ditandai 'Dibatalkan'. tax_method dan nomor faktur pajak diambil dari faktur penjualan.
-// Dasar pengenaan pajak (DPP) belum dihitung di sini: jurnal tidak menyimpan DPP secara terpisah.
-function fetchVatInvoiceDetail($conn, string $company_id, ?string $output_id, ?string $input_id, string $date_from, string $date_to): array {
-    $rows = [];
-    $sources = [
-        ['module' => 'sales_invoice', 'account' => $output_id, 'side' => 'output'],
-        ['module' => 'purchase_invoice', 'account' => $input_id, 'side' => 'input'],
-    ];
-    foreach ($sources as $src) {
-        if ($src['account'] === null) {
-            continue;
-        }
-        $base = $src['module'];
-        $void = $base . '_void';
-        // Faktur yang punya jurnal PPN di rentang tanggal. Jurnal pembalik (tanggal hari ini) ikut dijumlahkan,
-        // jadi nilai bersih tetap benar walau pembalikannya jatuh di luar rentang.
-        $per_doc = dbAll($conn, "SELECT gj.source_document_id, SUM(gjd.amount) AS net,
-                SUM(CASE WHEN gj.source_module = ? THEN 1 ELSE 0 END) AS void_lines
-            FROM " . APP_SCHEMA . ".general_journal_detail gjd
-            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
-            WHERE gjd.deleted_at IS NULL AND gjd.account_code_id = ? AND gj.company_id = ?
-              AND gj.source_module IN (?, ?)
-              AND gj.source_document_id IN (
-                  SELECT gj2.source_document_id FROM " . APP_SCHEMA . ".general_journal gj2
-                  JOIN " . APP_SCHEMA . ".general_journal_detail gjd2 ON gjd2.general_journal_id = gj2.id AND gjd2.deleted_at IS NULL AND gjd2.account_code_id = ?
-                  WHERE gj2.company_id = ? AND gj2.source_module = ? AND gj2.transaction_status = 'posted' AND gj2.deleted_at IS NULL
-                    AND gj2.transaction_date BETWEEN ? AND ?)
-            GROUP BY gj.source_document_id",
-            [$void, $src['account'], $company_id, $base, $void, $src['account'], $company_id, $base, $date_from, $date_to]);
-        if (!$per_doc) {
-            continue;
-        }
-
-        $ids          = array_column($per_doc, 'source_document_id');
-        $placeholders = implode(',', array_fill(0, count($ids), '?'));
-        if ($base === 'sales_invoice') {
-            $info_rows = dbAll($conn, "SELECT si.id, si.invoice_display_number AS invoice_number, si.invoice_date, si.tax_invoice_number, si.tax_method,
-                    c.customer_name AS partner_name
-                FROM " . APP_SCHEMA . ".sales_invoice si
-                LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id
-                WHERE si.id IN ($placeholders) AND si.company_id = ?", [...$ids, $company_id]);
-        } else {
-            $info_rows = dbAll($conn, "SELECT pi.id, pi.invoice_display_number AS invoice_number, pi.invoice_date, NULL AS tax_invoice_number, NULL AS tax_method,
-                    s.supplier_name AS partner_name
-                FROM " . APP_SCHEMA . ".purchase_invoice pi
-                LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pi.supplier_id
-                WHERE pi.id IN ($placeholders) AND pi.company_id = ?", [...$ids, $company_id]);
-        }
-        $info = [];
-        foreach ($info_rows as $r) {
-            $info[$r['id']] = $r;
-        }
-
-        foreach ($per_doc as $doc) {
-            $meta = $info[$doc['source_document_id']] ?? [];
-            $net  = bcadd((string)$doc['net'], '0', 2);
-            $voided = (int)$doc['void_lines'] > 0;
-            $rows[] = [
-                'side'              => $src['side'],
-                'document_id'       => $doc['source_document_id'],
-                'invoice_number'    => $meta['invoice_number'] ?? '-',
-                'tax_invoice_number' => $meta['tax_invoice_number'] ?? null,
-                'invoice_date'      => $meta['invoice_date'] ?? null,
-                'partner_name'      => $meta['partner_name'] ?? '-',
-                'tax_method'        => $meta['tax_method'] ?? null,
-                'ppn'               => $voided && bccomp($net, '0', 2) === 0 ? '0.00' : $net,
-                'status'            => $voided ? 'Dibatalkan' : 'Aktif',
-            ];
-        }
-    }
-
-    usort($rows, fn($a, $b) => [$a['side'], (string)$a['invoice_date'], $a['invoice_number']] <=> [$b['side'], (string)$b['invoice_date'], $b['invoice_number']]);
-    return $rows;
-}
-
-// BE-97: export rincian PPN per faktur ke xlsx (dua bagian: keluaran lalu masukan, dengan total per bagian).
+// BE-97: export rincian PPN per dokumen ke xlsx (dua bagian: keluaran lalu masukan, dengan total per bagian).
 function exportVatReport($conn, string $company_id, $params): void {
     $data = buildVatReportData($conn, $company_id, $params);
 
@@ -201,38 +125,61 @@ function exportVatReport($conn, string $company_id, $params): void {
     $sheet->setCellValue('A1', 'RINCIAN PPN PER FAKTUR (' . $data['date_from'] . ' s.d. ' . $data['date_to'] . ')');
     $sheet->getStyle('A1')->getFont()->setBold(true);
 
-    $headers = ['Arah', 'No Faktur', 'No Faktur Pajak', 'Tanggal', 'Partner', 'Metode Pajak', 'PPN', 'Status'];
+    $headers = ['Arah', 'Jenis', 'No Dokumen', 'No Faktur Pajak', 'Tanggal', 'Partner', 'Metode Pajak', 'DPP', 'PPN', 'Status'];
     $sheet->fromArray($headers, null, 'A3');
-    $sheet->getStyle('A3:H3')->getFont()->setBold(true);
+    $sheet->getStyle('A3:J3')->getFont()->setBold(true);
 
     $row = 4;
     foreach (['output' => 'PPN Keluaran', 'input' => 'PPN Masukan'] as $side => $label) {
-        $section_total = '0.00';
+        $dpp_total = '0.00';
+        $ppn_total = '0.00';
         foreach ($data['faktur'] as $f) {
             if ($f['side'] !== $side) {
                 continue;
             }
             $sheet->setCellValue("A$row", $label);
-            $sheet->setCellValue("B$row", $f['invoice_number']);
-            $sheet->setCellValue("C$row", $f['tax_invoice_number'] ?? '-');
-            $sheet->setCellValue("D$row", $f['invoice_date'] ?? '-');
-            $sheet->setCellValue("E$row", $f['partner_name']);
-            $sheet->setCellValue("F$row", $f['tax_method'] ?? '-');
-            setNumericCell($sheet, "G$row", $f['ppn'], 2);
-            $sheet->setCellValue("H$row", $f['status']);
-            $section_total = bcadd($section_total, $f['ppn'], 2);
+            $sheet->setCellValue("B$row", $f['jenis']);
+            $sheet->setCellValue("C$row", $f['invoice_number']);
+            $sheet->setCellValue("D$row", $f['tax_invoice_number'] ?? '-');
+            $sheet->setCellValue("E$row", $f['invoice_date'] ?? '-');
+            $sheet->setCellValue("F$row", $f['partner_name']);
+            $sheet->setCellValue("G$row", $f['tax_method'] ?? '-');
+            setNumericCell($sheet, "H$row", $f['dpp'], 2);
+            setNumericCell($sheet, "I$row", $f['ppn'], 2);
+            $sheet->setCellValue("J$row", $f['status']);
+            $dpp_total = bcadd($dpp_total, $f['dpp'], 2);
+            $ppn_total = bcadd($ppn_total, $f['ppn'], 2);
             $row++;
         }
-        $sheet->setCellValue("F$row", 'Total ' . $label);
-        setNumericCell($sheet, "G$row", $section_total, 2);
-        $sheet->getStyle("F$row:G$row")->getFont()->setBold(true);
+        $sheet->setCellValue("G$row", 'Total ' . $label);
+        setNumericCell($sheet, "H$row", $dpp_total, 2);
+        setNumericCell($sheet, "I$row", $ppn_total, 2);
+        $sheet->getStyle("G$row:I$row")->getFont()->setBold(true);
         $row += 2;
     }
 
-    foreach (range('A', 'H') as $col) {
+    foreach (range('A', 'J') as $col) {
         $sheet->getColumnDimension($col)->setAutoSize(true);
     }
     streamXlsx($spreadsheet, 'rincian_ppn_' . sanitizeFilename($data['date_from'] . '_' . $data['date_to']) . '.xlsx');
+}
+
+// BE-97: export faktur pajak keluaran ke CSV e-Faktur. Header X-Efaktur-* berisi jumlah diekspor, dilewati,
+// dan selisih PPN baris vs jurnal (untuk dicek sebelum unggah).
+function exportEfaktur($conn, string $company_id, $params): void {
+    $data = buildVatReportData($conn, $company_id, $params);
+    $res  = buildEfakturCsv($conn, $company_id, $data);
+
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename="efaktur_' . sanitizeFilename($data['date_from'] . '_' . $data['date_to']) . '.csv"');
+    header('X-Efaktur-Exported: ' . $res['exported']);
+    header('X-Efaktur-Skipped: ' . count($res['skipped']));
+    header('X-Efaktur-Ppn-Mismatch: ' . $res['ppn_mismatch']);
+    echo $res['csv'];
+    exit;
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -262,6 +209,8 @@ try {
 
     if (route_action() === 'export') {
         exportVatReport($conn, $company_id, $_GET);
+    } elseif (route_action() === 'efaktur') {
+        exportEfaktur($conn, $company_id, $_GET);
     } else {
         jsonResponse(200, 'VAT report found', buildVatReportData($conn, $company_id, $_GET));
     }

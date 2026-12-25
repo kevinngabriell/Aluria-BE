@@ -27,6 +27,8 @@ const DOCUMENT_NUMBER_COLUMNS = [
     // BE-TRX-21: nomor retur (v75).
     'purchase_return' => ['table' => 'purchase_return', 'column' => 'return_display_number'],
     'sales_return'    => ['table' => 'sales_return',    'column' => 'return_display_number'],
+    // R2-BE-96: nomor voucher kas/bank, dialokasikan saat create kalau klien tidak mengisi voucher_number.
+    'finance_transaction' => ['table' => 'finance_transaction', 'column' => 'voucher_number'],
 ];
 
 // type_id untuk jenis dokumen yang tidak punya sub-tipe. Jangan pakai NULL: unique key tidak

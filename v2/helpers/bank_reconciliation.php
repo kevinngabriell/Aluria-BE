@@ -88,7 +88,7 @@ function fetchBankBookRows($conn, string $company_id, string $bank_account_id, s
           AND ft.transaction_status = 'posted' AND ft.transaction_date BETWEEN ? AND ?
         UNION ALL
         SELECT 'payment' AS source, fp.id, fp.payment_date AS date,
-            CASE WHEN fp.customer_id IS NOT NULL THEN fp.paid_amount ELSE -fp.paid_amount END AS amount,
+            CASE WHEN fp.customer_id IS NOT NULL THEN fp.paid_amount - fp.bank_fee_amount ELSE -(fp.paid_amount + fp.bank_fee_amount) END AS amount,
             fp.invoice_number AS reference
         FROM " . APP_SCHEMA . ".finance_payment fp
         WHERE fp.bank_account_id = ? AND fp.company_id = ? AND fp.deleted_at IS NULL
@@ -105,4 +105,46 @@ function fetchBankBookRows($conn, string $company_id, string $bank_account_id, s
     }
     unset($row);
     return $rows;
+}
+
+// ── Aturan pencocokan rekening koran (R2-BE-96) ───────────────────────────────
+// Satu baris rekening koran boleh dicocokkan ke banyak dokumen buku (pecahan). Syarat:
+//  - jumlah semua dokumen harus sama persis dengan jumlah baris (bertanda);
+//  - tanggal tiap dokumen tidak boleh berbeda lebih dari $tolerance_days hari dari tanggal baris;
+//  - dokumen tidak boleh duplikat dalam satu permintaan.
+// Keterikatan satu dokumen ke satu baris saja dijaga di database (uq_bsm_document).
+const BANK_MATCH_MAX_TOLERANCE_DAYS = 7;
+const BANK_MATCH_MAX_DOCUMENTS      = 50;
+
+// $docs: [['document_type' => ..., 'document_id' => ..., 'date' => 'Y-m-d', 'amount' => '1234.00'], ...]
+// Mengembalikan null kalau boleh dicocokkan, atau ['code' => HTTP, 'message' => ...] untuk galat pertama.
+function bankMatchProblem(string $line_date, string $line_amount, int $tolerance_days, array $docs): ?array {
+    if ($tolerance_days < 0 || $tolerance_days > BANK_MATCH_MAX_TOLERANCE_DAYS) {
+        return ['code' => 400, 'message' => 'tolerance_days harus 0 sampai ' . BANK_MATCH_MAX_TOLERANCE_DAYS];
+    }
+    if (count($docs) === 0) {
+        return ['code' => 400, 'message' => 'Pilih minimal satu dokumen buku'];
+    }
+    if (count($docs) > BANK_MATCH_MAX_DOCUMENTS) {
+        return ['code' => 400, 'message' => 'Maksimal ' . BANK_MATCH_MAX_DOCUMENTS . ' dokumen dalam satu pencocokan'];
+    }
+    $seen  = [];
+    $total = '0';
+    $line  = new DateTimeImmutable(substr($line_date, 0, 10));
+    foreach ($docs as $doc) {
+        $key = $doc['document_type'] . '|' . $doc['document_id'];
+        if (isset($seen[$key])) {
+            return ['code' => 400, 'message' => 'Dokumen yang sama dipilih lebih dari sekali'];
+        }
+        $seen[$key] = true;
+        $days = abs((int)$line->diff(new DateTimeImmutable(substr($doc['date'], 0, 10)))->format('%a'));
+        if ($days > $tolerance_days) {
+            return ['code' => 422, 'message' => 'Tanggal mutasi buku berbeda lebih dari ' . $tolerance_days . ' hari dari baris rekening koran'];
+        }
+        $total = bcadd($total, bcadd((string)$doc['amount'], '0', 2), 2);
+    }
+    if (bccomp($total, bcadd($line_amount, '0', 2), 2) !== 0) {
+        return ['code' => 422, 'message' => 'Jumlah dokumen (' . $total . ') tidak sama dengan jumlah baris rekening koran (' . bcadd($line_amount, '0', 2) . ')'];
+    }
+    return null;
 }

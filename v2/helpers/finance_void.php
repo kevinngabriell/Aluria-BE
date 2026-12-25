@@ -17,6 +17,7 @@ require_once __DIR__ . '/invoice_void.php';
 require_once __DIR__ . '/business_rule.php';
 require_once __DIR__ . '/permission.php';
 require_once __DIR__ . '/dual_approval.php';
+require_once __DIR__ . '/cash_balance_snapshot.php'; // R2-BE-94
 
 const FINANCE_VOID_REASON_MAX = 500;
 
@@ -126,6 +127,7 @@ function approveFinanceVoid($conn, string $table, string $source_module, string 
         return ['code' => 409, 'message' => 'Dokumen sudah berubah, muat ulang lalu coba lagi'];
     }
 
+    cashBalanceSyncTable($conn, $table, $company_id, $id); // R2-BE-94: dokumen voided keluar dari saldo kas
     reverseJournalForDocument($conn, $company_id, $source_module, $id, $username);
     return ['code' => 200, 'message' => 'Dokumen dibatalkan dan jurnal pembalik dibuat', 'slot' => $slot, 'void_status' => 'voided'];
 }

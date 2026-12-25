@@ -20,11 +20,14 @@ function getAllReorderPoints($conn, $company_id, $params) {
         $where .= " AND rp.location_id = '$location_id'";
     }
 
+    // FE-68: nama produk dan lokasi ikut di baris, supaya FE tidak mengambil satu per satu per id.
     $from = APP_SCHEMA . ".reorder_point rp
+            LEFT JOIN " . APP_SCHEMA . ".product p ON p.id = rp.product_id AND p.company_id = rp.company_id
+            LEFT JOIN " . APP_SCHEMA . ".warehouse_location wl ON wl.id = rp.location_id AND wl.company_id = rp.company_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = rp.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = rp.updated_by";
 
-    $result       = mysqli_query($conn, "SELECT rp.*,
+    $result       = mysqli_query($conn, "SELECT rp.*, p.product_name, wl.location_name,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
             FROM $from WHERE $where ORDER BY rp.created_at DESC LIMIT $limit OFFSET $offset");
@@ -36,6 +39,7 @@ function getAllReorderPoints($conn, $company_id, $params) {
             'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -46,6 +50,7 @@ function getAllReorderPoints($conn, $company_id, $params) {
             'data'       => [],
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -106,9 +111,11 @@ function getDetailReorderPoint($conn, $reorder_point_id, $company_id) {
     $reorder_point_id = mysqli_real_escape_string($conn, $reorder_point_id);
 
     $from   = APP_SCHEMA . ".reorder_point rp
+            LEFT JOIN " . APP_SCHEMA . ".product p ON p.id = rp.product_id AND p.company_id = rp.company_id
+            LEFT JOIN " . APP_SCHEMA . ".warehouse_location wl ON wl.id = rp.location_id AND wl.company_id = rp.company_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = rp.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = rp.updated_by";
-    $result = mysqli_query($conn, "SELECT rp.*,
+    $result = mysqli_query($conn, "SELECT rp.*, p.product_name, wl.location_name,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
             FROM $from WHERE rp.id = '$reorder_point_id' AND rp.company_id = '$company_id' AND rp.deleted_at IS NULL LIMIT 1");

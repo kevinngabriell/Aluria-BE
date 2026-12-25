@@ -36,6 +36,7 @@ function getAllPurchaseOrderItems($conn, $purchase_order_id, $company_id, $param
             'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -46,6 +47,7 @@ function getAllPurchaseOrderItems($conn, $purchase_order_id, $company_id, $param
             'data'       => [],
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),

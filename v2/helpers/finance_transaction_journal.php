@@ -97,12 +97,13 @@ function buildVoucherJournalLines(string $bank_account_code_id, string $voucher_
 //   bank_fee  : biaya bank, detail harus akun expense.
 //   tax_remit : setor PPh (atau pajak lain), detail harus akun liability (hutang pajak).
 //   transfer  : transfer antar rekening. Tidak punya detail; kakinya rekening asal dan rekening tujuan.
-const FINANCE_VOUCHER_KINDS = ['standard', 'advance', 'bank_fee', 'tax_remit', 'transfer'];
+const FINANCE_VOUCHER_KINDS = ['standard', 'advance', 'bank_fee', 'tax_remit', 'transfer', 'customer_advance'];
 
 const FINANCE_VOUCHER_KIND_DETAIL_TYPE = [
     'advance'   => 'asset',
     'bank_fee'  => 'expense',
     'tax_remit' => 'liability',
+    'customer_advance' => 'liability', // R2-BE-96: uang muka pelanggan (akun default is_default_customer_advance)
 ];
 
 // Jenis voucher dari kategori. Kategori tidak ada atau nilainya tidak dikenal = 'standard'.

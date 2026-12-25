@@ -24,6 +24,7 @@ require_once __DIR__ . '/../config.php';
 require_once __DIR__ . '/fx_journal_correction_lib.php'; // fxConnect()
 require_once __DIR__ . '/../helpers/finance_transaction_journal.php';
 require_once __DIR__ . '/../helpers/audit_log.php';
+require_once __DIR__ . '/../helpers/cash_balance_snapshot.php'; // R2-BE-94
 require_once __DIR__ . '/../helpers/uuid.php'; // generateUUID(), dipanggil general_journal.php
 
 const BACKFILL_USERNAME = 'backfill-voucher-journal';
@@ -125,11 +126,13 @@ foreach ($to_post as [$v, $rate_to_set]) {
     try {
         if ($rate_to_set !== null) {
             $rate_sql = mysqli_real_escape_string($conn, $rate_to_set);
+            // R2-BE-94: kurs voucher ikut menentukan nilai di buku kas, jadi snapshot baris ini disinkronkan.
             if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".finance_transaction SET exchange_rate = '$rate_sql', updated_by = '" . BACKFILL_USERNAME . "', updated_at = NOW()
                     WHERE id = '" . mysqli_real_escape_string($conn, $v['id']) . "' AND company_id = '$cid'")) {
                 throw new Exception(mysqli_error($conn));
             }
             insertAuditLog($conn, $company_id, 'finance_transaction', $v['id'], 'exchange_rate_backfilled', BACKFILL_USERNAME, "kurs $rate_to_set dari --rates-file");
+            cashBalanceSyncRow($conn, $company_id, $v['id']);
         }
         $journal_id = postFinanceTransactionJournal($conn, $company_id, $v['id'], BACKFILL_USERNAME);
         txCommit($conn);

@@ -40,10 +40,6 @@ function getPurchaseInvoiceCurrencyCode($conn, $company_id, $purchase_invoice_id
     return $row && $row['currency_code'] !== null && $row['currency_code'] !== '' ? strtoupper((string)$row['currency_code']) : null;
 }
 
-function isForeignCurrencyCode(?string $currency_code): bool {
-    return $currency_code !== null && $currency_code !== 'IDR';
-}
-
 // Pengakuan hutang saat PI di-approve. BE-TRX-21 (PPN & selisih harga):
 //   Dr Beban pembelian      = harga sesuai PO (qty x harga PO)
 //   Dr/Cr Selisih harga     = selisih antara harga faktur dan harga PO (Cr kalau faktur lebih murah)
@@ -140,7 +136,8 @@ function purchaseInvoiceDocSpec(): array {
         'detail_select' => 'po.po_display_number, s.supplier_name, pt.term_name, ps.status_name',
         'search'        => [['pi.invoice_display_number', 'prefix']],
         'search_escape' => true,
-        'filters'       => ['supplier_id' => 'pi.supplier_id', 'status_id' => 'pi.status_id'],
+        // R2-FE-20: purchase_order_id ikut difilter di BE, supaya jejak PO tidak perlu memuat semua faktur lalu mencocokkan di browser.
+        'filters'       => ['purchase_order_id' => 'pi.purchase_order_id', 'supplier_id' => 'pi.supplier_id', 'status_id' => 'pi.status_id'],
         'date'          => ['col' => 'pi.invoice_date', 'from_suffix' => '', 'to_suffix' => ''],
         'order'         => 'pi.created_at DESC',
         'items'         => ['table' => 'purchase_invoice_item', 'alias' => 'pii', 'fk' => 'purchase_invoice_id', 'order' => 'pii.created_at ASC'],

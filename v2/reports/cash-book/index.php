@@ -24,7 +24,7 @@ function getAllCashBooks($conn, $company_id, $params) {
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
     $where = "ba.company_id = '$company_id' AND ba.deleted_at IS NULL";
-    $union = buildCashBookUnion($company_id);
+    $union = buildCashBookUnion($company_id, null, $date_to); // BE-94: semua pembacaan di sini berhenti di date_to
 
     $result = mysqli_query($conn, "SELECT ba.id AS bank_account_id, ba.bank_name, ba.bank_number,
             COALESCE(SUM(CASE WHEN cb.transaction_date < '$date_from' THEN cb.signed_amount ELSE 0 END), 0) AS opening_balance,
@@ -74,7 +74,7 @@ function getDetailCashBook($conn, $bank_account_id, $company_id, $params) {
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
-    $union = buildCashBookUnion($company_id);
+    $union = buildCashBookUnion($company_id, null, $date_to); // BE-94: semua pembacaan di sini berhenti di date_to
 
     // BE-94: saldo awal per bulan dicache. Hanya untuk periode yang sudah lewat (sebelum bulan berjalan),
     // supaya saldo bulan berjalan selalu dihitung ulang. TTL 300 detik: transaksi yang di-backdate ke bulan
@@ -151,7 +151,7 @@ function exportCashBookSummary($conn, $company_id, $params) {
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
     $where = "ba.company_id = '$company_id' AND ba.deleted_at IS NULL";
-    $union = buildCashBookUnion($company_id);
+    $union = buildCashBookUnion($company_id, null, $date_to); // BE-94: semua pembacaan di sini berhenti di date_to
 
     $result = mysqli_query($conn, "SELECT ba.bank_name, ba.bank_number,
             COALESCE(SUM(CASE WHEN cb.transaction_date < '$date_from' THEN cb.signed_amount ELSE 0 END), 0) AS opening_balance,
@@ -236,7 +236,7 @@ function exportCashBookDetail($conn, $bank_account_id, $company_id, $params) {
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
-    $union = buildCashBookUnion($company_id);
+    $union = buildCashBookUnion($company_id, null, $date_to); // BE-94: semua pembacaan di sini berhenti di date_to
 
     $opening_result = mysqli_query($conn, "SELECT COALESCE(SUM(cb.signed_amount), 0) AS opening_balance
         FROM ($union) cb

@@ -8,14 +8,27 @@ require_once __DIR__ . '/db.php';
 // konstanta ini. Jangan tulis ulang rumusnya di tempat lain.
 //
 //  - Tagihan = due_amount dari baris baseline (payment_date IS NULL, dibuat saat invoice di-approve).
-//  - Yang mengurangi tagihan hanya pembayaran berstatus 'posted' (paid + diskon).
-//    Draft, partially_approved, dan rejected tidak mengurangi.
+//  - Yang mengurangi tagihan hanya pembayaran berstatus 'posted' (paid + diskon + PPh dipotong).
+//    Biaya bank (bank_fee_amount) tidak mengurangi tagihan. Draft, partially_approved, dan rejected tidak mengurangi.
 //
 // Konstanta ini dipakai di dalam query yang sudah GROUP BY invoice_number.
 const FINANCE_INVOICE_DUE_SQL         = "COALESCE(MAX(CASE WHEN fp.payment_date IS NULL THEN fp.due_amount END), MAX(fp.due_amount))";
 const FINANCE_INVOICE_PAID_SQL        = "SUM(CASE WHEN fp.transaction_status = 'posted' THEN COALESCE(fp.paid_amount, 0) ELSE 0 END)";
 const FINANCE_INVOICE_DISCOUNT_SQL    = "SUM(CASE WHEN fp.transaction_status = 'posted' THEN COALESCE(fp.discount_amount, 0) ELSE 0 END)";
-const FINANCE_INVOICE_OUTSTANDING_SQL = "(" . FINANCE_INVOICE_DUE_SQL . " - " . FINANCE_INVOICE_PAID_SQL . " - " . FINANCE_INVOICE_DISCOUNT_SQL . ")";
+const FINANCE_INVOICE_WITHHOLDING_SQL = "SUM(CASE WHEN fp.transaction_status = 'posted' THEN COALESCE(fp.withholding_tax_amount, 0) ELSE 0 END)";
+const FINANCE_INVOICE_OUTSTANDING_SQL = "(" . FINANCE_INVOICE_DUE_SQL . " - " . FINANCE_INVOICE_PAID_SQL . " - " . FINANCE_INVOICE_DISCOUNT_SQL . " - " . FINANCE_INVOICE_WITHHOLDING_SQL . ")";
+
+// Nilai pelunasan satu baris pembayaran yang mengurangi tagihan (paid + diskon + PPh). Dipakai di luar
+// konstanta di atas (reserved, pratinjau, laporan) supaya rumusnya tetap satu.
+const FINANCE_PAYMENT_SETTLEMENT_ROW_SQL = "(COALESCE(paid_amount, 0) + COALESCE(discount_amount, 0) + COALESCE(withholding_tax_amount, 0))";
+
+// Flag akun default untuk potongan PPh dan biaya bank (R2-BE-96).
+const FINANCE_PAYMENT_WITHHOLDING_RECEIVABLE_FLAG = 'is_default_withholding_receivable';
+const FINANCE_PAYMENT_WITHHOLDING_PAYABLE_FLAG    = 'is_default_withholding_payable';
+const FINANCE_PAYMENT_BANK_FEE_FLAG               = 'is_default_bank_fee';
+
+// Jenis PPh yang boleh dicatat di pembayaran. NULL kalau tidak ada PPh.
+const FINANCE_WITHHOLDING_TAX_TYPES = ['pph23', 'pph4_2'];
 
 // Akun default untuk diskon pelunasan (v71). Harus bertipe 'expense' supaya tanda jurnal konsisten.
 const FINANCE_PAYMENT_DISCOUNT_FLAG = 'is_default_payment_discount';
@@ -42,10 +55,10 @@ function lockFinanceInvoiceDue($conn, string $company_id, string $party_column, 
     return $row && $row['due_amount'] !== null ? (string)$row['due_amount'] : null;
 }
 
-// Jumlah paid + diskon dari semua pembayaran pihak ini yang belum ditolak (termasuk yang menunggu approval).
+// Jumlah paid + diskon + PPh dari semua pembayaran pihak ini yang belum ditolak (termasuk yang menunggu approval).
 function sumFinanceInvoiceReserved($conn, string $company_id, string $party_column, string $party_id, string $invoice_number, ?string $exclude_id = null): string {
     assertFinancePartyColumn($party_column);
-    $sql    = "SELECT COALESCE(SUM(COALESCE(paid_amount, 0) + COALESCE(discount_amount, 0)), 0) AS reserved
+    $sql    = "SELECT COALESCE(SUM(" . FINANCE_PAYMENT_SETTLEMENT_ROW_SQL . "), 0) AS reserved
         FROM " . APP_SCHEMA . ".finance_payment
         WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NOT NULL
           AND transaction_status NOT IN ('rejected', 'voided') AND deleted_at IS NULL";
@@ -71,7 +84,7 @@ function assertFinancePaymentWithinDue($conn, string $company_id, string $party_
     $remaining = bcsub($due, $reserved, 2);
     if (bccomp($amount, $remaining, 2) > 0) {
         $shown = number_format(max(0, (float)$remaining), 2, '.', ',');
-        throw new FinanceRuleException("Jumlah pembayaran (paid + diskon) melebihi sisa tagihan. Sisa tagihan: $shown", $error_code);
+        throw new FinanceRuleException("Jumlah pembayaran (paid + diskon + PPh) melebihi sisa tagihan. Sisa tagihan: $shown", $error_code);
     }
 }
 
@@ -97,6 +110,13 @@ function assertFinancePaymentBankAccount($conn, string $company_id, string $bank
     }
 }
 
+// Mata uang selain IDR (atau null/kosong = IDR) dianggap valas. Dipakai pelunasan (finance-payment) dan
+// pengakuan PI (purchase-invoice). Dulu hanya didefinisikan di purchase-invoice/index.php, sehingga
+// approve pembayaran memanggil fungsi yang tidak ada (R2-BE-96).
+function isForeignCurrencyCode(?string $currency_code): bool {
+    return $currency_code !== null && $currency_code !== 'IDR';
+}
+
 // Akun default diskon pelunasan, atau null kalau belum diatur / bukan tipe expense.
 function getFinancePaymentDiscountAccount($conn, string $company_id): ?array {
     return dbOne($conn, "SELECT id, account_code, account_code_name FROM " . APP_SCHEMA . ".account_code
@@ -105,7 +125,7 @@ function getFinancePaymentDiscountAccount($conn, string $company_id): ?array {
 }
 
 // Saldo per invoice untuk satu jenis pihak, satu baris per (pihak, nomor invoice).
-// Kolom: party_id, invoice_number, due_amount, paid_amount, discount_amount, outstanding.
+// Kolom: party_id, invoice_number, due_amount, paid_amount, discount_amount, withholding_amount, outstanding.
 // Dipakai sebagai subquery oleh daftar outstanding, master, dan lookup.
 // Pemanggil wajib sudah meng-escape $company_id dan $party_id (atau memakai null untuk semua pihak).
 // $party_column hanya boleh 'customer_id' atau 'supplier_id' (whitelist di sini).
@@ -125,6 +145,7 @@ function financeInvoiceBalanceSql(string $party_column, string $company_id, ?str
             " . FINANCE_INVOICE_DUE_SQL . " AS due_amount,
             " . FINANCE_INVOICE_PAID_SQL . " AS paid_amount,
             " . FINANCE_INVOICE_DISCOUNT_SQL . " AS discount_amount,
+            " . FINANCE_INVOICE_WITHHOLDING_SQL . " AS withholding_amount,
             " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding
             FROM " . APP_SCHEMA . ".finance_payment fp
             WHERE fp.company_id = '$company_id' AND fp.deleted_at IS NULL $party_filter

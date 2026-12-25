@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/permission.php';
 require_once __DIR__ . '/../config.php';
+require_once __DIR__ . '/cash_balance_snapshot.php'; // R2-BE-94: sinkron saat status berubah
 
 const DUAL_APPROVAL_ALLOWED_TABLES = [
     APP_SCHEMA . '.finance_transaction',
@@ -81,6 +82,8 @@ function applyDualApproval($conn, $table, $entity_id, $company_id, $username, $a
     if (mysqli_affected_rows($conn) !== 1) {
         return ['code' => 409, 'message' => 'Record was changed by another approval, please reload and try again'];
     }
+    // R2-BE-94: approval terakhir mengubah transaction_status menjadi posted, yang menentukan masuk buku kas.
+    cashBalanceSyncTable($conn, $table, $company_id, $entity_id);
 
     return ['code' => 200, 'message' => 'Approved successfully', 'slot' => $slot, 'transaction_status' => $transaction_status];
 }
@@ -119,6 +122,7 @@ function rejectDualApproval($conn, $table, $entity_id, $company_id, $username, $
     if (mysqli_affected_rows($conn) !== 1) {
         return ['code' => 409, 'message' => 'Record was already posted or rejected'];
     }
+    cashBalanceSyncTable($conn, $table, $company_id, $entity_id); // R2-BE-94
 
     return ['code' => 200, 'message' => 'Rejected successfully'];
 }

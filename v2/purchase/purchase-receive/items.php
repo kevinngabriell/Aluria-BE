@@ -41,6 +41,7 @@ function getAllPurchaseReceiveItems($conn, $purchase_receive_id, $company_id, $p
             'data'       => $items,
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -51,6 +52,7 @@ function getAllPurchaseReceiveItems($conn, $purchase_receive_id, $company_id, $p
             'data'       => [],
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),

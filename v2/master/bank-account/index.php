@@ -7,6 +7,7 @@ require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/db.php'; // dbOne (BE-MST-02)
 require_once __DIR__ . '/../../helpers/audit_log.php'; // BE-MST-07: audit before/after
 require_once __DIR__ . '/../../helpers/general_journal.php'; // txBegin/txCommit/txRollback (BE-NIT-09)
+require_once __DIR__ . '/../../helpers/cash_balance_snapshot.php'; // R2-BE-94
 
 function getAllBankAccounts($conn, $company_id, $params) {
     $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
@@ -50,6 +51,7 @@ function getAllBankAccounts($conn, $company_id, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -264,6 +266,8 @@ function updateBankAccount($conn, $bank_account_id, $input, $username, $company_
             clearOtherPrimaryBankAccounts($conn, $company_id, $username, $raw_bank_account_id);
         }
         mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".bank_account SET " . implode(', ', $updates) . " WHERE id = '$bank_account_id' AND company_id = '$company_id'");
+        // R2-BE-94: perubahan mata uang rekening mengubah kurs seluruh voucher rekening ini, jadi snapshot dibangun ulang.
+        cashBalanceRebuildIfBuilt($conn, $company_id);
         txCommit($conn);
     } catch (Throwable $e) {
         txRollback($conn);

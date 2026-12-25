@@ -4,6 +4,7 @@ require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/warehouse_stock.php';
+require_once __DIR__ . '/../../helpers/audit_log.php'; // R2-BE-106
 
 // Per-company on/off switches (v58/v59). A missing row means every default is
 // on, so reads never need to write a row first.
@@ -39,13 +40,24 @@ function updateWarehouseSetting($conn, $input, $username, $company_id) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
+    // R2-BE-106: nilai lama dibaca sebelum upsert, lalu dibandingkan dengan nilai baru.
+    // Bool diubah ke 0/1 supaya JSON audit menampilkan angka yang konsisten.
+    $before = warehouseSettingAuditValues(getWarehouseCompanySetting($conn, $company_id));
+
     $sql = "INSERT INTO " . APP_SCHEMA . ".warehouse_company_setting
             (company_id, qc_hold_enabled, fifo_enabled, auto_stock_in_enabled, shortfall_policy, transfer_approval_enabled, created_by, created_at)
             VALUES ('$company_id', $qc_hold_enabled, $fifo_enabled, $auto_stock_in_enabled, $shortfall_policy_sql, $transfer_approval_enabled, '$username', '$now')
             ON DUPLICATE KEY UPDATE " . implode(', ', $updates);
 
     mysqli_query($conn, $sql);
+    $after = warehouseSettingAuditValues(getWarehouseCompanySetting($conn, $company_id));
+    insertAuditLog($conn, $company_id, 'warehouse_company_setting', $company_id, 'update', $username, null,
+        auditFieldDiff($before, $after));
     getWarehouseSetting($conn, $company_id);
+}
+
+function warehouseSettingAuditValues(array $setting): array {
+    return array_map(static fn($value) => is_bool($value) ? (int)$value : $value, $setting);
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
