@@ -115,10 +115,15 @@ function getDetailSalesOrderItem($conn, $sales_order_id, $sales_order_item_id, $
 function updateSalesOrderItem($conn, $sales_order_id, $sales_order_item_id, $input, $username, $company_id) {
     $updates = [];
 
-    if (isset($input['product_name'])) {
-        $val = trim(mysqli_real_escape_string($conn, $input['product_name']));
-        if ($val === '') { jsonResponse(400, 'product_name cannot be empty'); return; }
-        $updates[] = "product_name = '$val'";
+    // R2-BE-17: product_id dan nama ditulis bersama dari master. Produk dicari lewat product_id bila dikirim,
+    // bila tidak lewat nama. Tanpa keduanya, kolom produk tidak diubah.
+    if (isset($input['product_name']) || array_key_exists('product_id', $input)) {
+        $product = resolveDocumentItemProduct($conn, $company_id, $input['product_id'] ?? null, $input['product_name'] ?? null);
+        if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+        if ($product['product_name'] === '') { jsonResponse(400, 'product_name cannot be empty'); return; }
+        $updates[] = $product['product_id'] !== null
+            ? "product_id = '" . mysqli_real_escape_string($conn, $product['product_id']) . "', product_name = '" . mysqli_real_escape_string($conn, $product['product_name']) . "'"
+            : "product_id = NULL, product_name = '" . mysqli_real_escape_string($conn, $product['product_name']) . "'";
     }
 
     $string_fields = ['uom_id', 'currency_id'];
@@ -139,14 +144,6 @@ function updateSalesOrderItem($conn, $sales_order_id, $sales_order_item_id, $inp
         $updates[] = ($input['purchase_order_id'] !== null && trim($input['purchase_order_id']) !== '')
             ? "purchase_order_id = '" . mysqli_real_escape_string($conn, $input['purchase_order_id']) . "'"
             : "purchase_order_id = NULL";
-    }
-
-    // BE-66: product_id diganti lewat master produk company ini; nama item ikut master.
-    if (array_key_exists('product_id', $input)) {
-        $product = documentItemProduct($conn, $company_id, $input['product_id']);
-        $updates[] = $product['product_id'] !== null
-            ? "product_id = '" . mysqli_real_escape_string($conn, $product['product_id']) . "', product_name = '" . mysqli_real_escape_string($conn, $product['product_name']) . "'"
-            : "product_id = NULL";
     }
 
     // BE-65: qty > 0, harga tidak negatif, dan kurs > 0 untuk valas. Aturan sama dengan POST.

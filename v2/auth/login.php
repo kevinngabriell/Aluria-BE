@@ -30,6 +30,13 @@ function loginUser($conn, $input): void {
     $email    = strtolower(strip_tags(trim($input['email'])));
     $password = $input['password'];
 
+    // Registration caps the email at 50 characters (validateEmailAddress), so a longer one matches no account.
+    // Rejected before any DB work, so an oversized value is never written to the log (R2-BE-26).
+    if (strlen($email) > 50) {
+        authResponse(400, 'The email field must be a valid email address (max 50 characters).');
+        return;
+    }
+
     // 3. IP rate limit — 20 requests per minute. Counted before any work, so a parallel burst cannot pass (R2-BE-26).
     $ip = getUserIP();
     if (consumeRateLimit($conn, 'login:ip:' . $ip, 20, 1)) {

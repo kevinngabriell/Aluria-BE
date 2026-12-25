@@ -17,6 +17,7 @@ const DOCUMENT_STATUS_CODES = [
     'Approved' => 'APPROVED',
     'Rejected' => 'REJECTED',
     'Voided'   => 'VOIDED', // BE-TRX-21: dokumen approved yang dibatalkan lewat jurnal pembalik (v72)
+    'Closed'   => 'CLOSED', // R2-BE-76: PO/SO yang ditutup dan tidak akan dikirim/diterima lagi
 ];
 
 // BE-NIT-06: status PO yang dipakai widget dashboard. Hanya ada di purchase_status, tidak di sales_status.
@@ -33,6 +34,15 @@ function statusCodesForTable(string $status_table): array {
     return $status_table === DOCUMENT_STATUS_TABLE_PURCHASE
         ? array_merge(DOCUMENT_STATUS_CODES, PURCHASE_ONLY_STATUS_CODES)
         : DOCUMENT_STATUS_CODES;
+}
+
+// BE-73: qty dokumen dengan desimal sebenarnya (tidak dibulatkan), pemisah ribuan koma, tanpa nol di belakang.
+// Dipakai semua ekspor dokumen supaya qty di Word/Excel sama dengan qty di API.
+function documentQtyString($quantity): string {
+    $str = rtrim(rtrim(bcadd((string)$quantity, '0', 3), '0'), '.');
+    [$int, $frac] = array_pad(explode('.', $str, 2), 2, '');
+    $grouped = strrev(implode(',', str_split(strrev($int), 3)));
+    return $grouped . ($frac !== '' ? '.' . $frac : '');
 }
 
 // Label logis -> kode stabil. Label yang tidak dikenal adalah bug pemanggil, jadi dilempar keras.

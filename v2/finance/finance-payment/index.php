@@ -546,6 +546,14 @@ function createFinancePaymentBatch($conn, $input, $username, $company_id) {
             }
             $rows[] = $row;
         }
+        // R2-BE-48: the batch response is staged in the same transaction, like the single endpoint.
+        // Otherwise a failure after COMMIT (audit or notification) returns 500, releases the key, and a retry
+        // inserts every payment a second time.
+        $batch_data = [
+            'finance_payment_ids' => array_column($rows, 'id'),
+            'count'               => count($rows),
+        ];
+        stageIdempotentResponse($conn, 201, 'Finance payments created successfully', $batch_data);
         txCommit($conn);
     } catch (FinanceRuleException $e) {
         txRollback($conn);
@@ -561,10 +569,7 @@ function createFinancePaymentBatch($conn, $input, $username, $company_id) {
     foreach ($rows as $row) {
         afterFinancePaymentCreated($conn, $company_id, $row, $username);
     }
-    jsonResponse(201, 'Finance payments created successfully', [
-        'finance_payment_ids' => array_column($rows, 'id'),
-        'count'               => count($rows),
-    ]);
+    jsonResponse(201, 'Finance payments created successfully', $batch_data);
 }
 
 function getDetailFinancePayment($conn, $finance_payment_id, $company_id) {

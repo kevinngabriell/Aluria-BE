@@ -25,8 +25,12 @@ class DualApprovalTest extends DbTestCase {
         $this->seedPermissionGrant('role_both', 'keuangan.approve_treasury');
         // role_staff has no approval permission.
 
-        self::$db->query("INSERT INTO aluria_test.finance_transaction (id, company_id, transaction_status)
-                          VALUES ('" . self::RECORD . "', '" . self::COMPANY . "', 'pending')");
+        // The other NOT NULL columns of the dev schema are filled too (no parent rows: FKs are not in the fixture).
+        self::$db->query("INSERT INTO aluria_test.finance_transaction
+                            (id, company_id, bank_account_id, transaction_date, amount, finance_category_id,
+                             transaction_status, created_by)
+                          VALUES ('" . self::RECORD . "', '" . self::COMPANY . "', 'bank-1', CURDATE(), 1000000,
+                                  'cat-1', 'submitted', 'maker-1')");
     }
 
     private function approve(string $username, string $roleId, string $companyId = self::COMPANY): array {
@@ -66,7 +70,7 @@ class DualApprovalTest extends DbTestCase {
         $own = $this->approve('alice', 'role_owner');
         $this->assertSame(403, $own['code']);
         $this->assertSame('Maker cannot approve their own record', $own['message']);
-        $this->assertSame('pending', $this->recordStatus());
+        $this->assertSame('submitted', $this->recordStatus());
 
         // Another approver can still sign the record the maker created.
         $this->assertSame(200, $this->approve('bob', 'role_owner')['code']);
@@ -76,14 +80,14 @@ class DualApprovalTest extends DbTestCase {
         $result = $this->approve('dave', 'role_staff');
 
         $this->assertSame(403, $result['code']);
-        $this->assertSame('pending', $this->recordStatus());
+        $this->assertSame('submitted', $this->recordStatus());
     }
 
     public function testRecordOfAnotherCompanyIsNotFound(): void {
         $result = $this->approve('alice', 'role_owner', 'comp-2');
 
         $this->assertSame(404, $result['code']);
-        $this->assertSame('pending', $this->recordStatus());
+        $this->assertSame('submitted', $this->recordStatus());
     }
 
     public function testPostedRecordCannotBeApprovedOrRejectedAgain(): void {

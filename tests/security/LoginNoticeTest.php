@@ -18,9 +18,10 @@ class LoginNoticeTest extends DbTestCase {
     }
 
     private function logSignIn(string $action, string $ip, string $occurredAt = 'NOW()', string $userId = self::USER): void {
+        // description is NOT NULL in the dev schema (the activity feed sentence).
         self::$db->query("INSERT INTO movira_core_test.log
-            (action, module, actor_type, actor_username, resource_id, ip_address, occurred_at, app_id)
-            VALUES ('$action', 'auth', 'app', '" . self::EMAIL . "', '$userId', '$ip', " .
+            (action, module, description, actor_type, actor_username, resource_id, ip_address, occurred_at, app_id)
+            VALUES ('$action', 'auth', 'test sign-in', 'app', '" . self::EMAIL . "', '$userId', '$ip', " .
             ($occurredAt === 'NOW()' ? 'NOW()' : $occurredAt) . ", 'test-app')");
     }
 

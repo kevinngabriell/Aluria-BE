@@ -9,6 +9,7 @@ require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/warehouse_stock.php'; // R2-BE-17: resolveDocumentItemProduct() untuk revisi item
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
@@ -71,7 +72,8 @@ function getAllSalesSppbs($conn, $company_id, $params) {
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
             CONCAT(au.first_name, ' ', au.last_name) AS approved_by
             FROM $from WHERE $where ORDER BY ssp.created_at DESC" . sqlLimitClause($paging));
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $from WHERE $where");
+    // BE-79: semua kondisi WHERE ada di tabel utama, jadi COUNT tidak perlu join.
+    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_sppb ssp WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
     if ($result && mysqli_num_rows($result) > 0) {
@@ -287,6 +289,7 @@ function updateSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) 
     // so a rejected SPPB can correct item-level fields (send_to_address, send_date,
     // quantity, product_name, uom_id, description) before resubmitting.
     $items_provided = array_key_exists('items', $input);
+    $product_names  = []; // R2-BE-17: diisi bila items dikirim; dicapture closure di bawah
     if ($items_provided) {
         if (!is_array($input['items']) || count($input['items']) === 0) {
             jsonResponse(400, 'items must be a non-empty array');
@@ -318,7 +321,7 @@ function updateSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) 
     $now = date('Y-m-d H:i:s');
 
     withDocumentLock($conn, APP_SCHEMA . '.sales_sppb', APP_SCHEMA . '.sales_status', $sales_sppb_id, $company_id, ['Draft'], 'Sales SPPB', 'update',
-        function () use ($conn, $sales_sppb_id, $company_id, $username, $updates, $items_provided, $input, $now) {
+        function () use ($conn, $sales_sppb_id, $company_id, $username, $updates, $items_provided, $input, $now, $product_names) {
             $id_sql  = mysqli_real_escape_string($conn, $sales_sppb_id);
             $cid_sql = mysqli_real_escape_string($conn, $company_id);
             $user_sql = mysqli_real_escape_string($conn, $username);

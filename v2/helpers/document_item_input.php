@@ -13,11 +13,13 @@ require_once __DIR__ . '/business_rule.php';
 
 /** Kurs item. IDR selalu 1. Valas harus berupa desimal > 0. */
 function documentItemKurs($conn, string $currency_id, $kurs): string {
+    static $is_idr = []; // BE-79: satu query per mata uang per request, bukan per item
     $currency_id = trim($currency_id);
-    $currency    = $currency_id !== ''
-        ? dbOne($conn, "SELECT currency_name FROM " . APP_SCHEMA . ".currency WHERE id = ? LIMIT 1", [$currency_id])
-        : null;
-    if (strtoupper(trim((string)($currency['currency_name'] ?? ''))) === 'IDR') {
+    if ($currency_id !== '' && !array_key_exists($currency_id, $is_idr)) {
+        $currency = dbOne($conn, "SELECT currency_name FROM " . APP_SCHEMA . ".currency WHERE id = ? LIMIT 1", [$currency_id]);
+        $is_idr[$currency_id] = strtoupper(trim((string)($currency['currency_name'] ?? ''))) === 'IDR';
+    }
+    if ($currency_id !== '' && $is_idr[$currency_id]) {
         return '1';
     }
     return sqlPositiveDecimal($kurs, 'kurs');

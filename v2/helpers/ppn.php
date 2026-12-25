@@ -109,10 +109,15 @@ function purchaseOrderPpnTypeIdForDoc($conn, string $doc_table, string $doc_id, 
 
 // Hitung ulang vat dan total satu item dari quantity/unit_price yang tersimpan. Dipanggil setelah UPDATE item,
 // supaya perubahan qty atau harga tidak meninggalkan pajak lama. $item_table: purchase_order_item | purchase_invoice_item | purchase_receive_item.
-function recalcPurchaseItemTax($conn, string $item_table, string $item_id, ?string $ppn_type_id): void {
+// $values: quantity dan unit_price yang baru saja ditulis pemanggil. Bila diisi, SELECT ulang dilewati (BE-79).
+function recalcPurchaseItemTax($conn, string $item_table, string $item_id, ?string $ppn_type_id, ?array $values = null): void {
     $id  = mysqli_real_escape_string($conn, $item_id);
-    $res = mysqli_query($conn, "SELECT quantity, unit_price FROM " . APP_SCHEMA . ".$item_table WHERE id = '$id' LIMIT 1");
-    $row = $res ? mysqli_fetch_assoc($res) : null;
+    if ($values !== null) {
+        $row = ['quantity' => $values['quantity'], 'unit_price' => $values['unit_price']];
+    } else {
+        $res = mysqli_query($conn, "SELECT quantity, unit_price FROM " . APP_SCHEMA . ".$item_table WHERE id = '$id' LIMIT 1");
+        $row = $res ? mysqli_fetch_assoc($res) : null;
+    }
     if (!$row) return;
     $amt = purchaseLineAmounts($conn, $ppn_type_id, (string)$row['quantity'], (string)$row['unit_price']);
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".$item_table SET vat = '{$amt['vat']}', total = '{$amt['total']}' WHERE id = '$id'");

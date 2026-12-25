@@ -494,13 +494,15 @@ function warehouseOutflowCostByProduct($conn, string $warehouse_transaction_id):
 // Transaksi otomatis dari dokumen (source_module terisi) tidak bisa dibatalkan di sini: batalkan
 // dokumen sumbernya, supaya status dokumen dan stoknya tidak berbeda.
 // Dipanggil di dalam transaksi caller. Mengembalikan id transaksi pembalikan.
-function reverseWarehouseTransaction($conn, $company_id, $username, string $warehouse_transaction_id): string {
+// R2-BE-76: $allow_document_source = true hanya dipakai void dokumen (voidDocumentWarehouseStock) yang
+// membalik mutasi otomatis dari dokumen yang sedang dibatalkan. Jalur manual tidak pernah mengirim true.
+function reverseWarehouseTransaction($conn, $company_id, $username, string $warehouse_transaction_id, bool $allow_document_source = false): string {
     $original = dbOne($conn, "SELECT id, transaction_type, source_module FROM " . APP_SCHEMA . ".warehouse_transaction
         WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1 FOR UPDATE", [$warehouse_transaction_id, $company_id]);
     if (!$original) {
         throw new WarehouseStockException('Warehouse transaction not found', 404);
     }
-    if ($original['source_module'] !== null) {
+    if ($original['source_module'] !== null && !$allow_document_source) {
         throw new WarehouseStockException("Transaksi otomatis dari {$original['source_module']} tidak bisa dibatalkan langsung. Batalkan dokumen sumbernya.", 409);
     }
 

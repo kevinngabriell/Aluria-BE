@@ -24,6 +24,7 @@ require_once __DIR__ . '/../config.php';
 require_once __DIR__ . '/fx_journal_correction_lib.php'; // fxConnect()
 require_once __DIR__ . '/../helpers/finance_transaction_journal.php';
 require_once __DIR__ . '/../helpers/audit_log.php';
+require_once __DIR__ . '/../helpers/uuid.php'; // generateUUID(), dipanggil general_journal.php
 
 const BACKFILL_USERNAME = 'backfill-voucher-journal';
 

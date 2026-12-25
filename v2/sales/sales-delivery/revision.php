@@ -8,7 +8,9 @@
 // Aturan:
 // - Hanya dari status Rejected (409 selain itu). Hasilnya Draft.
 // - delivery_date dan ship_to_address wajib dan tidak boleh kosong.
-// - items wajib berisi SEMUA item aktif. Item aktif yang tidak terdaftar ditolak (400).
+// - items wajib berisi SEMUA item aktif yang tidak dihapus. Item aktif yang tidak terdaftar ditolak (400).
+// - Item tanpa id adalah item baru (R2-BE-78): wajib menyebut produk dan qty, lalu ditambahkan ke Surat Jalan.
+// - Item yang dihapus didaftarkan di removed_item_ids (soft delete).
 // - Qty baru tidak boleh melebihi sisa SO (BE-TRX-16, assertDocumentLinks).
 
 function reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $username, $company_id) {
@@ -24,13 +26,14 @@ function reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $userna
     $rows = [];
     $seen = [];
     foreach ($items as $i => $item) {
-        if (!is_array($item) || trim((string)($item['id'] ?? '')) === '') {
-            jsonResponse(400, "items[$i].id is required");
-            return;
+        if (!is_array($item)) { jsonResponse(400, "items[$i] must be an object"); return; }
+        // R2-BE-78: item tanpa id adalah item baru. Id-nya dibuat saat transaksi.
+        $item_id = trim((string)($item['id'] ?? ''));
+        $is_new  = $item_id === '';
+        if (!$is_new) {
+            if (isset($seen[$item_id])) { jsonResponse(400, "items[$i].id is duplicated"); return; }
+            $seen[$item_id] = true;
         }
-        $item_id = trim((string)$item['id']);
-        if (isset($seen[$item_id])) { jsonResponse(400, "items[$i].id is duplicated"); return; }
-        $seen[$item_id] = true;
 
         // R2-BE-17: product_id dan product_name ditulis bersama dari master, tidak boleh berbeda.
         $product_name = null;
@@ -42,9 +45,13 @@ function reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $userna
             $product_name = $product['product_name'];
             $product_id   = $product['product_id'];
         }
+        if ($is_new && $product_name === null) {
+            jsonResponse(400, "items[$i].product_name is required for a new item");
+            return;
+        }
         $notes =isset($item['notes']) && trim((string)$item['notes']) !== '' ? trim((string)$item['notes']) : null;
         $rows[] = [
-            'id'           => $item_id,
+            'id'           => $is_new ? null : $item_id,
             'product_name' => $product_name,
             'product_id'   => $product_id,
             'quantity'     => sqlPositiveDecimal((string)($item['quantity'] ?? ''), "items[$i].quantity"),
@@ -64,6 +71,26 @@ function reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $userna
         if ($rid === '') { jsonResponse(400, "removed_item_ids[$i] cannot be empty"); return; }
         if (isset($seen[$rid])) { jsonResponse(400, "removed_item_ids[$i] is also listed in items"); return; }
         $removed_ids[$rid] = true;
+    }
+
+    // Tautan SPPB opsional (sama seperti update). Revisi tidak mengubah customer atau SO.
+    $sppb_set = null; // null = tidak diubah
+    if (array_key_exists('sales_sppb_id', $input)) {
+        $sppb_val = trim((string)$input['sales_sppb_id']);
+        if ($sppb_val === '') {
+            $sppb_set = 'NULL';
+        } else {
+            $delivery = dbOne($conn, "SELECT sales_order_id, customer_id FROM " . APP_SCHEMA . ".sales_delivery
+                WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$sales_delivery_id, $company_id]);
+            if (!$delivery) { jsonResponse(404, 'Sales delivery not found'); return; }
+            try {
+                assertSalesDeliverySppbLink($conn, $company_id, $sppb_val, (string)$delivery['sales_order_id'], (string)$delivery['customer_id']);
+            } catch (BusinessRuleException $e) {
+                jsonResponse($e->getCode() ?: 400, $e->getMessage());
+                return;
+            }
+            $sppb_set = "'" . mysqli_real_escape_string($conn, $sppb_val) . "'";
+        }
     }
 
     $audit_notes  = isset($input['notes']) && trim((string)$input['notes']) !== '' ? trim((string)$input['notes']) : null;
@@ -121,6 +148,19 @@ function reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $userna
             }
 
             foreach ($rows as $row) {
+                // R2-BE-78: item baru ditambahkan. Qty-nya ikut dicek terhadap sisa SO di assertDocumentLinks() di bawah.
+                if ($row['id'] === null) {
+                    $new_id_sql   = mysqli_real_escape_string($conn, generateUUID());
+                    $name_sql     = mysqli_real_escape_string($conn, $row['product_name']);
+                    $pid_sql      = $row['product_id'] !== null ? "'" . mysqli_real_escape_string($conn, $row['product_id']) . "'" : 'NULL';
+                    $notes_sql    = $row['notes'] === null ? 'NULL' : "'" . mysqli_real_escape_string($conn, $row['notes']) . "'";
+                    if (!mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".sales_delivery_item
+                            (id, sales_delivery_id, product_name, product_id, quantity, notes, created_by, created_at)
+                            VALUES ('$new_id_sql', '$id_sql', '$name_sql', $pid_sql, {$row['quantity']}, $notes_sql, '$user_sql', '$now')")) {
+                        throw new Exception(mysqli_error($conn));
+                    }
+                    continue;
+                }
                 $item_sql = mysqli_real_escape_string($conn, $row['id']);
                 $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_delivery_item
                     WHERE id = '$item_sql' AND sales_delivery_id = '$id_sql' AND deleted_at IS NULL LIMIT 1");

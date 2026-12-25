@@ -6,6 +6,7 @@ require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/document_state.php';
+require_once __DIR__ . '/../../helpers/document_void.php'; // R2-BE-76: tutup PO
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/word_export.php';
 require_once __DIR__ . '/../../helpers/document_number.php';
@@ -641,6 +642,34 @@ function revisePurchaseOrder($conn, $purchase_order_id, $input, $username, $comp
     ], $purchase_order_id, $company_id, $username, $notes);
 }
 
+// R2-BE-76: "Tutup PO". Dari Approved saja, dan ditolak bila masih ada penerimaan atau faktur yang belum final.
+// Setelah Closed, assertDocumentLinks() menolak penerimaan dan faktur baru karena induknya tidak lagi Approved.
+function closePurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id) {
+    $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+
+    withDocumentLock($conn, APP_SCHEMA . '.purchase_order', APP_SCHEMA . '.purchase_status', $purchase_order_id, $company_id, ['Approved'], 'Purchase order', 'close',
+        function () use ($conn, $purchase_order_id, $company_id, $username, $notes) {
+            $status_id = getPurchaseStatusIdByName($conn, 'Closed');
+            if (!$status_id) {
+                return ['code' => 500, 'message' => 'Purchase status "Closed" is not configured'];
+            }
+
+            assertNoPendingChildren($conn, $company_id, $purchase_order_id, ['purchase_receive', 'purchase_invoice'], 'Purchase order');
+
+            $now = date('Y-m-d H:i:s');
+            dbExec($conn, "UPDATE " . APP_SCHEMA . ".purchase_order SET status_id = ?, updated_by = ?, updated_at = ?
+                WHERE id = ? AND company_id = ?", [$status_id, $username, $now, $purchase_order_id, $company_id]);
+
+            return [
+                'code'         => 200,
+                'message'      => 'Purchase order closed successfully',
+                'after_commit' => function () use ($conn, $purchase_order_id, $company_id, $username, $notes) {
+                    insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'closed', $username, $notes);
+                },
+            ];
+        }, $username);
+}
+
 function exportPurchaseOrder($conn, $purchase_order_id, $company_id) {
     $purchase_order_id = mysqli_real_escape_string($conn, $purchase_order_id);
 
@@ -701,14 +730,6 @@ function poEffectivePpnLabel(float $ppn_percentage, ?string $ppn_name): string {
     return rtrim(rtrim($percent, '0'), '.');
 }
 
-// BE-73: qty ditampilkan dengan desimal sebenarnya (bukan dibulatkan ke bilangan bulat).
-function poQtyString($quantity): string {
-    $str = rtrim(rtrim(bcadd((string)$quantity, '0', 3), '0'), '.');
-    [$int, $frac] = array_pad(explode('.', $str, 2), 2, '');
-    $grouped = strrev(implode(',', str_split(strrev($int), 3)));
-    return $grouped . ($frac !== '' ? '.' . $frac : '');
-}
-
 // BE-TRX-12: format nominal dokumen dari string desimal tanpa float (gaya number_format: 1,234,567.89).
 // Float kehilangan presisi di atas ~15 digit; total PO dalam IDR bisa mencapai itu.
 function poMoneyString(string $value, int $decimals = 2): string {
@@ -730,7 +751,7 @@ function fillPurchaseOrderItemPlaceholders(TemplateProcessor $template, array $i
         $n = $i + 1;
         $template->setValue("no$n", $item ? (string)$n : '');
         $template->setValue("productname$n", $item['product_name'] ?? '');
-        $template->setValue("quantity$n", $item ? poQtyString($item['quantity']) : '');
+        $template->setValue("quantity$n", $item ? documentQtyString($item['quantity']) : '');
         $template->setValue("packing$n", $item ? (string)$item['packaging_size'] : '');
         $template->setValue("unitprice$n", $item ? formatUnitPrice($item['unit_price']) : '');
         $template->setValue("total$n", $item ? poMoneyString($item_total) : '');
@@ -788,7 +809,7 @@ function exportPurchaseOrderGeneric($purchase_order, $items, bool $is_import) {
         $item_table->addRow();
         $item_table->addCell(1600, $border_style)->addText((string)($i + 1), [], ['alignment' => 'center']);
         $item_table->addCell(1600, $border_style)->addText($item['product_name'] ?? '');
-        $item_table->addCell(1600, $border_style)->addText(poQtyString($item['quantity']), [], ['alignment' => 'center']);
+        $item_table->addCell(1600, $border_style)->addText(documentQtyString($item['quantity']), [], ['alignment' => 'center']);
         $item_table->addCell(1600, $border_style)->addText((string)$item['packaging_size'], [], ['alignment' => 'center']);
         $item_table->addCell(1600, $border_style)->addText(formatUnitPrice($item['unit_price']), [], ['alignment' => 'right']);
         $item_table->addCell(1600, $border_style)->addText(poMoneyString($item_total), [], ['alignment' => 'right']);
@@ -963,6 +984,13 @@ try {
                     jsonResponse(403, 'You do not have permission to revise purchase orders');
                 }
                 revisePurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id);
+                break;
+            case 'close':
+                if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_order.approve')) {
+                    jsonResponse(403, 'You do not have permission to close purchase orders');
+                }
+                closePurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id);
                 break;
             default:
                 jsonResponse(404, 'Route not found');

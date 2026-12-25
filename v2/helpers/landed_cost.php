@@ -44,20 +44,12 @@ function postInventoryMovementJournal($conn, string $company_id, string $date, s
 
 /**
  * Jurnal saat Purchase Receive di-approve (model persediaan): Dr Persediaan / Cr Penerimaan barang belum ditagih
- * sebesar qty x harga PO per item ($receipt_value, sudah dihitung pemanggil). Nilai di IDR. Valas belum didukung.
- * Harga kiriman klien tidak dipakai di sini (R2-BE-58): selisihnya diakui di faktur pembelian (akun selisih harga).
+ * sebesar qty x harga PO per item ($receipt_value, sudah dihitung pemanggil). Nilai di IDR: untuk PO valas,
+ * pemanggil mengalikan harga PO dengan kurs penerimaan (R2-BE-78). Harga kiriman klien tidak dipakai di sini
+ * (R2-BE-58): selisihnya diakui di faktur pembelian (akun selisih harga).
  */
 function postGoodsReceiptJournal($conn, string $company_id, string $purchase_receive_id, string $receiving_date,
         string $po_display_number, string $receipt_value, string $username): void {
-    $cur = dbOne($conn, "SELECT cur.currency_name AS currency_code FROM " . APP_SCHEMA . ".purchase_receive pr
-        JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pr.purchase_order_id AND po.company_id = pr.company_id
-        LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
-        WHERE pr.id = ? AND pr.company_id = ? LIMIT 1", [$purchase_receive_id, $company_id]);
-    $code = strtoupper((string)($cur['currency_code'] ?? 'IDR'));
-    if ($code !== '' && $code !== 'IDR') {
-        throw new BusinessRuleException("Penerimaan PO valas ($code) belum bisa dijurnal dalam model persediaan. Pakai metode manual, atau tunggu dukungan kurs penerimaan", 422);
-    }
-
     postInventoryMovementJournal($conn, $company_id, $receiving_date,
         "Penerimaan barang - PO $po_display_number", 'purchase_receive', $purchase_receive_id,
         roundMoneyHalfUp($receipt_value, MONEY_SCALE), 'inventory', 'grni', $username);
@@ -115,13 +107,20 @@ function getLandedCostMethod($conn, string $company_id): string {
 }
 
 /**
- * Harga satuan PO untuk satu produk (dicocokkan lewat nama, sama seperti pencocokan dokumen). Dipakai saat
- * Penerimaan disetujui: nilai persediaan memakai harga PO, bukan harga kiriman klien (R2-BE-58, D7).
+ * Harga satuan PO untuk satu produk. Dipakai saat Penerimaan disetujui: nilai persediaan memakai harga PO,
+ * bukan harga kiriman klien (R2-BE-58, D7). Produk dicocokkan lewat product_id bila ada (R2-BE-17); nama
+ * hanya dipakai bila product_id kosong (baris lama).
  * Null bila produk tidak ada di PO. Melempar 409 bila PO punya dua harga berbeda untuk produk yang sama.
  */
-function purchaseOrderUnitPriceByName($conn, string $purchase_order_id, string $product_name): ?string {
-    $rows = dbAll($conn, "SELECT DISTINCT unit_price FROM " . APP_SCHEMA . ".purchase_order_item
-        WHERE purchase_order_id = ? AND LOWER(TRIM(product_name)) = LOWER(TRIM(?)) AND deleted_at IS NULL", [$purchase_order_id, $product_name]);
+function purchaseOrderUnitPriceByName($conn, string $purchase_order_id, string $product_name, ?string $product_id = null): ?string {
+    $product_id = trim((string)$product_id);
+    if ($product_id !== '') {
+        $rows = dbAll($conn, "SELECT DISTINCT unit_price FROM " . APP_SCHEMA . ".purchase_order_item
+            WHERE purchase_order_id = ? AND product_id = ? AND deleted_at IS NULL", [$purchase_order_id, $product_id]);
+    } else {
+        $rows = dbAll($conn, "SELECT DISTINCT unit_price FROM " . APP_SCHEMA . ".purchase_order_item
+            WHERE purchase_order_id = ? AND LOWER(TRIM(product_name)) = LOWER(TRIM(?)) AND deleted_at IS NULL", [$purchase_order_id, $product_name]);
+    }
     if (count($rows) === 0) {
         return null;
     }

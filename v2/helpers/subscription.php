@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/audit_log.php';
+require_once __DIR__ . '/db.php';
 
 // R2-BE-37 / D5: a bank transfer stays confirmable for 7 days. After that the payment becomes
 // 'expired', and staff may still confirm it with a written note (subscription/manual_reconcile.php).
@@ -120,6 +121,34 @@ function activateSubscriptionFromPayment($conn, array $payment, string $now): st
     return $subscription_id;
 }
 
+
+// R2-BE-50: satu nomor HP hanya mendapat satu trial. NPWP belum diisi saat daftar, jadi nomor HP yang dipakai.
+// Nomor dianggap sudah dipakai bila ada pengguna dengan nomor itu di perusahaan yang pernah punya langganan
+// apa pun (trial atau berbayar; is_trial berubah ke 0 saat dibayar, jadi bukan penanda yang cukup).
+// Caller harus berada di transaksi. Kunci baris pengguna dengan nomor itu dulu, supaya dua permintaan
+// paralel tidak sama-sama lolos: permintaan kedua menunggu commit permintaan pertama lalu melihat langganannya.
+// Tanpa nomor, trial ditolak (fail closed).
+function phoneTrialAvailable($conn, string $phone): bool {
+    $digits = preg_replace('/[^0-9]/', '', $phone);
+    if ($digits === '') {
+        return false;
+    }
+    // Baris baru selalu tersimpan 08..., baris lama bisa 62... atau +62...: cocokkan ketiga bentuknya.
+    $rest = str_starts_with($digits, '0') ? substr($digits, 1)
+          : (str_starts_with($digits, '62') ? substr($digits, 2) : $digits);
+    $variants = ['0' . $rest, '62' . $rest, '+62' . $rest];
+    $marks    = implode(',', array_fill(0, count($variants), '?'));
+
+    dbAll($conn, "SELECT user_id FROM " . CORE_SCHEMA . ".app_user
+        WHERE app_id = ? AND phone_number IN ($marks) FOR UPDATE", [APP_ID, ...$variants]);
+
+    $used = dbOne($conn, "SELECT s.subscription_id FROM " . CORE_SCHEMA . ".app_subscription s
+        JOIN " . CORE_SCHEMA . ".app_user u ON u.company_id = s.app_company_id AND u.app_id = s.app_id
+        WHERE s.app_id = ? AND u.phone_number IN ($marks)
+        LIMIT 1 FOR UPDATE", [APP_ID, ...$variants]);
+
+    return $used === null;
+}
 
 // Owner sign-up with a free trial: same end state as a paid first activation (company active, owner
 // verified) but the subscription is flagged is_trial and runs $trial_days. Caller owns the transaction.

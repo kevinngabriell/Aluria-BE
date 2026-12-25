@@ -3,6 +3,7 @@
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../helpers/landed_cost.php';
 require_once __DIR__ . '/../../helpers/document_state.php';
+require_once __DIR__ . '/../../helpers/document_void.php'; // R2-BE-76: void Surat Jalan
 require_once __DIR__ . '/../../helpers/document_number.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
@@ -14,6 +15,27 @@ require_once __DIR__ . '/../../helpers/warehouse_stock.php';
 require_once __DIR__ . '/../../helpers/document_common.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
+
+// Tautan Surat Jalan ke SPPB (opsional). Tidak wajib, dan qty Surat Jalan tidak dibatasi qty SPPB.
+// Yang dijaga: SPPB milik company ini, mengacu ke SO yang sama, untuk customer yang sama, dan tidak Rejected/Voided.
+function assertSalesDeliverySppbLink($conn, string $company_id, string $sppb_id, string $sales_order_id, string $customer_id): void {
+    $sppb = dbOne($conn, "SELECT ssp.sales_order_id, ssp.customer_id, st.status_code
+        FROM " . APP_SCHEMA . ".sales_sppb ssp
+        LEFT JOIN " . APP_SCHEMA . ".sales_status st ON st.id = ssp.status_id
+        WHERE ssp.id = ? AND ssp.company_id = ? AND ssp.deleted_at IS NULL LIMIT 1", [$sppb_id, $company_id]);
+    if (!$sppb) {
+        throw new BusinessRuleException('SPPB not found', 404);
+    }
+    if ((string)$sppb['sales_order_id'] !== $sales_order_id) {
+        throw new BusinessRuleException('SPPB tidak mengacu ke sales order yang sama dengan Surat Jalan', 400);
+    }
+    if ((string)$sppb['customer_id'] !== $customer_id) {
+        throw new BusinessRuleException('SPPB tidak sama customer-nya dengan Surat Jalan', 400);
+    }
+    if (in_array($sppb['status_code'] ?? '', [documentStatusCode('Rejected'), documentStatusCode('Voided')], true)) {
+        throw new BusinessRuleException('SPPB yang ditolak atau dibatalkan tidak bisa ditautkan', 409);
+    }
+}
 
 function generateSalesDeliveryNumber($conn, $company_id) {
     $company_code = getCompanyCode($conn, $company_id);
@@ -157,6 +179,18 @@ function createSalesDelivery($conn, $input, $username, $company_id) {
         return;
     }
 
+    // Tautan SPPB opsional. Kosong berarti tidak ditautkan.
+    $sppb_sql = 'NULL';
+    if (isset($input['sales_sppb_id']) && trim((string)$input['sales_sppb_id']) !== '') {
+        try {
+            assertSalesDeliverySppbLink($conn, $company_id, trim((string)$input['sales_sppb_id']), (string)$input['sales_order_id'], (string)$input['customer_id']);
+        } catch (BusinessRuleException $e) {
+            jsonResponse($e->getCode() ?: 400, $e->getMessage());
+            return;
+        }
+        $sppb_sql = "'" . mysqli_real_escape_string($conn, trim((string)$input['sales_sppb_id'])) . "'";
+    }
+
     $container_number_sql = isset($input['container_number']) && trim($input['container_number']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['container_number']) . "'" : 'NULL';
     $bl_number_sql        = isset($input['bl_number']) && trim($input['bl_number']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['bl_number']) . "'" : 'NULL';
     $vessel_name_sql      = isset($input['vessel_name']) && trim($input['vessel_name']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['vessel_name']) . "'" : 'NULL';
@@ -179,10 +213,10 @@ function createSalesDelivery($conn, $input, $username, $company_id) {
 
         $sql = "INSERT INTO " . APP_SCHEMA . ".sales_delivery
                 (id, company_id, do_display_number, customer_id, sales_order_id, location_id, delivery_date, bill_to_address, ship_to_address,
-                 container_number, bl_number, vessel_name, etd_date, eta_date, status_id, created_by, created_at)
+                 container_number, bl_number, vessel_name, etd_date, eta_date, sales_sppb_id, status_id, created_by, created_at)
                 VALUES
                 ('$sales_delivery_id', '$company_id', '$do_display_number', '$customer_id', '$sales_order_id', $location_id_sql, '$delivery_date', '$bill_to_address', '$ship_to_address',
-                 $container_number_sql, $bl_number_sql, $vessel_name_sql, $etd_date_sql, $eta_date_sql, '$status_id', '$username', '$now')";
+                 $container_number_sql, $bl_number_sql, $vessel_name_sql, $etd_date_sql, $eta_date_sql, $sppb_sql, '$status_id', '$username', '$now')";
 
         if (!mysqli_query($conn, $sql)) {
             throw new Exception(mysqli_error($conn));
@@ -318,6 +352,27 @@ function updateSalesDelivery($conn, $sales_delivery_id, $input, $username, $comp
                 return;
             }
             $updates[] = "location_id = '" . mysqli_real_escape_string($conn, $loc) . "'";
+        }
+    }
+
+    // Tautan SPPB opsional. Kosong = lepas tautan. Dicek terhadap customer yang berlaku setelah update.
+    if (array_key_exists('sales_sppb_id', $input)) {
+        $sppb_val = trim((string)$input['sales_sppb_id']);
+        if ($sppb_val === '') {
+            $updates[] = "sales_sppb_id = NULL";
+        } else {
+            $current = dbOne($conn, "SELECT sales_order_id, customer_id FROM " . APP_SCHEMA . ".sales_delivery
+                WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$sales_delivery_id, $company_id]);
+            if (!$current) { jsonResponse(404, 'Sales delivery not found'); return; }
+            $customer_for_link = isset($input['customer_id']) && trim((string)$input['customer_id']) !== ''
+                ? trim((string)$input['customer_id']) : (string)$current['customer_id'];
+            try {
+                assertSalesDeliverySppbLink($conn, $company_id, $sppb_val, (string)$current['sales_order_id'], $customer_for_link);
+            } catch (BusinessRuleException $e) {
+                jsonResponse($e->getCode() ?: 400, $e->getMessage());
+                return;
+            }
+            $updates[] = "sales_sppb_id = '" . mysqli_real_escape_string($conn, $sppb_val) . "'";
         }
     }
 
@@ -591,6 +646,45 @@ function reviseSalesDelivery($conn, $sales_delivery_id, $input, $username, $comp
     ], $sales_delivery_id, $company_id, $username, $notes);
 }
 
+// R2-BE-76: void Surat Jalan yang sudah approved. Status Voided, stok keluar dibalik (lot dan HPP ikut),
+// jurnal HPP dibalik, dan faktur SO yang sudah terbit tidak boleh melebihi qty yang tersisa.
+function voidSalesDelivery($conn, $sales_delivery_id, $input, $username, $company_id) {
+    $reason = trim((string)($input['reason'] ?? ''));
+    if ($reason === '') {
+        jsonResponse(400, 'reason wajib diisi untuk membatalkan Surat Jalan');
+        return;
+    }
+
+    withDocumentLock($conn, APP_SCHEMA . '.sales_delivery', APP_SCHEMA . '.sales_status', $sales_delivery_id, $company_id, ['Approved'], 'Sales delivery', 'void',
+        function () use ($conn, $sales_delivery_id, $company_id, $username, $reason) {
+            $status_id = getSalesStatusIdByName($conn, 'Voided');
+            if (!$status_id) {
+                return ['code' => 500, 'message' => 'Sales status "Voided" is not configured'];
+            }
+
+            $cfg = documentLinkConfig('sales_delivery');
+            $sd  = dbOne($conn, "SELECT do_display_number, {$cfg['parent_fk']} AS parent_id FROM " . APP_SCHEMA . ".sales_delivery
+                WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$sales_delivery_id, $company_id]);
+            if (!$sd) {
+                return ['code' => 404, 'message' => 'Sales delivery not found'];
+            }
+
+            assertParentNotClosed($conn, $company_id, 'sales_delivery', (string)$sd['parent_id']);
+            markDocumentVoided($conn, 'sales_delivery', $sales_delivery_id, $company_id, $status_id, $username, $reason);
+            voidDocumentWarehouseStock($conn, $company_id, 'sales_delivery', $sales_delivery_id, $username);
+            reverseJournalForDocument($conn, $company_id, 'sales_delivery', $sales_delivery_id, $username);
+            assertInvoiceWithinDeliveries($conn, $company_id, (string)$sd['parent_id']);
+
+            return [
+                'code'         => 200,
+                'message'      => 'Sales delivery voided successfully',
+                'after_commit' => function () use ($conn, $sales_delivery_id, $company_id, $username, $reason) {
+                    insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'voided', $username, $reason);
+                },
+            ];
+        }, $username);
+}
+
 function exportSalesDelivery($conn, $sales_delivery_id, $company_id) {
     $sales_delivery_id = mysqli_real_escape_string($conn, $sales_delivery_id);
 
@@ -728,6 +822,13 @@ try {
                     jsonResponse(403, 'You do not have permission to revise sales deliveries');
                 }
                 reviseSalesDelivery($conn, $sales_delivery_id, $input, $username, $company_id);
+                break;
+            case 'void':
+                if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $app_role_id, 'sales_delivery.approve')) {
+                    jsonResponse(403, 'You do not have permission to void sales deliveries');
+                }
+                voidSalesDelivery($conn, $sales_delivery_id, $input, $username, $company_id);
                 break;
             default:
                 jsonResponse(404, 'Route not found');

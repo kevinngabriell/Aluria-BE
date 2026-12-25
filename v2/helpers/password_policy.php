@@ -89,7 +89,11 @@ function isBreachedPassword(string $password): bool {
     return breachRangeContains((string)$body, $suffix);
 }
 
-function validatePasswordPolicy(string $password, string $first_name, string $last_name, string $email): ?string {
+const PASSWORD_BREACHED_MESSAGE = 'This password has appeared in a known data breach. Please choose a different password.';
+
+// $check_breach = false (R2-BE-43): skips the outside HIBP call. A caller that rate-limits first runs
+// isBreachedPassword() itself after the limit, so a flood of requests cannot hold PHP-FPM workers on HIBP.
+function validatePasswordPolicy(string $password, string $first_name, string $last_name, string $email, bool $check_breach = true): ?string {
     if (strlen($password) > PASSWORD_POLICY_MAX_BYTES) {
         return 'Password must be at most ' . PASSWORD_POLICY_MAX_BYTES . ' bytes.';
     }
@@ -99,8 +103,8 @@ function validatePasswordPolicy(string $password, string $first_name, string $la
     if (isCommonPassword($password)) {
         return 'Password is too common. Please choose a more unique password.';
     }
-    if (isBreachedPassword($password)) {
-        return 'This password has appeared in a known data breach. Please choose a different password.';
+    if ($check_breach && isBreachedPassword($password)) {
+        return PASSWORD_BREACHED_MESSAGE;
     }
     if ($first_name !== '' && stripos($password, $first_name) !== false) {
         return 'Password must not contain your name or email address.';

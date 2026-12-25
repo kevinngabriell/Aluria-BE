@@ -37,6 +37,15 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
         jsonResponse(400, 'items must be a non-empty array');
         return;
     }
+    // BE-79: nama produk semua item yang punya product_id diambil dalam satu query, bukan satu query per item.
+    $batch_pids = [];
+    foreach ($input['items'] as $item) {
+        if (is_array($item)) {
+            $batch_pids[] = $item['product_id'] ?? '';
+        }
+    }
+    $product_names = loadProductNamesByIds($conn, $company_id, $batch_pids);
+
     $rows = [];
     $seen = [];
     foreach ($input['items'] as $i => $item) {
@@ -53,8 +62,15 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
         // R2-BE-17: bila product_id dikirim, nama dan product_id ditulis dari master (tidak boleh berbeda).
         $product = null;
         if (array_key_exists('product_id', $item) || array_key_exists('product_name', $item)) {
-            $product = resolveDocumentItemProduct($conn, $company_id, $item['product_id'] ?? null, $item['product_name'] ?? null);
-            if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+            $pid_key = strtolower(trim((string)($item['product_id'] ?? '')));
+            if ($pid_key !== '') {
+                // Produk lewat product_id: cukup dicocokkan dengan hasil batch di atas.
+                if (!isset($product_names[$pid_key])) { jsonResponse(404, 'Product not found'); return; }
+                $product = ['product_id' => $pid_key, 'product_name' => $product_names[$pid_key]];
+            } else {
+                $product = resolveDocumentItemProduct($conn, $company_id, null, $item['product_name'] ?? null);
+                if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+            }
         }
         $rows[] = [
             'id'         => $item_id,

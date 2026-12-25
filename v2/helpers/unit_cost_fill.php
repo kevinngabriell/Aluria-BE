@@ -29,7 +29,7 @@ function lastPurchaseUnitCost($conn, string $company_id, string $product_id): ?a
     if (!$product) {
         return null;
     }
-    $rows = dbAll($conn, "SELECT pr.id, pr.purchase_order_id, pr.receiving_date, pri.product_name
+    $rows = dbAll($conn, "SELECT pr.id, pr.purchase_order_id, pr.receiving_date, pri.product_name, pri.product_id
         FROM " . APP_SCHEMA . ".purchase_receive_item pri
         JOIN " . APP_SCHEMA . ".purchase_receive pr ON pr.id = pri.purchase_receive_id AND pr.company_id = ? AND pr.deleted_at IS NULL
         JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = pr.status_id AND ps.status_name = 'Approved'
@@ -40,7 +40,7 @@ function lastPurchaseUnitCost($conn, string $company_id, string $product_id): ?a
 
     foreach ($rows as $row) {
         try {
-            $price = purchaseOrderUnitPriceByName($conn, (string)$row['purchase_order_id'], (string)$row['product_name']);
+            $price = purchaseOrderUnitPriceByName($conn, (string)$row['purchase_order_id'], (string)$row['product_name'], $row['product_id'] !== null ? (string)$row['product_id'] : null);
         } catch (BusinessRuleException $e) {
             continue; // harga PO ganda: penerimaan ini tidak dipakai sebagai sumber
         }

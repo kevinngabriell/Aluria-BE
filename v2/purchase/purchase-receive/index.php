@@ -2,7 +2,9 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../helpers/landed_cost.php';
+require_once __DIR__ . '/../../helpers/fx_rate.php'; // R2-BE-78: fxKursSqlForCurrency, fxIsIdrCurrency
 require_once __DIR__ . '/../../helpers/document_state.php';
+require_once __DIR__ . '/../../helpers/document_void.php'; // R2-BE-76: void penerimaan barang
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
@@ -52,6 +54,30 @@ function validateAndBuildPurchaseReceiveLots($lots_input, $item_quantity, $defau
 // Reads the company's QC-hold toggle (warehouse_company_setting, v58). No row
 // means the default — enabled — so every company's behavior is unchanged until
 // they explicitly turn it off.
+// R2-BE-78: kode mata uang PO induk. Dipakai saat penerimaan dibuat (PO diketahui dari input).
+function purchaseOrderCurrencyCodeForReceive($conn, string $company_id, string $purchase_order_id): ?string {
+    $row = dbOne($conn, "SELECT cur.currency_name AS currency_code FROM " . APP_SCHEMA . ".purchase_order po
+        LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
+        WHERE po.id = ? AND po.company_id = ? LIMIT 1", [$purchase_order_id, $company_id]);
+    return $row && $row['currency_code'] !== null && $row['currency_code'] !== '' ? strtoupper((string)$row['currency_code']) : null;
+}
+
+// R2-BE-78: kode mata uang PO induk dari penerimaan yang sudah ada.
+function purchaseReceiveCurrencyCodeForDoc($conn, string $company_id, string $purchase_receive_id): ?string {
+    $row = dbOne($conn, "SELECT cur.currency_name AS currency_code FROM " . APP_SCHEMA . ".purchase_receive pr
+        JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pr.purchase_order_id AND po.company_id = pr.company_id
+        LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
+        WHERE pr.id = ? AND pr.company_id = ? LIMIT 1", [$purchase_receive_id, $company_id]);
+    return $row && $row['currency_code'] !== null && $row['currency_code'] !== '' ? strtoupper((string)$row['currency_code']) : null;
+}
+
+// R2-BE-78: kurs untuk mengubah harga PO valas menjadi IDR (harga lot dan nilai persediaan). Tanpa kurs yang
+// valid dipakai 1, sehingga perilaku penerimaan IDR dan penerimaan valas tanpa kurs (metode manual) tidak berubah.
+function purchaseReceiveRate(array $receive): string {
+    $kurs = $receive['kurs'] ?? null;
+    return ($kurs !== null && bccomp((string)$kurs, '0', 6) > 0) ? bcadd((string)$kurs, '0', 6) : '1.000000';
+}
+
 function isQcHoldEnabledForCompany($conn, $company_id) {
     return getWarehouseCompanySetting($conn, $company_id)['qc_hold_enabled'];
 }
@@ -144,7 +170,9 @@ function getAllPurchaseReceives($conn, $company_id, $params) {
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
             CONCAT(au.first_name, ' ', au.last_name) AS approved_by
             FROM $from WHERE $where ORDER BY pr.created_at DESC " . sqlLimitClause($paging));
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $from WHERE $where");
+    // BE-79: COUNT hanya butuh join PO (untuk filter nomor PO). Supplier, gudang, status, dan user tidak mengubah jumlah.
+    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".purchase_receive pr
+        LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON pr.purchase_order_id = po.id WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
     if ($result && mysqli_num_rows($result) > 0) {
@@ -242,6 +270,9 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
         return;
     }
 
+    // R2-BE-78: kurs penerimaan. IDR dipaksa 1; valas boleh kosong di sini dan wajib saat approve pada metode average/fifo.
+    $kurs_sql = fxKursSqlForCurrency(purchaseOrderCurrencyCodeForReceive($conn, $company_id, (string)$input['purchase_order_id']), $input['kurs'] ?? null);
+
     $purchase_receive_id = generateUUID();
     $now                 = date('Y-m-d H:i:s');
 
@@ -261,8 +292,8 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
     $conn->begin_transaction();
     try {
         $sql = "INSERT INTO " . APP_SCHEMA . ".purchase_receive
-                (id, company_id, purchase_order_id, supplier_id, receiving_date, ship_date, ship_via_id, location_id, qc_hold, status_id, created_by, created_at)
-                VALUES ('$purchase_receive_id', '$company_id', '$purchase_order_id', '$supplier_id', '$receiving_date', '$ship_date', '$ship_via_id', $location_id_sql, $qc_hold, '$status_id', '$username', '$now')";
+                (id, company_id, purchase_order_id, supplier_id, receiving_date, ship_date, ship_via_id, location_id, qc_hold, kurs, status_id, created_by, created_at)
+                VALUES ('$purchase_receive_id', '$company_id', '$purchase_order_id', '$supplier_id', '$receiving_date', '$ship_date', '$ship_via_id', $location_id_sql, $qc_hold, $kurs_sql, '$status_id', '$username', '$now')";
 
         if (!mysqli_query($conn, $sql)) {
             throw new Exception(mysqli_error($conn));
@@ -412,6 +443,11 @@ function updatePurchaseReceive($conn, $purchase_receive_id, $input, $username, $
         $updates[] = "qc_hold = " . (($qc_hold_enabled && !empty($input['qc_hold'])) ? 1 : 0);
     }
 
+    // R2-BE-78: kurs penerimaan valas. IDR dipaksa 1 (fxKursSqlForCurrency), sama seperti faktur pembelian.
+    if (array_key_exists('kurs', $input)) {
+        $updates[] = "kurs = " . fxKursSqlForCurrency(purchaseReceiveCurrencyCodeForDoc($conn, $company_id, $purchase_receive_id), $input['kurs']);
+    }
+
     if (empty($updates) && $location_value === null) {
         jsonResponse(400, 'No fields provided for update');
         return;
@@ -491,14 +527,21 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
             // BE-TRX-16: cek ulang saat approve (PO masih Approved, qty masih dalam sisa PO).
             assertDocumentLinks($conn, $company_id, 'purchase_receive', $purchase_receive_id);
 
-            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT pr.created_by, pr.purchase_order_id, pr.location_id, pr.qc_hold, pr.receiving_date, po.po_display_number
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT pr.created_by, pr.purchase_order_id, pr.location_id, pr.qc_hold, pr.receiving_date, pr.kurs, po.po_display_number,
+                    cur.currency_name AS currency_code
                 FROM " . APP_SCHEMA . ".purchase_receive pr
                 LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pr.purchase_order_id AND po.company_id = pr.company_id
+                LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
                 WHERE pr.id = '{$ctx['id_sql']}' AND pr.company_id = '{$ctx['cid_sql']}' LIMIT 1"));
             $ctx['doc'] = $ctx['doc'] ?: [];
-            // R2-BE-74: penerimaan tanpa lokasi gudang tidak bisa disetujui, karena lot-nya tidak bisa dikeluarkan.
+            // R2-BE-78: penerimaan tanpa lokasi gudang tidak bisa disetujui, karena lot-nya tidak bisa dikeluarkan.
             if (empty($ctx['doc']['location_id'])) {
                 throw new BusinessRuleException('Penerimaan belum punya lokasi gudang. Isi lokasi sebelum disetujui', 409);
+            }
+            // R2-BE-78: pada metode average/fifo, harga lot dan nilai persediaan harus IDR, jadi PO valas butuh kurs.
+            if (!fxIsIdrCurrency($ctx['doc']['currency_code'] ?? null) && isInventoryCostingEnabled($conn, $company_id)
+                    && (($ctx['doc']['kurs'] ?? null) === null || bccomp((string)$ctx['doc']['kurs'], '0', 6) <= 0)) {
+                throw new BusinessRuleException("Kurs penerimaan wajib diisi untuk PO {$ctx['doc']['currency_code']} pada metode persediaan average/fifo", 409);
             }
             return null;
         },
@@ -550,10 +593,12 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
 
                     // R2-BE-58 / D7: harga lot dan nilai persediaan memakai harga PO. Selisih dengan harga kiriman
                     // klien diakui di faktur pembelian, bukan di sini.
-                    $po_unit_price = purchaseOrderUnitPriceByName($conn, (string)$doc['purchase_order_id'], (string)$item['product_name']);
+                    $po_unit_price = purchaseOrderUnitPriceByName($conn, (string)$doc['purchase_order_id'], (string)$item['product_name'], (string)$product_id);
                     if ($po_unit_price === null) {
                         throw new BusinessRuleException("Produk {$item['product_name']} tidak ada di PO; penerimaan tidak bisa disetujui", 409);
                     }
+                    // R2-BE-78: harga lot dan nilai persediaan dalam IDR (harga PO x kurs penerimaan). IDR: kurs 1.
+                    $unit_cost_idr = bcmul($po_unit_price, purchaseReceiveRate($doc), 6);
 
                     $lots = $lots_by_item[(string)$item['id']] ?? [];
                     foreach ($lots as $lot) {
@@ -564,10 +609,10 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
                             $doc['receiving_date'], $qc_status, 'purchase_receive', $purchase_receive_id,
                             $lot['lot_number']
                         );
-                        setWarehouseLotUnitCost($conn, $warehouse_lot_id, $company_id, $po_unit_price);
+                        setWarehouseLotUnitCost($conn, $warehouse_lot_id, $company_id, $unit_cost_idr);
                         if ((float)$lot['quantity'] > 0) {
                             $stock_in_items[] = ['warehouse_lot_id' => $warehouse_lot_id, 'product_id' => $product_id, 'quantity' => $lot['quantity']];
-                            $receipt_value    = bcadd($receipt_value, bcmul((string)$lot['quantity'], $po_unit_price, 6), 6);
+                            $receipt_value    = bcadd($receipt_value, bcmul((string)$lot['quantity'], $unit_cost_idr, 6), 6);
                         }
                     }
                 }
@@ -675,6 +720,44 @@ function revisePurchaseReceive($conn, $purchase_receive_id, $input, $username, $
     ], $purchase_receive_id, $company_id, $username, $notes);
 }
 
+// R2-BE-76: void penerimaan barang yang sudah approved. Status Voided, stok masuk dibalik (lot ikut),
+// jurnal persediaan/GRNI dibalik, dan faktur PO yang sudah terbit tidak boleh melebihi qty yang tersisa.
+function voidPurchaseReceive($conn, $purchase_receive_id, $input, $username, $company_id) {
+    $reason = trim((string)($input['reason'] ?? ''));
+    if ($reason === '') {
+        jsonResponse(400, 'reason wajib diisi untuk membatalkan penerimaan barang');
+        return;
+    }
+
+    withDocumentLock($conn, APP_SCHEMA . '.purchase_receive', APP_SCHEMA . '.purchase_status', $purchase_receive_id, $company_id, ['Approved'], 'Purchase receive', 'void',
+        function () use ($conn, $purchase_receive_id, $company_id, $username, $reason) {
+            $status_id = getPurchaseStatusIdByName($conn, 'Voided');
+            if (!$status_id) {
+                return ['code' => 500, 'message' => 'Purchase status "Voided" is not configured'];
+            }
+
+            $pr = dbOne($conn, "SELECT purchase_order_id FROM " . APP_SCHEMA . ".purchase_receive
+                WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$purchase_receive_id, $company_id]);
+            if (!$pr) {
+                return ['code' => 404, 'message' => 'Purchase receive not found'];
+            }
+
+            assertParentNotClosed($conn, $company_id, 'purchase_receive', (string)$pr['purchase_order_id']);
+            markDocumentVoided($conn, 'purchase_receive', $purchase_receive_id, $company_id, $status_id, $username, $reason);
+            voidDocumentWarehouseStock($conn, $company_id, 'purchase_receive', $purchase_receive_id, $username);
+            reverseJournalForDocument($conn, $company_id, 'purchase_receive', $purchase_receive_id, $username);
+            assertInvoiceWithinReceipts($conn, $company_id, (string)$pr['purchase_order_id']);
+
+            return [
+                'code'         => 200,
+                'message'      => 'Purchase receive voided successfully',
+                'after_commit' => function () use ($conn, $purchase_receive_id, $company_id, $username, $reason) {
+                    insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'voided', $username, $reason);
+                },
+            ];
+        }, $username);
+}
+
 function exportPurchaseReceive($conn, $purchase_receive_id, $company_id) {
     $purchase_receive_id = mysqli_real_escape_string($conn, $purchase_receive_id);
 
@@ -735,7 +818,8 @@ function exportPurchaseReceive($conn, $purchase_receive_id, $company_id) {
         $item_table->addRow();
         $item_table->addCell(1300, $border_style)->addText((string)$no++, [], ['alignment' => 'center']);
         $item_table->addCell(1300, $border_style)->addText($item['product_name']);
-        $item_table->addCell(1300, $border_style)->addText(number_format((float)$item['quantity'], 0), [], ['alignment' => 'center']);
+        // BE-73: qty tidak dibulatkan ke bilangan bulat, sama dengan API dan ekspor PO.
+        $item_table->addCell(1300, $border_style)->addText(documentQtyString($item['quantity']), [], ['alignment' => 'center']);
         $item_table->addCell(1300, $border_style)->addText((string)$item['packaging_size'], [], ['alignment' => 'center']);
         $item_table->addCell(1300, $border_style)->addText(formatUnitPrice($item['unit_price']), [], ['alignment' => 'right']);
         $item_table->addCell(1300, $border_style)->addText(number_format((float)$item['vat'], 2), [], ['alignment' => 'right']);
@@ -810,6 +894,13 @@ try {
                     jsonResponse(403, 'You do not have permission to approve purchase receives');
                 }
                 approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, $company_id);
+                break;
+            case 'void':
+                if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_receive.approve')) {
+                    jsonResponse(403, 'You do not have permission to void purchase receives');
+                }
+                voidPurchaseReceive($conn, $purchase_receive_id, $input, $username, $company_id);
                 break;
             case 'reject':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }

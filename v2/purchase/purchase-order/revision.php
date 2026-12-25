@@ -69,23 +69,17 @@ function revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $userna
         }
         $seen[$item_id] = true;
 
-        $product_name = null;
-        if (array_key_exists('product_name', $item)) {
-            $product_name = trim((string)$item['product_name']);
-            if ($product_name === '') { jsonResponse(400, "items[$i].product_name cannot be empty"); return; }
-        }
-        // R2-BE-17: product_id ikut diubah bersama nama. Bila dikirim, nama mengikuti master produk.
+        // R2-BE-17: product_id dan nama ditulis bersama dari master. Produk dicari lewat product_id bila dikirim,
+        // bila tidak lewat nama. Dengan begitu id dan nama tidak pernah berbeda di satu baris.
         $product = null;
-        if (array_key_exists('product_id', $item)) {
-            $product = documentItemProduct($conn, $company_id, $item['product_id']);
-            if ($product['product_id'] !== null) {
-                $product_name = $product['product_name'];
-            }
+        if (array_key_exists('product_name', $item) || array_key_exists('product_id', $item)) {
+            $product = resolveDocumentItemProduct($conn, $company_id, $item['product_id'] ?? null, $item['product_name'] ?? null);
+            if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+            if ($product['product_name'] === '') { jsonResponse(400, "items[$i].product_name cannot be empty"); return; }
         }
         $rows[] = [
             'id'           => $item_id,
-            'product_id'   => $product,
-            'product_name' => $product_name,
+            'product'      => $product,
             'quantity'     => sqlPositiveDecimal((string)($item['quantity'] ?? ''), "items[$i].quantity"),
             'unit_price'   => sqlDecimal((string)($item['unit_price'] ?? ''), "items[$i].unit_price", false),
         ];
@@ -156,13 +150,11 @@ function revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $userna
                     return ['code' => 404, 'message' => "Purchase order item {$row['id']} not found"];
                 }
                 $item_set = [];
-                if ($row['product_id'] !== null) {
-                    $item_set[] = $row['product_id']['product_id'] !== null
-                        ? "product_id = '" . mysqli_real_escape_string($conn, $row['product_id']['product_id']) . "'"
+                if ($row['product'] !== null) {
+                    $item_set[] = $row['product']['product_id'] !== null
+                        ? "product_id = '" . mysqli_real_escape_string($conn, $row['product']['product_id']) . "'"
                         : "product_id = NULL";
-                }
-                if ($row['product_name'] !== null) {
-                    $item_set[] = "product_name = '" . mysqli_real_escape_string($conn, $row['product_name']) . "'";
+                    $item_set[] = "product_name = '" . mysqli_real_escape_string($conn, $row['product']['product_name']) . "'";
                 }
                 $item_set[] = "quantity = {$row['quantity']}";
                 $item_set[] = "unit_price = {$row['unit_price']}";
@@ -172,7 +164,8 @@ function revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $userna
                         . " WHERE id = '$item_sql' AND purchase_order_id = '$id_sql'")) {
                     throw new Exception(mysqli_error($conn));
                 }
-                recalcPurchaseItemTax($conn, 'purchase_order_item', $row['id'], $ppn_type_id);
+                recalcPurchaseItemTax($conn, 'purchase_order_item', $row['id'], $ppn_type_id,
+                    ['quantity' => $row['quantity'], 'unit_price' => $row['unit_price']]);
             }
 
             // 4. Hapus item (soft delete, seperti deletePurchaseOrderItem)

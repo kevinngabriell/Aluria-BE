@@ -27,8 +27,10 @@ function reviseSalesProfitWithItems($conn, $sales_profit_id, $input, $username, 
         if (isset($seen[$item_id])) { jsonResponse(400, "items[$i].id is duplicated"); return; }
         $seen[$item_id] = true;
 
-        $product_name = trim((string)($item['product_name'] ?? ''));
-        if ($product_name === '') { jsonResponse(400, "items[$i].product_name is required"); return; }
+        // R2-BE-17: product_id dan nama ditulis bersama dari master. Produk wajib ada, lewat product_id atau nama.
+        $product = resolveDocumentItemProduct($conn, $company_id, $item['product_id'] ?? null, $item['product_name'] ?? null);
+        if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+        if ($product['product_name'] === '') { jsonResponse(400, "items[$i].product_name is required"); return; }
         $landed_raw = $item['landed_cost'] ?? null;
         if ($method === 'manual') {
             if ($landed_raw === null || trim((string)$landed_raw) === '') { jsonResponse(400, "items[$i].landed_cost is required"); return; }
@@ -36,7 +38,8 @@ function reviseSalesProfitWithItems($conn, $sales_profit_id, $input, $username, 
         }
         $rows[] = [
             'id'           => $item_id,
-            'product_name' => $product_name,
+            'product_id'   => $product['product_id'],
+            'product_name' => $product['product_name'],
             'quantity'     => sqlPositiveDecimal((string)($item['quantity'] ?? ''), "items[$i].quantity"),
             'price'        => sqlDecimal((string)($item['price'] ?? ''), "items[$i].price"),
             'landed_cost'  => $landed_raw === null ? null : (string)$landed_raw,
@@ -93,13 +96,14 @@ function reviseSalesProfitWithItems($conn, $sales_profit_id, $input, $username, 
 
                 // Landed cost: manual memakai nilai dari body; selain itu dihitung ulang dari SO/Surat Jalan.
                 $landed_cost = resolveProfitItemLandedCost($conn, $company_id, $so_id, $sales_profit_id, [
-                    'product_id'   => (string)($current['product_id'] ?? ''),
+                    'product_id'   => (string)($row['product_id'] ?? ''),
                     'product_name' => $row['product_name'],
                     'landed_cost'  => $row['landed_cost'],
                 ], $method);
 
                 if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_profit_item
-                        SET product_name = '" . mysqli_real_escape_string($conn, $row['product_name']) . "',
+                        SET product_id = " . ($row['product_id'] !== null ? "'" . mysqli_real_escape_string($conn, $row['product_id']) . "'" : 'NULL') . ",
+                            product_name = '" . mysqli_real_escape_string($conn, $row['product_name']) . "',
                             quantity = {$row['quantity']}, price = {$row['price']}, landed_cost = $landed_cost,
                             updated_by = '$user_sql', updated_at = '$now'
                         WHERE id = '$item_sql' AND sales_profit_id = '$id_sql'")) {

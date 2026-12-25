@@ -40,7 +40,8 @@ function resendEmailVerification($conn, array $input): void {
     writeAuthLog($conn, 'send_email_verification_requested', $user['user_id'] ?? null, $email);
 
     if ($user && emailVerificationPending($user)) {
-        issueEmailVerificationCode($conn, $email, $user['language'] ?? 'id', $ip);
+        // Sent after the response, so a slow mail server does not hold the worker (R2-BE-43).
+        issueEmailVerificationCode($conn, $email, $user['language'] ?? 'id', $ip, true);
     }
 
     authResponse(200, $generic);

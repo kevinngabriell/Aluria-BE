@@ -40,14 +40,16 @@ function revisePurchaseInvoiceWithItems($conn, $purchase_invoice_id, $input, $us
         if (isset($seen[$item_id])) { jsonResponse(400, "items[$i].id is duplicated"); return; }
         $seen[$item_id] = true;
 
-        $product_name = null;
-        if (array_key_exists('product_name', $item)) {
-            $product_name = trim((string)$item['product_name']);
-            if ($product_name === '') { jsonResponse(400, "items[$i].product_name cannot be empty"); return; }
+        // R2-BE-17: product_id dan nama ditulis bersama dari master (lihat resolveDocumentItemProduct).
+        $product = null;
+        if (array_key_exists('product_name', $item) || array_key_exists('product_id', $item)) {
+            $product = resolveDocumentItemProduct($conn, $company_id, $item['product_id'] ?? null, $item['product_name'] ?? null);
+            if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+            if ($product['product_name'] === '') { jsonResponse(400, "items[$i].product_name cannot be empty"); return; }
         }
         $rows[] = [
             'id'           => $item_id,
-            'product_name' => $product_name,
+            'product'      => $product,
             'quantity'     => sqlPositiveDecimal((string)($item['quantity'] ?? ''), "items[$i].quantity"),
             'unit_price'   => sqlDecimal((string)($item['unit_price'] ?? ''), "items[$i].unit_price", false),
         ];
@@ -123,8 +125,11 @@ function revisePurchaseInvoiceWithItems($conn, $purchase_invoice_id, $input, $us
                     return ['code' => 404, 'message' => "Purchase invoice item {$row['id']} not found"];
                 }
                 $item_set = [];
-                if ($row['product_name'] !== null) {
-                    $item_set[] = "product_name = '" . mysqli_real_escape_string($conn, $row['product_name']) . "'";
+                if ($row['product'] !== null) {
+                    $item_set[] = $row['product']['product_id'] !== null
+                        ? "product_id = '" . mysqli_real_escape_string($conn, $row['product']['product_id']) . "'"
+                        : "product_id = NULL";
+                    $item_set[] = "product_name = '" . mysqli_real_escape_string($conn, $row['product']['product_name']) . "'";
                 }
                 $item_set[] = "quantity = {$row['quantity']}";
                 $item_set[] = "unit_price = {$row['unit_price']}";

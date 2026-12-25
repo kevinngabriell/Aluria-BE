@@ -10,9 +10,9 @@
 //   3. Total qty per produk dari semua dokumen turunan aktif (tidak Rejected, tidak dihapus)
 //      tidak boleh melebihi qty induk. Produk di dokumen turunan yang tidak ada di induk ditolak.
 //
-// Pencocokan produk memakai nama yang sudah dinormalisasi (LOWER(TRIM)). Nama item di dokumen
-// turunan disalin dari master produk saat product_id diisi (P0-6), jadi nama itu konsisten
-// dengan induk. Baris lama tanpa product_id tetap bisa dicocokkan lewat nama.
+// Pencocokan produk memakai product_id (lihat documentLineKeySql). Nama hanya cadangan untuk baris
+// lama yang belum punya product_id. Nama item disalin dari master produk setiap kali product_id ditulis,
+// jadi id dan nama tidak pernah berbeda di satu baris.
 //
 // Urutan pemakaian di dalam transaksi (wajib):
 //   lockApprovedParent()  -> SELECT ... FOR UPDATE pada induk. Ini menyerialisasi semua penulis
@@ -120,7 +120,7 @@ function assertChildWithinParent($conn, string $company_id, array $cfg, string $
     $schema  = APP_SCHEMA;
 
     $parent_totals = [];
-    $key_sql = documentLineKeySql('pi');
+    $key_sql = documentLineKeySql($conn, $company_id, 'pi');
     $result = mysqli_query($conn, "SELECT $key_sql AS k, MIN(pi.product_name) AS name, SUM(pi.quantity) AS qty
         FROM $schema.{$cfg['parent_item']} pi
         WHERE pi.{$cfg['parent_fk']} = '$pid_sql' AND pi.deleted_at IS NULL
@@ -131,11 +131,21 @@ function assertChildWithinParent($conn, string $company_id, array $cfg, string $
 
     $child_totals = documentChildTotals($conn, $company_id, $cfg, $parent_id, true, 'product');
 
+    // R2-BE-77: barang yang diretur pelanggan sudah kembali ke gudang, jadi qty terkirim bersih = Surat Jalan
+    // dikurangi retur yang disetujui. Dengan begitu barang pengganti retur bisa dikirim dalam sisa SO yang sama.
+    if ($cfg['child'] === 'sales_delivery') {
+        foreach (salesReturnedTotalsForOrder($conn, $company_id, $parent_id) as $k => $returned) {
+            if (isset($child_totals[$k])) {
+                $child_totals[$k]['qty'] = bcsub($child_totals[$k]['qty'], $returned['qty'], 4);
+            }
+        }
+    }
+
     foreach ($child_totals as $k => $child) {
         $allowed = $parent_totals[$k]['qty'] ?? '0';
         if (bccomp($child['qty'], $allowed, 4) > 0) {
             $where = isset($parent_totals[$k])
-                ? "melebihi {$cfg['parent_label']} (dipesan {$allowed}, tercatat {$child['qty']} termasuk dokumen ini)"
+                ? "melebihi {$cfg['parent_label']} (dipesan {$allowed}, tercatat {$child['qty']} bersih retur termasuk dokumen ini)"
                 : "tidak ada di {$cfg['parent_label']}";
             throw new BusinessRuleException("Produk {$child['name']} $where", 409);
         }
@@ -143,12 +153,18 @@ function assertChildWithinParent($conn, string $company_id, array $cfg, string $
 }
 
 /**
- * R2-BE-56: kunci pencocokan satu baris item. Dengan product_id (v60) kuncinya id produk, sehingga
- * ganti nama di master tidak memutus induk-anak. Baris lama tanpa product_id memakai nama yang dinormalisasi.
- * Kunci ini harus sama di induk dan di anak.
+ * R2-BE-56 / R2-BE-17: kunci pencocokan satu baris item. Dengan product_id (v60) kuncinya id produk, sehingga
+ * ganti nama di master tidak memutus induk-anak. Baris lama yang belum punya product_id dicocokkan lewat id
+ * produk yang namanya sama di master company ini (cadangan nama). Bila produk itu tidak ada di master, kuncinya
+ * nama yang dinormalisasi. Kunci ini harus sama di induk dan di anak, jadi baris lama dan baru bisa bertemu.
  */
-function documentLineKeySql(string $alias): string {
-    return "COALESCE(CONCAT('p:', $alias.product_id), CONCAT('n:', LOWER(TRIM($alias.product_name))))";
+function documentLineKeySql($conn, string $company_id, string $alias): string {
+    $cid_sql = mysqli_real_escape_string($conn, $company_id);
+    $by_name = "(SELECT pm.id FROM " . APP_SCHEMA . ".product pm
+        WHERE pm.company_id = '$cid_sql' AND pm.deleted_at IS NULL
+          AND LOWER(TRIM(pm.product_name)) = LOWER(TRIM($alias.product_name))
+        ORDER BY pm.id LIMIT 1)";
+    return "COALESCE(CONCAT('p:', $alias.product_id), CONCAT('p:', $by_name), CONCAT('n:', LOWER(TRIM($alias.product_name))))";
 }
 
 /**
@@ -162,7 +178,7 @@ function documentChildTotals($conn, string $company_id, array $cfg, string $pare
     $cid_sql = mysqli_real_escape_string($conn, $company_id);
     $schema  = APP_SCHEMA;
     $totals  = [];
-    $key_sql = $key_mode === 'product' ? documentLineKeySql('ci') : 'LOWER(TRIM(ci.product_name))';
+    $key_sql = $key_mode === 'product' ? documentLineKeySql($conn, $company_id, 'ci') : 'LOWER(TRIM(ci.product_name))';
     $result = mysqli_query($conn, "SELECT $key_sql AS k, MIN(ci.product_name) AS name, SUM(ci.quantity) AS qty
         FROM $schema.{$cfg['child_item']} ci
         JOIN $schema.{$cfg['child']} c ON c.id = ci.{$cfg['child_item_fk']}
@@ -222,7 +238,7 @@ function assertInvoiceWithinDeliveries($conn, string $company_id, string $so_id)
     $excluded   = "'" . documentStatusCode('Rejected') . "', '" . documentStatusCode('Voided') . "'";
 
     $delivered = [];
-    $key_sql = documentLineKeySql('di');
+    $key_sql = documentLineKeySql($conn, $company_id, 'di');
     $result = mysqli_query($conn, "SELECT $key_sql AS k, MIN(di.product_name) AS name, SUM(di.quantity) AS qty
         FROM $schema.sales_delivery_item di
         JOIN $schema.sales_delivery d ON d.id = di.sales_delivery_id
@@ -234,7 +250,7 @@ function assertInvoiceWithinDeliveries($conn, string $company_id, string $so_id)
         $delivered[$row['k']] = ['name' => $row['name'], 'qty' => (string)$row['qty']];
     }
 
-    $key_sql = documentLineKeySql('ii');
+    $key_sql = documentLineKeySql($conn, $company_id, 'ii');
     $invoiced = [];
     $result = mysqli_query($conn, "SELECT $key_sql AS k, MIN(ii.product_name) AS name, SUM(ii.quantity) AS qty
         FROM $schema.sales_invoice_item ii
@@ -259,6 +275,95 @@ function assertInvoiceWithinDeliveries($conn, string $company_id, string $so_id)
 }
 
 /**
+ * R2-BE-77: qty retur penjualan yang sudah disetujui, per produk, untuk satu SO. Retur menunjuk faktur
+ * (sales_return.sales_invoice_id) dan faktur menunjuk SO, jadi SO didapat lewat faktur. Draft dan Rejected
+ * tidak dihitung. Nilai = {name, qty}. Kuncinya sama dengan documentChildTotals(..., 'product').
+ */
+function salesReturnedTotalsForOrder($conn, string $company_id, string $so_id): array {
+    $sid_sql  = mysqli_real_escape_string($conn, $so_id);
+    $cid_sql  = mysqli_real_escape_string($conn, $company_id);
+    $approved = documentStatusCode('Approved');
+    $key_sql  = documentLineKeySql($conn, $company_id, 'sri');
+
+    $totals = [];
+    $result = mysqli_query($conn, "SELECT $key_sql AS k, MIN(sri.product_name) AS name, SUM(sri.quantity) AS qty
+        FROM " . APP_SCHEMA . ".sales_return_item sri
+        JOIN " . APP_SCHEMA . ".sales_return sr ON sr.id = sri.sales_return_id
+        JOIN " . APP_SCHEMA . ".sales_invoice si ON si.id = sr.sales_invoice_id
+        JOIN " . APP_SCHEMA . ".sales_status rs ON rs.id = sr.status_id
+        WHERE si.sales_order_id = '$sid_sql' AND sr.company_id = '$cid_sql'
+          AND sr.deleted_at IS NULL AND sri.deleted_at IS NULL AND rs.status_code = '$approved'
+        GROUP BY $key_sql");
+    while ($result && ($row = mysqli_fetch_assoc($result))) {
+        $totals[$row['k']] = ['name' => $row['name'], 'qty' => (string)$row['qty']];
+    }
+    return $totals;
+}
+
+/**
+ * R2-BE-77: qty terkirim bersih dan qty difakturkan untuk setiap baris SO.
+ *   terkirim     = Surat Jalan Approved dikurangi retur Approved, per produk.
+ *   difakturkan  = faktur aktif (tidak Rejected/Voided), per produk.
+ * Surat Jalan dan faktur tidak menunjuk baris SO, jadi qty per produk dibagi ke baris SO berurutan
+ * ($lines sudah diurutkan created_at), sampai habis. Dengan begitu dua baris produk yang sama tidak
+ * menghitung qty yang sama dua kali.
+ * $lines: baris sales_order_item dengan kolom id, quantity, dan line_key (documentLineKeySql alias soi).
+ * Mengembalikan [item_id => ['delivered_quantity' => string, 'invoiced_quantity' => string]].
+ */
+function salesOrderLineQuantities($conn, string $company_id, string $so_id, array $lines): array {
+    $sid_sql  = mysqli_real_escape_string($conn, $so_id);
+    $cid_sql  = mysqli_real_escape_string($conn, $company_id);
+    $approved = documentStatusCode('Approved');
+    $excluded = "'" . documentStatusCode('Rejected') . "', '" . documentStatusCode('Voided') . "'";
+
+    $pool_delivered = [];
+    $key_sql = documentLineKeySql($conn, $company_id, 'di');
+    $result = mysqli_query($conn, "SELECT $key_sql AS k, SUM(di.quantity) AS qty
+        FROM " . APP_SCHEMA . ".sales_delivery_item di
+        JOIN " . APP_SCHEMA . ".sales_delivery d ON d.id = di.sales_delivery_id
+        JOIN " . APP_SCHEMA . ".sales_status ds ON ds.id = d.status_id
+        WHERE d.sales_order_id = '$sid_sql' AND d.company_id = '$cid_sql' AND d.deleted_at IS NULL
+          AND di.deleted_at IS NULL AND ds.status_code = '$approved'
+        GROUP BY $key_sql");
+    while ($result && ($row = mysqli_fetch_assoc($result))) {
+        $pool_delivered[$row['k']] = (string)$row['qty'];
+    }
+    foreach (salesReturnedTotalsForOrder($conn, $company_id, $so_id) as $k => $returned) {
+        $pool_delivered[$k] = bcsub($pool_delivered[$k] ?? '0', $returned['qty'], 4);
+    }
+
+    $pool_invoiced = [];
+    $key_sql = documentLineKeySql($conn, $company_id, 'ii');
+    $result = mysqli_query($conn, "SELECT $key_sql AS k, SUM(ii.quantity) AS qty
+        FROM " . APP_SCHEMA . ".sales_invoice_item ii
+        JOIN " . APP_SCHEMA . ".sales_invoice i ON i.id = ii.sales_invoice_id
+        LEFT JOIN " . APP_SCHEMA . ".sales_status st ON st.id = i.status_id
+        WHERE i.sales_order_id = '$sid_sql' AND i.company_id = '$cid_sql' AND i.deleted_at IS NULL
+          AND ii.deleted_at IS NULL AND COALESCE(st.status_code, '') NOT IN ($excluded)
+        GROUP BY $key_sql");
+    while ($result && ($row = mysqli_fetch_assoc($result))) {
+        $pool_invoiced[$row['k']] = (string)$row['qty'];
+    }
+
+    // Ambil dari sisa kolam per produk, paling banyak sebesar qty baris. Sisa yang negatif dianggap 0.
+    $take = function (string $pool, string $want): array {
+        $pool   = bccomp($pool, '0', 4) > 0 ? $pool : '0';
+        $amount = bccomp($pool, $want, 4) < 0 ? $pool : $want;
+        return [bcadd($amount, '0', 3), bcsub($pool, $amount, 4)]; // skala 3, sama dengan kolom qty
+    };
+
+    $out = [];
+    foreach ($lines as $line) {
+        $k    = (string)$line['line_key'];
+        $want = (string)$line['quantity'];
+        [$delivered, $pool_delivered[$k]] = $take($pool_delivered[$k] ?? '0', $want);
+        [$invoiced, $pool_invoiced[$k]]   = $take($pool_invoiced[$k] ?? '0', $want);
+        $out[(string)$line['id']] = ['delivered_quantity' => $delivered, 'invoiced_quantity' => $invoiced];
+    }
+    return $out;
+}
+
+/**
  * Three-way matching (PO - PR - PI). Qty yang difakturkan per produk (PI aktif, tidak Rejected/Voided)
  * tidak boleh melebihi qty yang sudah diterima (PR berstatus Approved, tidak dihapus) untuk PO yang sama.
  *   - Selisih lebih (difakturkan > diterima): ditolak 409.
@@ -273,26 +378,28 @@ function assertInvoiceWithinReceipts($conn, string $company_id, string $po_id): 
     $approved   = documentStatusCode('Approved');
     $excluded   = "'" . documentStatusCode('Rejected') . "', '" . documentStatusCode('Voided') . "'";
 
+    $key_sql = documentLineKeySql($conn, $company_id, 'ri');
     $received = [];
-    $result = mysqli_query($conn, "SELECT LOWER(TRIM(ri.product_name)) AS k, MIN(ri.product_name) AS name, SUM(ri.quantity) AS qty
+    $result = mysqli_query($conn, "SELECT $key_sql AS k, MIN(ri.product_name) AS name, SUM(ri.quantity) AS qty
         FROM $schema.purchase_receive_item ri
         JOIN $schema.purchase_receive r ON r.id = ri.purchase_receive_id
         JOIN $schema.purchase_status rs ON rs.id = r.status_id
         WHERE r.purchase_order_id = '$pid_sql' AND r.company_id = '$cid_sql' AND r.deleted_at IS NULL
           AND ri.deleted_at IS NULL AND rs.status_code = '$approved'
-        GROUP BY LOWER(TRIM(ri.product_name)) FOR SHARE");
+        GROUP BY $key_sql FOR SHARE");
     while ($result && ($row = mysqli_fetch_assoc($result))) {
         $received[$row['k']] = ['name' => $row['name'], 'qty' => (string)$row['qty']];
     }
 
+    $key_sql = documentLineKeySql($conn, $company_id, 'ii');
     $invoiced = [];
-    $result = mysqli_query($conn, "SELECT LOWER(TRIM(ii.product_name)) AS k, MIN(ii.product_name) AS name, SUM(ii.quantity) AS qty
+    $result = mysqli_query($conn, "SELECT $key_sql AS k, MIN(ii.product_name) AS name, SUM(ii.quantity) AS qty
         FROM $schema.purchase_invoice_item ii
         JOIN $schema.purchase_invoice i ON i.id = ii.purchase_invoice_id
         LEFT JOIN $schema.purchase_status st ON st.id = i.status_id
         WHERE i.purchase_order_id = '$pid_sql' AND i.company_id = '$cid_sql' AND i.deleted_at IS NULL
           AND ii.deleted_at IS NULL AND COALESCE(st.status_code, '') NOT IN ($excluded)
-        GROUP BY LOWER(TRIM(ii.product_name)) FOR SHARE");
+        GROUP BY $key_sql FOR SHARE");
     while ($result && ($row = mysqli_fetch_assoc($result))) {
         $invoiced[$row['k']] = ['name' => $row['name'], 'qty' => (string)$row['qty']];
     }

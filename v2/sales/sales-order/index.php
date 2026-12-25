@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../helpers/document_state.php';
+require_once __DIR__ . '/../../helpers/document_void.php'; // R2-BE-76: tutup SO
 require_once __DIR__ . '/../../helpers/document_number.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
@@ -10,6 +11,7 @@ require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
 require_once __DIR__ . '/../../helpers/ppn.php';
 require_once __DIR__ . '/../../helpers/document_item_input.php'; // BE-29, BE-65, BE-66: validasi item bersama
+require_once __DIR__ . '/../../helpers/warehouse_stock.php'; // R2-BE-17: resolveDocumentItemProduct() untuk ubah item
 require_once __DIR__ . '/../../helpers/finance_payment.php'; // BE-GAP-03: credit limit memakai outstanding AR
 require_once __DIR__ . '/../../helpers/permission.php';
 
@@ -173,6 +175,7 @@ function createSalesOrder($conn, $input, $username, $company_id) {
             throw new Exception(mysqli_error($conn));
         }
 
+        $po_ref_valid = [];
         foreach ($input['items'] as $item) {
             $item_id            = generateUUID();
             $product_name        = mysqli_real_escape_string($conn, $item['product_name']);
@@ -184,7 +187,12 @@ function createSalesOrder($conn, $input, $username, $company_id) {
             $unit_price          = $nums['unit_price'];
             $kurs                = $nums['kurs'];
             // BE-TRX-15: PO sumber item harus milik company ini.
-            if (isset($item['purchase_order_id']) && !isTenantRefValid($conn, 'purchase_order', $item['purchase_order_id'], $company_id)) {
+            // BE-79: satu PO bisa dipakai banyak item; validitasnya dicek sekali per PO, bukan per item.
+            $po_ref = isset($item['purchase_order_id']) ? (string)$item['purchase_order_id'] : null;
+            if ($po_ref !== null && !array_key_exists($po_ref, $po_ref_valid)) {
+                $po_ref_valid[$po_ref] = isTenantRefValid($conn, 'purchase_order', $po_ref, $company_id);
+            }
+            if ($po_ref !== null && !$po_ref_valid[$po_ref]) {
                 $conn->rollback();
                 jsonResponse(404, 'Purchase order not found');
                 return;
@@ -266,11 +274,24 @@ function getDetailSalesOrder($conn, $sales_order_id, $company_id) {
     $items_from   = APP_SCHEMA . ".sales_order_item soi
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = soi.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = soi.updated_by";
-    $items_result = mysqli_query($conn, "SELECT soi.*,
+    $line_key_sql = documentLineKeySql($conn, $company_id, 'soi');
+    $items_result = mysqli_query($conn, "SELECT soi.*, $line_key_sql AS line_key,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
             FROM $items_from WHERE soi.sales_order_id = '$sales_order_id' AND soi.deleted_at IS NULL ORDER BY soi.created_at ASC");
-    $sales_order['items'] = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
+    $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
+
+    // R2-BE-77: qty terkirim (bersih retur) dan qty difakturkan per baris, dari tiga agregasi per SO (bukan per item).
+    $line_qty = salesOrderLineQuantities($conn, $company_id, $sales_order_id, $items);
+    foreach ($items as &$item) {
+        $qty = $line_qty[(string)$item['id']] ?? ['delivered_quantity' => '0', 'invoiced_quantity' => '0'];
+        $item['delivered_quantity'] = $qty['delivered_quantity'];
+        $item['invoiced_quantity']  = $qty['invoiced_quantity'];
+        $item['remaining_quantity'] = bcsub((string)$item['quantity'], $qty['delivered_quantity'], 3);
+        unset($item['line_key']);
+    }
+    unset($item);
+    $sales_order['items'] = $items;
 
     jsonResponse(200, 'Sales order found', $sales_order);
 }
@@ -490,6 +511,34 @@ function reviseSalesOrder($conn, $sales_order_id, $input, $username, $company_id
     ], $sales_order_id, $company_id, $username, $notes);
 }
 
+// R2-BE-76: "Tutup SO". Dari Approved saja, dan ditolak bila masih ada surat jalan, faktur, atau SPPB yang belum final.
+// Setelah Closed, assertDocumentLinks() menolak dokumen turunan baru karena induknya tidak lagi Approved.
+function closeSalesOrder($conn, $sales_order_id, $input, $username, $company_id) {
+    $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+
+    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Approved'], 'Sales order', 'close',
+        function () use ($conn, $sales_order_id, $company_id, $username, $notes) {
+            $status_id = getSalesStatusIdByName($conn, 'Closed');
+            if (!$status_id) {
+                return ['code' => 500, 'message' => 'Sales status "Closed" is not configured'];
+            }
+
+            assertNoPendingChildren($conn, $company_id, $sales_order_id, ['sales_delivery', 'sales_invoice', 'sales_sppb'], 'Sales order');
+
+            $now = date('Y-m-d H:i:s');
+            dbExec($conn, "UPDATE " . APP_SCHEMA . ".sales_order SET status_id = ?, updated_by = ?, updated_at = ?
+                WHERE id = ? AND company_id = ?", [$status_id, $username, $now, $sales_order_id, $company_id]);
+
+            return [
+                'code'         => 200,
+                'message'      => 'Sales order closed successfully',
+                'after_commit' => function () use ($conn, $sales_order_id, $company_id, $username, $notes) {
+                    insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'closed', $username, $notes);
+                },
+            ];
+        }, $username);
+}
+
 function exportSalesOrder($conn, $sales_order_id, $company_id) {
     $sales_order_id = mysqli_real_escape_string($conn, $sales_order_id);
 
@@ -607,6 +656,15 @@ function exportSalesOrder($conn, $sales_order_id, $company_id) {
         $row++;
     }
 
+    // R2-BE-73: total dokumen memakai fungsi yang sama dengan API (calculateSalesOrderTotal), jadi angka yang
+    // disetujui pelanggan sama dengan yang tampil di sistem. Blok per baris dan per mata uang di atas hanya rincian.
+    $system_total = calculateSalesOrderTotal($conn, $sales_order_id, $ppn_percentage, $ppn_name);
+    $sheet->setCellValue("F$row", 'Total SO :');
+    $sheet->mergeCells("I$row:J$row");
+    setNumericCell($sheet, "I$row", $system_total, 2);
+    $sheet->getStyle("A$row:J$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
+    $row++;
+
     $sheet->setCellValue("A$row", 'DIKIRIM Tgl : ');
     $sheet->setCellValue("B$row", formatIndonesianDate($sales_order['send_date']));
     $row++;
@@ -711,6 +769,13 @@ try {
                     jsonResponse(403, 'You do not have permission to revise sales orders');
                 }
                 reviseSalesOrder($conn, $sales_order_id, $input, $username, $company_id);
+                break;
+            case 'close':
+                if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $app_role_id, 'sales.so.approve')) {
+                    jsonResponse(403, 'You do not have permission to close sales orders');
+                }
+                closeSalesOrder($conn, $sales_order_id, $input, $username, $company_id);
                 break;
             default:
                 jsonResponse(404, 'Route not found');

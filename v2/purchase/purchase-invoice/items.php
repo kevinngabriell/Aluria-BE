@@ -77,10 +77,15 @@ function getDetailPurchaseInvoiceItem($conn, $purchase_invoice_id, $purchase_inv
 function updatePurchaseInvoiceItem($conn, $purchase_invoice_id, $purchase_invoice_item_id, $input, $username, $company_id) {
     $updates = [];
 
-    if (isset($input['product_name'])) {
-        $val = trim(mysqli_real_escape_string($conn, $input['product_name']));
-        if ($val === '') { jsonResponse(400, 'product_name cannot be empty'); return; }
-        $updates[] = "product_name = '$val'";
+    // R2-BE-17: product_id dan nama ditulis bersama dari master. Produk dicari lewat product_id bila dikirim,
+    // bila tidak lewat nama. Tanpa keduanya, kolom produk tidak diubah.
+    if (isset($input['product_name']) || array_key_exists('product_id', $input)) {
+        $product = resolveDocumentItemProduct($conn, $company_id, $input['product_id'] ?? null, $input['product_name'] ?? null);
+        if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+        if ($product['product_name'] === '') { jsonResponse(400, 'product_name cannot be empty'); return; }
+        $updates[] = $product['product_id'] !== null
+            ? "product_id = '" . mysqli_real_escape_string($conn, $product['product_id']) . "', product_name = '" . mysqli_real_escape_string($conn, $product['product_name']) . "'"
+            : "product_id = NULL, product_name = '" . mysqli_real_escape_string($conn, $product['product_name']) . "'";
     }
 
     // BE-TRX-17: qty > 0; harga dan kemasan tidak negatif.

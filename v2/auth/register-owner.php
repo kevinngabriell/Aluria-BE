@@ -79,7 +79,8 @@ function registerOwner($conn, $input): void {
     }
     $phone_number = normalizeIndonesianPhone($phone_number);
 
-    $policy_error = validatePasswordPolicy($password, $first_name, $last_name, $email);
+    // The breach lookup waits for the rate limit below (R2-BE-43).
+    $policy_error = validatePasswordPolicy($password, $first_name, $last_name, $email, false);
     if ($policy_error !== null) {
         authResponse(400, $policy_error, 'REG_007');
         return;
@@ -96,6 +97,12 @@ function registerOwner($conn, $input): void {
     if ($ip_limited || $email_limited) {
         writeAuthLog($conn, 'register_failed', null, $email);
         authResponse(429, 'Too many registration attempts. Please try again later.', 'RATE_003');
+        return;
+    }
+
+    // Breach lookup (HIBP, outside service) runs only now, after the limit (R2-BE-43).
+    if (isBreachedPassword($password)) {
+        authResponse(400, PASSWORD_BREACHED_MESSAGE, 'REG_007');
         return;
     }
 

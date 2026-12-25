@@ -64,7 +64,9 @@ function getAllSalesProfits($conn, $company_id, $params) {
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
             CONCAT(au.first_name, ' ', au.last_name) AS approved_by
             FROM $from WHERE $where ORDER BY sp.created_at DESC" . sqlLimitClause($paging));
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $from WHERE $where");
+    // BE-79: COUNT hanya butuh join SO (untuk filter nomor SO). Join lain tidak mengubah jumlah baris.
+    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".sales_profit sp
+        LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = sp.sales_order_id WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
     if ($result && mysqli_num_rows($result) > 0) {
@@ -259,6 +261,7 @@ function updateSalesProfit($conn, $sales_profit_id, $input, $username, $company_
     // so a rejected profit can correct item-level fields (landed_cost, price, quantity)
     // before resubmitting.
     $items_provided = array_key_exists('items', $input);
+    $product_names  = []; // R2-BE-17: diisi bila items dikirim; dicapture closure di bawah
     if ($items_provided) {
         if (!is_array($input['items']) || count($input['items']) === 0) {
             jsonResponse(400, 'items must be a non-empty array');
@@ -291,7 +294,7 @@ function updateSalesProfit($conn, $sales_profit_id, $input, $username, $company_
     $now = date('Y-m-d H:i:s');
 
     withDocumentLock($conn, APP_SCHEMA . '.sales_profit', APP_SCHEMA . '.sales_status', $sales_profit_id, $company_id, ['Draft'], 'Sales profit', 'update',
-        function () use ($conn, $sales_profit_id, $company_id, $username, $updates, $items_provided, $input, $now) {
+        function () use ($conn, $sales_profit_id, $company_id, $username, $updates, $items_provided, $input, $now, $product_names) {
             $id_sql   = mysqli_real_escape_string($conn, $sales_profit_id);
             $cid_sql  = mysqli_real_escape_string($conn, $company_id);
             $user_sql = mysqli_real_escape_string($conn, $username);

@@ -42,7 +42,7 @@ function verifyEmail($conn, array $input): void {
     }
 
     $stmt = $conn->prepare(
-        "SELECT user_id, account_status, email_verified_at, signup_service_id, app_role_id, company_id, first_name, language
+        "SELECT user_id, account_status, email_verified_at, signup_service_id, app_role_id, company_id, first_name, language, phone_number
          FROM " . CORE_SCHEMA . ".app_user
          WHERE email = ? AND app_id = '" . APP_ID . "' LIMIT 1"
     );
@@ -110,7 +110,9 @@ function verifyEmail($conn, array $input): void {
             throw new OtpUnavailableException('email already verified by a parallel request');
         }
 
-        if ($package && $trial_days > 0) {
+        // R2-BE-50: nomor HP yang sudah pernah punya langganan tidak mendapat trial lagi. Owner tetap
+        // bisa membayar paket (jalur di bawah), hanya tanpa masa percobaan.
+        if ($package && $trial_days > 0 && phoneTrialAvailable($conn, (string)$user['phone_number'])) {
             activateTrialSubscription($conn, $user['company_id'], $package, $trial_days, $now);
             $trial_started = true;
         }

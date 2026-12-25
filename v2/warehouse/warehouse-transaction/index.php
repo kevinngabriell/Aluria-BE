@@ -90,9 +90,13 @@ function createWarehouseLotInTransaction($conn, $company_id, $username, $product
     $expired_at_sql = isset($new_lot['expired_at']) && trim((string)$new_lot['expired_at']) !== ''
         ? "'" . mysqli_real_escape_string($conn, sqlDate($new_lot['expired_at'], 'items.new_lot.expired_at')) . "'"
         : 'NULL';
+    // R2-FE-11: lokasi dan nomor LOT disimpan di lot, bukan hanya di catatan. Lokasi sudah divalidasi di createWarehouseTransaction.
+    $location_sql   = "'" . mysqli_real_escape_string($conn, trim((string)$new_lot['location_id'])) . "'";
+    $lot_number_raw = isset($new_lot['lot_number']) ? trim((string)$new_lot['lot_number']) : '';
+    $lot_number_sql = $lot_number_raw !== '' ? "'" . mysqli_real_escape_string($conn, $lot_number_raw) . "'" : 'NULL';
     $sql = "INSERT INTO " . APP_SCHEMA . ".warehouse_lot
-            (id, company_id, location_id, product_id, lot_date, expired_at, beginning_balance, end_balance, created_by, created_at)
-            VALUES ('$warehouse_lot_id', '$company_id', NULL, '$product_sql', '$lot_date_sql', $expired_at_sql, 0, 0, '$username', '$now')";
+            (id, company_id, location_id, product_id, lot_number, lot_date, expired_at, beginning_balance, end_balance, created_by, created_at)
+            VALUES ('$warehouse_lot_id', '$company_id', $location_sql, '$product_sql', $lot_number_sql, '$lot_date_sql', $expired_at_sql, 0, 0, '$username', '$now')";
     if (!mysqli_query($conn, $sql)) {
         throw new Exception('Failed to create warehouse lot: ' . mysqli_error($conn));
     }
@@ -136,6 +140,19 @@ function createWarehouseTransaction($conn, $input, $username, $company_id, $app_
             }
             if (!isTenantRefValid($conn, 'product', $item['product_id'], $company_id)) {
                 jsonResponse(404, 'Product not found');
+                return;
+            }
+            // R2-FE-11: lot tanpa lokasi tidak bisa dipakai Surat Jalan, jadi lokasi wajib saat stok masuk.
+            if (trim((string)($item['new_lot']['location_id'] ?? '')) === '') {
+                jsonResponse(400, 'items.new_lot.location_id is required');
+                return;
+            }
+            if (!isTenantRefValid($conn, 'warehouse_location', $item['new_lot']['location_id'], $company_id)) {
+                jsonResponse(404, 'Warehouse location not found');
+                return;
+            }
+            if (isset($item['new_lot']['lot_number']) && mb_strlen(trim((string)$item['new_lot']['lot_number'])) > 100) {
+                jsonResponse(400, 'items.new_lot.lot_number must be at most 100 characters');
                 return;
             }
         }

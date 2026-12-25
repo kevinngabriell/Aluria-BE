@@ -26,15 +26,20 @@ function reviseSalesSppbWithItems($conn, $sales_sppb_id, $input, $username, $com
         if (isset($seen[$item_id])) { jsonResponse(400, "items[$i].id is duplicated"); return; }
         $seen[$item_id] = true;
 
-        foreach (['product_name', 'uom_id', 'send_to_address', 'send_date'] as $field) {
+        foreach (['uom_id', 'send_to_address', 'send_date'] as $field) {
             if (trim((string)($item[$field] ?? '')) === '') { jsonResponse(400, "items[$i].$field is required"); return; }
         }
+        // R2-BE-17: product_id dan nama ditulis bersama dari master. Produk wajib ada, lewat product_id atau nama.
+        $product = resolveDocumentItemProduct($conn, $company_id, $item['product_id'] ?? null, $item['product_name'] ?? null);
+        if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+        if ($product['product_name'] === '') { jsonResponse(400, "items[$i].product_name is required"); return; }
         $send_date = sqlDate($item['send_date'], "items[$i].send_date");
         $description = isset($item['description']) && trim((string)$item['description']) !== '' ? trim((string)$item['description']) : null;
 
         $rows[] = [
             'id'              => $item_id,
-            'product_name'    => trim((string)$item['product_name']),
+            'product_id'      => $product['product_id'],
+            'product_name'    => $product['product_name'],
             'quantity'        => sqlPositiveDecimal((string)$item['quantity'], "items[$i].quantity"),
             'uom_id'          => trim((string)$item['uom_id']),
             'send_to_address' => trim((string)$item['send_to_address']),
@@ -53,7 +58,7 @@ function reviseSalesSppbWithItems($conn, $sales_sppb_id, $input, $username, $com
     withDocumentLock($conn, APP_SCHEMA . '.sales_sppb', $status_table, $sales_sppb_id, $company_id, ['Rejected'], 'Sales SPPB', 'revise',
         function () use ($conn, $sales_sppb_id, $company_id, $username, $rows, $notes, $now, $id_sql, $cid_sql, $user_sql, $status_table) {
             // BE-27: nilai lama header dan item sebelum revisi, dicatat per item di audit_log.changes.
-            $audit_args  = [APP_SCHEMA . '.sales_sppb', $sales_sppb_id, ['status_id'], APP_SCHEMA . '.sales_sppb_item', 'sales_sppb_id', ['product_name', 'quantity', 'uom_id', 'send_to_address', 'description']];
+            $audit_args  = [APP_SCHEMA . '.sales_sppb', $sales_sppb_id, ['status_id'], APP_SCHEMA . '.sales_sppb_item', 'sales_sppb_id', ['product_id', 'product_name', 'quantity', 'uom_id', 'send_to_address', 'description']];
             $audit_before = auditRevisionSnapshot($conn, ...$audit_args);
             $draft_id = getDocumentStatusId($conn, $status_table, 'Draft');
             if (!$draft_id) {
@@ -87,7 +92,8 @@ function reviseSalesSppbWithItems($conn, $sales_sppb_id, $input, $username, $com
                 }
                 $desc_sql = $row['description'] === null ? 'NULL' : "'" . mysqli_real_escape_string($conn, $row['description']) . "'";
                 if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_sppb_item
-                        SET product_name = '" . mysqli_real_escape_string($conn, $row['product_name']) . "',
+                        SET product_id = " . ($row['product_id'] !== null ? "'" . mysqli_real_escape_string($conn, $row['product_id']) . "'" : 'NULL') . ",
+                            product_name = '" . mysqli_real_escape_string($conn, $row['product_name']) . "',
                             quantity = {$row['quantity']},
                             uom_id = '" . mysqli_real_escape_string($conn, $row['uom_id']) . "',
                             send_to_address = '" . mysqli_real_escape_string($conn, $row['send_to_address']) . "',
