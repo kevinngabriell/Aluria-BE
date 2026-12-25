@@ -96,6 +96,8 @@ function withDocumentLock($conn, string $table, ?string $status_table, string $i
         txRollback($conn);
         jsonResponse($e->getCode() ?: 409, $e->getMessage());
         return;
+    } catch (InternalResponseSignal $e) {
+        throw $e; // BE-NTF-03: respons internal, bukan error
     } catch (Throwable $e) {
         // BE-TRX-28: samakan dengan modul create (safeErrorResponse). Detail hanya tampil di APP_ENV=development.
         txRollback($conn);

@@ -46,6 +46,7 @@ function getAllSalesStatuses($conn, $params) {
 
 function createSalesStatus($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'sales_status', $input);
     $required = ['status_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -90,6 +91,7 @@ function getDetailSalesStatus($conn, $sales_status_id) {
 
 function updateSalesStatus($conn, $sales_status_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'sales_status', $input);
     $sales_status_id = mysqli_real_escape_string($conn, $sales_status_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_status WHERE id = '$sales_status_id' AND deleted_at IS NULL LIMIT 1");

@@ -50,6 +50,7 @@ function getAllSalaryCategories($conn, $params) {
 
 function createSalaryCategory($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'salary_category', $input);
     $required = ['category_name', 'category_type'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -100,6 +101,7 @@ function getDetailSalaryCategory($conn, $salary_category_id) {
 
 function updateSalaryCategory($conn, $salary_category_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'salary_category', $input);
     $salary_category_id = mysqli_real_escape_string($conn, $salary_category_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".salary_category WHERE id = '$salary_category_id' AND deleted_at IS NULL LIMIT 1");

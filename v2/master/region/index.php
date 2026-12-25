@@ -46,6 +46,7 @@ function getAllRegions($conn, $params) {
 
 function createRegion($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'region', $input);
     $required = ['region_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -90,6 +91,7 @@ function getDetailRegion($conn, $region_id, $company_id) {
 
 function updateRegion($conn, $region_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'region', $input);
     $region_id = mysqli_real_escape_string($conn, $region_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".region WHERE id = '$region_id' AND deleted_at IS NULL LIMIT 1");

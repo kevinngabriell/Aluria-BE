@@ -4,14 +4,33 @@ require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../connection/db.php';
 require_once __DIR__ . '/../helpers/notification.php';
 
-// module → [display table, id column doesn't vary, endpoint URL segment]
-const APPROVAL_MODULE_ENDPOINTS = [
-    'sales_order'         => 'sales-order',
-    'purchase_order'      => 'purchase-order',
-    'purchase_invoice'    => 'purchase-invoice',
-    'purchase_receive'    => 'purchase-receive',
-    'finance_transaction' => 'finance-transaction',
-    'finance_payment'     => 'finance-payment',
+// BE-NTF-03: setiap modul yang bisa di-approve lewat link. 'perm' = key yang dicek di case approve/reject
+// router modul (null = router tidak mengecek, fungsi approve yang memutuskan). 'finance' = fungsi menerima app_role_id.
+const APPROVAL_DISPATCH = [
+    'sales_order' => [
+        'file' => 'sales/sales-order/index.php', 'perm' => 'sales.so.approve', 'finance' => false,
+        'approve' => 'approveSalesOrder', 'reject' => 'rejectSalesOrder',
+    ],
+    'purchase_order' => [
+        'file' => 'purchase/purchase-order/index.php', 'perm' => 'purchase_order.approve', 'finance' => false,
+        'approve' => 'approvePurchaseOrder', 'reject' => 'rejectPurchaseOrder',
+    ],
+    'purchase_invoice' => [
+        'file' => 'purchase/purchase-invoice/index.php', 'perm' => 'purchase_invoice.approve', 'finance' => false,
+        'approve' => 'approvePurchaseInvoice', 'reject' => 'rejectPurchaseInvoice',
+    ],
+    'purchase_receive' => [
+        'file' => 'purchase/purchase-receive/index.php', 'perm' => 'purchase_receive.approve', 'finance' => false,
+        'approve' => 'approvePurchaseReceive', 'reject' => 'rejectPurchaseReceive',
+    ],
+    'finance_transaction' => [
+        'file' => 'finance/finance-transaction/index.php', 'perm' => null, 'finance' => true,
+        'approve' => 'approveFinanceTransaction', 'reject' => 'rejectFinanceTransaction',
+    ],
+    'finance_payment' => [
+        'file' => 'finance/finance-payment/index.php', 'perm' => null, 'finance' => true,
+        'approve' => 'approveFinancePayment', 'reject' => 'rejectFinancePayment',
+    ],
 ];
 
 function getApprovalToken($conn, $token, $company_id, $username) {
@@ -152,17 +171,48 @@ function releaseApprovalToken($conn, $token): void {
             WHERE id = '$token_sql'");
 }
 
-// Approve/reject re-uses the exact same endpoint the normal UI calls
-// (Aluria-Notification-Module-Spec.md §4.4 point 6) via an internal HTTP
-// call carrying the caller's own bearer token — so audit trail/history stays
-// identical to approving through the form, with zero duplicated logic.
-// Catatan BE-NTF-03: panggilan HTTP ke diri sendiri masih ada, jadi satu worker FPM menunggu worker lain.
-// Itu dibiarkan dulu. Perbaikannya adalah memindahkan logika approve ke helper yang dipanggil langsung.
-function executeApproval($conn, $token, $sub_action, $input, $company_id, $username) {
+// BE-NTF-03: approve/reject dipanggil langsung di proses ini, tanpa HTTP ke diri sendiri (dulu curl ke
+// /api/v2/<modul>). Modul dimuat sebagai library (router-nya di-skip), lalu fungsi approve/reject-nya
+// dipanggil. Respons modul ditangkap sebagai InternalResponseSignal, jadi audit, notifikasi, dan kode
+// status tetap sama seperti jalur form.
+function runApprovalInternal(array $spec, string $sub_action, string $document_id, array $input, $conn,
+                             string $company_id, string $username, $app_role_id): array {
+    $GLOBALS['aluria_internal_call'] = true;
+    try {
+        require_once __DIR__ . '/../' . $spec['file'];
+
+        try {
+            if ($spec['perm'] !== null && !userHasPermission($conn, $app_role_id, $spec['perm'])) {
+                jsonResponse(403, "You do not have permission to $sub_action this record");
+            }
+            $fn = $spec[$sub_action];
+            if ($spec['finance']) {
+                $fn($conn, $document_id, $input, $username, $app_role_id, $company_id);
+            } else {
+                $fn($conn, $document_id, $input, $username, $company_id);
+            }
+        } catch (Exception $e) {
+            handleModuleException($e);
+        }
+
+        jsonResponse(500, 'Approval produced no response');
+    } catch (InternalResponseSignal $signal) {
+        // Setiap jalur error di modul sudah rollback sebelum membalas. Ini jaring pengaman supaya
+        // klaim token dan invalidasi di bawah tidak ikut berada di transaksi yang masih terbuka.
+        if ($signal->status >= 400) {
+            mysqli_rollback($conn);
+        }
+        return ['code' => $signal->status, 'message' => $signal->responseMessage, 'data' => $signal->payload];
+    } finally {
+        $GLOBALS['aluria_internal_call'] = false;
+    }
+}
+
+function executeApproval($conn, $token, $sub_action, $input, $company_id, $username, $app_role_id) {
     $token_row = getApprovalToken($conn, $token, $company_id, $username);
 
-    $endpoint_segment = APPROVAL_MODULE_ENDPOINTS[$token_row['source_module']] ?? null;
-    if (!$endpoint_segment) {
+    $spec = APPROVAL_DISPATCH[$token_row['source_module']] ?? null;
+    if (!$spec) {
         jsonResponse(500, 'Unsupported source_module on this token');
         return;
     }
@@ -172,30 +222,13 @@ function executeApproval($conn, $token, $sub_action, $input, $company_id, $usern
         return;
     }
 
-    $url = "http://127.0.0.1/api/v2/$endpoint_segment/{$token_row['source_document_id']}/$sub_action";
+    // approval_otp ikut diteruskan supaya MFA step-up (helpers/approval_step_up.php) bisa diselesaikan dari link.
+    $result = runApprovalInternal($spec, $sub_action, $token_row['source_document_id'], [
+        'notes'        => $input['notes'] ?? $input['reason'] ?? null,
+        'approval_otp' => $input['approval_otp'] ?? null,
+    ], $conn, $company_id, $username, $app_role_id);
 
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST  => 'PATCH',
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_HTTPHEADER     => [
-            'Content-Type: application/json',
-            'Authorization: ' . ($_SERVER['HTTP_AUTHORIZATION'] ?? ''),
-        ],
-        // approval_otp is forwarded so the MFA step-up (helpers/approval_step_up.php) can be completed from the link.
-        CURLOPT_POSTFIELDS => json_encode([
-            'notes'        => $input['notes'] ?? $input['reason'] ?? null,
-            'approval_otp' => $input['approval_otp'] ?? null,
-        ]),
-        CURLOPT_TIMEOUT    => 15,
-    ]);
-    $response  = curl_exec($ch);
-    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    $decoded = json_decode($response, true);
-
-    if ($http_code >= 200 && $http_code < 300) {
+    if ($result['code'] >= 200 && $result['code'] < 300) {
         // Token sudah terklaim di atas. Token lain untuk dokumen yang sama ikut ditutup.
         invalidateApprovalTokens($conn, $token_row['source_module'], $token_row['source_document_id'], $token);
     } else {
@@ -203,7 +236,7 @@ function executeApproval($conn, $token, $sub_action, $input, $company_id, $usern
         releaseApprovalToken($conn, $token);
     }
 
-    jsonResponse($http_code ?: 500, $decoded['status_message'] ?? 'Failed to reach approval endpoint', $decoded['data'] ?? []);
+    jsonResponse($result['code'] ?: 500, $result['message'], $result['data'] ?? []);
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -212,6 +245,7 @@ $authUser   = requireAuth();
 $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
 $username   = currentActorId($authUser);
+$app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
@@ -238,7 +272,7 @@ try {
     } elseif (in_array($sub_action, ['approve', 'reject'], true)) {
         if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
         $input = json_decode(file_get_contents('php://input'), true) ?? [];
-        executeApproval($conn, $token, $sub_action, $input, $company_id, $username);
+        executeApproval($conn, $token, $sub_action, $input, $company_id, $username, $app_role_id);
 
     } else {
         jsonResponse(404, 'Route not found');

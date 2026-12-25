@@ -46,6 +46,7 @@ function getAllPaymentMethods($conn, $params) {
 
 function createPaymentMethod($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'payment_method', $input);
     $required = ['method_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -90,6 +91,7 @@ function getDetailPaymentMethod($conn, $payment_method_id) {
 
 function updatePaymentMethod($conn, $payment_method_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'payment_method', $input);
     $payment_method_id = mysqli_real_escape_string($conn, $payment_method_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".payment_method WHERE id = '$payment_method_id' AND deleted_at IS NULL LIMIT 1");

@@ -219,7 +219,7 @@ function computeTopPartners($conn, $company_id) {
         GROUP BY c.id, c.customer_name ORDER BY total DESC LIMIT 5"), MYSQLI_ASSOC);
 
     $suppliers = mysqli_fetch_all(mysqli_query($conn, "SELECT s.id AS supplier_id, s.supplier_name,
-            SUM(pii.quantity * pii.unit_price) AS total
+            SUM(pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . ") AS total
         FROM " . APP_SCHEMA . ".purchase_invoice pi
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         JOIN " . APP_SCHEMA . ".supplier s ON s.id = pi.supplier_id
@@ -455,14 +455,18 @@ function buildTaxDue($conn, $company_id) {
 // ── Admin Purchase ───────────────────────────────────────────────────────────
 
 function buildOpenPos($conn, $company_id) {
+    // BE-RPT-04: PO tidak punya kurs (hanya currency_id), jadi total ditampilkan dalam mata uangnya
+    // sendiri (currency_code) dan tidak dijumlahkan lintas PO.
     $result = mysqli_query($conn, "SELECT po.id, po.po_display_number, po.po_date, s.supplier_name,
+            cur.currency_code,
             SUM(poi.quantity * poi.unit_price) AS total
         FROM " . APP_SCHEMA . ".purchase_order po
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id
+        LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
         JOIN " . APP_SCHEMA . ".purchase_order_item poi ON poi.purchase_order_id = po.id AND poi.deleted_at IS NULL
         WHERE po.company_id = '$company_id' AND po.deleted_at IS NULL
           AND po.approved_by IS NOT NULL AND " . poStatusNotSql($conn, 'po.status_id', 'Invoiced') . "
-        GROUP BY po.id, po.po_display_number, po.po_date, s.supplier_name
+        GROUP BY po.id, po.po_display_number, po.po_date, s.supplier_name, cur.currency_code
         ORDER BY total DESC LIMIT 5");
 
     $rows = mysqli_fetch_all($result, MYSQLI_ASSOC);

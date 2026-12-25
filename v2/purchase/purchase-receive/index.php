@@ -724,6 +724,12 @@ function exportPurchaseReceive($conn, $purchase_receive_id, $company_id) {
     streamDocx($document, 'PurchaseReceive-' . sanitizeFilename($purchase_receive['po_display_number']) . '-' . date('Ymd', strtotime($purchase_receive['receiving_date'])) . '.docx');
 }
 
+// BE-NTF-03: notification/approvals.php memuat file ini hanya untuk fungsi approve/reject.
+// Router di bawah tidak boleh jalan dalam mode itu.
+if (aluriaInternalCallActive()) {
+    return;
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser   = requireAuth();

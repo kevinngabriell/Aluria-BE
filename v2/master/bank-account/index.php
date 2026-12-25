@@ -59,6 +59,7 @@ function getAllBankAccounts($conn, $company_id, $params) {
 
 function createBankAccount($conn, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'bank_account', $input);
     $required = ['bank_number', 'bank_name', 'currency_id'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -151,6 +152,7 @@ function getDetailBankAccount($conn, $bank_account_id, $company_id) {
 
 function updateBankAccount($conn, $bank_account_id, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'bank_account', $input);
     $raw_bank_account_id = (string)$bank_account_id; // parameter query memakai nilai mentah, bukan hasil escape
     $bank_account_id = mysqli_real_escape_string($conn, $bank_account_id);
 

@@ -36,6 +36,7 @@ function getAllDocumentSignatures($conn, $company_id) {
 
 function updateDocumentSignature($conn, $document_type, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'document_signature', $input);
     if (!in_array($document_type, DOCUMENT_SIGNATURE_TYPES, true)) {
         jsonResponse(404, 'Unknown document type');
         return;

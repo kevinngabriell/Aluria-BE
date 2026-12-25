@@ -99,6 +99,7 @@ function getDetailSalesTarget($conn, $sales_target_id, $company_id) {
 
 function updateSalesTarget($conn, $sales_target_id, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'sales_target', $input);
     $sales_target_id = mysqli_real_escape_string($conn, $sales_target_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_target WHERE id = '$sales_target_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");

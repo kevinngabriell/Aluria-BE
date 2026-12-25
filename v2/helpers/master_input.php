@@ -47,3 +47,29 @@ function masterInt($value, string $field, int $min = 0, int $max = 2147483647): 
     }
     return $int;
 }
+
+/**
+ * BE-MST-05: field teks tidak boleh melebihi panjang kolomnya. Tanpa cek ini MySQL bisa memotong
+ * nilai diam-diam (mode non-strict) atau gagal dengan 500 (strict). Panjang dibaca dari
+ * information_schema (dalam karakter) dan di-cache per request. Hanya field yang ada sebagai kolom
+ * dan bertipe teks yang dicek. Tabel adalah nama konstan dari modul, bukan input user.
+ */
+function masterTextLimits($conn, string $table, array $input): void {
+    static $limits = [];
+    if (!isset($limits[$table])) {
+        $rows = dbAll($conn, "SELECT COLUMN_NAME AS column_name, CHARACTER_MAXIMUM_LENGTH AS max_length
+            FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CHARACTER_MAXIMUM_LENGTH IS NOT NULL", [APP_SCHEMA, $table]);
+        $limits[$table] = [];
+        foreach ($rows as $row) {
+            $limits[$table][$row['column_name']] = (int)$row['max_length'];
+        }
+    }
+    foreach ($input as $field => $value) {
+        if (!is_string($value) || !isset($limits[$table][$field])) continue;
+        $max = $limits[$table][$field];
+        if (mb_strlen($value, 'UTF-8') > $max) {
+            jsonResponse(422, "$field must be at most $max characters");
+        }
+    }
+}

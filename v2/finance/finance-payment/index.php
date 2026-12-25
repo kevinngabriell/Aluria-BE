@@ -320,19 +320,21 @@ function invalidFinancePaymentNumber(array $input, array $fields): ?string {
 //  - paid harus > 0 dan payment_date wajib, supaya pembayaran selalu bisa diposting.
 //  - paid + diskon tidak boleh melewati sisa tagihan. Dicek dalam transaksi dengan kunci baris baseline.
 //  - Diskon hanya diterima kalau akun default diskon pelunasan sudah diatur.
-function createFinancePayment($conn, $input, $username, $company_id) {
+// Validasi dan susun INSERT satu pembayaran. Semua pelanggaran aturan dilempar sebagai
+// FinanceRuleException (kode = HTTP status), supaya endpoint tunggal dan batch memakai jalur yang sama.
+// Tidak menulis apa pun ke DB. Pemanggil yang memegang txBegin() wajib memanggil
+// assertFinancePaymentWithinDue() sebelum menjalankan $row['sql'].
+function prepareFinancePaymentInsert($conn, array $input, string $username, string $company_id): array {
     $required = ['invoice_number', 'paid_amount', 'payment_date'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
-            jsonResponse(400, "$field is required");
-            return;
+            throw new FinanceRuleException("$field is required", 400);
         }
     }
 
     $bad_number = invalidFinancePaymentNumber($input, ['paid_amount', 'due_amount', 'exchange_rate', 'cheque_amount', 'discount_amount']);
     if ($bad_number !== null) {
-        jsonResponse(400, "$bad_number must be a non-negative number");
-        return;
+        throw new FinanceRuleException("$bad_number must be a non-negative number", 400);
     }
 
     $invoice_number      = trim(mysqli_real_escape_string($conn, $input['invoice_number']));
@@ -342,8 +344,7 @@ function createFinancePayment($conn, $input, $username, $company_id) {
     $has_customer_input  = isset($input['customer_id']) && trim($input['customer_id']) !== '';
 
     if (bccomp($paid_amount, '0', 2) <= 0) {
-        jsonResponse(400, 'paid_amount must be greater than 0');
-        return;
+        throw new FinanceRuleException('paid_amount must be greater than 0', 400);
     }
 
     if ($is_supplier_payment) {
@@ -353,22 +354,18 @@ function createFinancePayment($conn, $input, $username, $company_id) {
                 LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = pi.status_id
                 WHERE pi.invoice_display_number = '$invoice_number' AND pi.supplier_id = '$invoice_supplier_sql' AND pi.company_id = '$company_id' AND pi.deleted_at IS NULL LIMIT 1");
         if (!$invoice_check || mysqli_num_rows($invoice_check) === 0) {
-            jsonResponse(404, 'Purchase invoice not found');
-            return;
+            throw new FinanceRuleException('Purchase invoice not found', 404);
         }
         $purchase_invoice = mysqli_fetch_assoc($invoice_check);
         if ($purchase_invoice['status_name'] !== 'Approved') {
-            jsonResponse(400, 'Purchase invoice must be approved before a payment can be recorded');
-            return;
+            throw new FinanceRuleException('Purchase invoice must be approved before a payment can be recorded', 400);
         }
         if ($has_customer_input) {
-            jsonResponse(400, 'customer_id must be empty for a supplier payment');
-            return;
+            throw new FinanceRuleException('customer_id must be empty for a supplier payment', 400);
         }
         $supplier_id = trim($input['supplier_id']);
         if ($purchase_invoice['supplier_id'] === null || $supplier_id !== $purchase_invoice['supplier_id']) {
-            jsonResponse(400, 'supplier_id does not match the supplier of this invoice');
-            return;
+            throw new FinanceRuleException('supplier_id does not match the supplier of this invoice', 400);
         }
         $customer_id = null;
     } else {
@@ -376,18 +373,15 @@ function createFinancePayment($conn, $input, $username, $company_id) {
                 LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id
                 WHERE si.invoice_display_number = '$invoice_number' AND si.company_id = '$company_id' AND si.deleted_at IS NULL LIMIT 1");
         if (!$invoice_check || mysqli_num_rows($invoice_check) === 0) {
-            jsonResponse(404, 'Sales invoice not found');
-            return;
+            throw new FinanceRuleException('Sales invoice not found', 404);
         }
         $sales_invoice = mysqli_fetch_assoc($invoice_check);
         if ($sales_invoice['status_name'] !== 'Approved') {
-            jsonResponse(400, 'Sales invoice must be approved before a payment can be recorded');
-            return;
+            throw new FinanceRuleException('Sales invoice must be approved before a payment can be recorded', 400);
         }
         $customer_id = $has_customer_input ? trim($input['customer_id']) : $sales_invoice['customer_id'];
         if ($sales_invoice['customer_id'] === null || $customer_id !== $sales_invoice['customer_id']) {
-            jsonResponse(400, 'customer_id does not match the customer of this invoice');
-            return;
+            throw new FinanceRuleException('customer_id does not match the customer of this invoice', 400);
         }
         $supplier_id = null;
     }
@@ -396,13 +390,11 @@ function createFinancePayment($conn, $input, $username, $company_id) {
     $party_id    = $is_supplier_payment ? $supplier_id : $customer_id;
     $party_check = dbOne($conn, "SELECT 1 FROM " . APP_SCHEMA . ".$party_table WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$party_id, $company_id]);
     if (!$party_check) {
-        jsonResponse(404, ucfirst($party_table) . ' not found');
-        return;
+        throw new FinanceRuleException(ucfirst($party_table) . ' not found', 404);
     }
 
     if (bccomp($discount_amount, '0', 2) > 0 && !getFinancePaymentDiscountAccount($conn, $company_id)) {
-        jsonResponse(400, 'Diskon pelunasan memerlukan akun default "Diskon pelunasan" (tipe expense). Atur akun tersebut terlebih dahulu.');
-        return;
+        throw new FinanceRuleException('Diskon pelunasan memerlukan akun default "Diskon pelunasan" (tipe expense). Atur akun tersebut terlebih dahulu.', 400);
     }
 
     $customer_id_sql       = $customer_id !== null ? "'" . mysqli_real_escape_string($conn, $customer_id) . "'" : 'NULL';
@@ -413,16 +405,14 @@ function createFinancePayment($conn, $input, $username, $company_id) {
     $bank_account_id_sql    = isset($input['bank_account_id']) && trim($input['bank_account_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['bank_account_id']) . "'" : 'NULL';
     // BE-TRX-15: rekening bank harus milik company ini.
     if (!isTenantRefValid($conn, 'bank_account', $input['bank_account_id'] ?? null, $company_id)) {
-        jsonResponse(404, 'Bank account not found');
-        return;
+        throw new FinanceRuleException('Bank account not found', 404);
     }
     // BE-MST-02: rekening yang diarsipkan (is_active = 0) tidak dipakai untuk pelunasan baru.
     if (isset($input['bank_account_id']) && trim((string)$input['bank_account_id']) !== '') {
         $active_check = mysqli_query($conn, "SELECT is_active FROM " . APP_SCHEMA . ".bank_account WHERE id = '" . mysqli_real_escape_string($conn, $input['bank_account_id']) . "' AND company_id = '$company_id' LIMIT 1");
         $active_row = $active_check ? mysqli_fetch_assoc($active_check) : null;
         if ($active_row && (int)$active_row['is_active'] !== 1) {
-            jsonResponse(409, 'Rekening bank nonaktif (diarsipkan) tidak bisa dipakai untuk pelunasan');
-            return;
+            throw new FinanceRuleException('Rekening bank nonaktif (diarsipkan) tidak bisa dipakai untuk pelunasan', 409);
         }
     }
     $exchange_rate_sql     = isset($input['exchange_rate']) && $input['exchange_rate'] !== '' ? sqlDecimal($input['exchange_rate'], 'exchange_rate') : 'NULL';
@@ -443,10 +433,44 @@ function createFinancePayment($conn, $input, $username, $company_id) {
                     $payment_date_sql, $form_number_sql, $bank_account_id_sql, $exchange_rate_sql, $cheque_number_sql, $cheque_date_sql,
                     $cheque_amount_sql, $memo_sql, $recipient_sql, $discount_amount, '$username', '$now')";
 
+    return [
+        'id'             => $finance_payment_id,
+        'sql'            => $sql,
+        'invoice_number' => $invoice_number,
+        'party_column'   => $is_supplier_payment ? 'supplier_id' : 'customer_id',
+        'party_id'       => $party_id,
+        'amount'         => bcadd($paid_amount, $discount_amount, 2), // paid + diskon
+    ];
+}
+
+// Efek samping setelah pembayaran tersimpan dan transaksi sudah commit: audit log dan notifikasi approval.
+function afterFinancePaymentCreated($conn, string $company_id, array $row, string $username): void {
+    insertAuditLog($conn, $company_id, 'finance_payment', $row['id'], 'created', $username);
+
+    notify($conn, [
+        'company_id'         => $company_id,
+        'type'               => 'approval_pending',
+        'source_module'      => 'finance_payment',
+        'source_document_id' => $row['id'],
+        'title'              => 'Finance Payment Menunggu Approval',
+        'body'               => "Dokumen Finance Payment *{$row['invoice_number']}* membutuhkan persetujuan Bapak/Ibu (memerlukan 2 tahap persetujuan). Silakan klik link di bawah untuk meninjau dan menyetujui:",
+        'created_by'         => $username,
+        'recipients'         => resolveApprovalRecipients($conn, $company_id, 'finance_payment'),
+    ]);
+}
+
+function createFinancePayment($conn, $input, $username, $company_id) {
+    try {
+        $row = prepareFinancePaymentInsert($conn, $input, $username, $company_id);
+    } catch (FinanceRuleException $e) {
+        jsonResponse($e->getCode(), $e->getMessage());
+        return;
+    }
+
     txBegin($conn);
     try {
-        assertFinancePaymentWithinDue($conn, $company_id, $is_supplier_payment ? 'supplier_id' : 'customer_id', $party_id, $invoice_number, bcadd($paid_amount, $discount_amount, 2), null);
-        if (!mysqli_query($conn, $sql)) {
+        assertFinancePaymentWithinDue($conn, $company_id, $row['party_column'], $row['party_id'], $row['invoice_number'], $row['amount'], null);
+        if (!mysqli_query($conn, $row['sql'])) {
             throw new Exception(mysqli_error($conn));
         }
         txCommit($conn);
@@ -461,20 +485,63 @@ function createFinancePayment($conn, $input, $username, $company_id) {
         return;
     }
 
-    insertAuditLog($conn, $company_id, 'finance_payment', $finance_payment_id, 'created', $username);
+    afterFinancePaymentCreated($conn, $company_id, $row, $username);
+    jsonResponse(201, 'Finance payment created successfully', ['finance_payment_id' => $row['id']]);
+}
 
-    notify($conn, [
-        'company_id'         => $company_id,
-        'type'               => 'approval_pending',
-        'source_module'      => 'finance_payment',
-        'source_document_id' => $finance_payment_id,
-        'title'              => 'Finance Payment Menunggu Approval',
-        'body'               => "Dokumen Finance Payment *$invoice_number* membutuhkan persetujuan Bapak/Ibu (memerlukan 2 tahap persetujuan). Silakan klik link di bawah untuk meninjau dan menyetujui:",
-        'created_by'         => $username,
-        'recipients'         => resolveApprovalRecipients($conn, $company_id, 'finance_payment'),
+// POST /finance-payment/batch — beberapa pembayaran dalam SATU transaksi DB (all-or-nothing).
+// Dipakai halaman penerimaan/pembayaran multi-invoice (FE-PAGE-01): kalau satu item gagal,
+// tidak ada satu pun yang tersimpan, sehingga user tidak perlu menebak mana yang sudah masuk.
+// Setiap item divalidasi dengan aturan yang sama dengan endpoint tunggal, termasuk pengecekan
+// sisa tagihan. Pengecekan itu dihitung dari baris yang sudah di-INSERT dalam transaksi yang sama,
+// sehingga dua item untuk invoice yang sama tidak bisa sama-sama lolos.
+const FINANCE_PAYMENT_BATCH_MAX = 50;
+
+function createFinancePaymentBatch($conn, $input, $username, $company_id) {
+    $items = $input['items'] ?? null;
+    if (!is_array($items) || count($items) === 0) {
+        jsonResponse(400, 'items must be a non-empty array');
+        return;
+    }
+    if (count($items) > FINANCE_PAYMENT_BATCH_MAX) {
+        jsonResponse(400, 'items may contain at most ' . FINANCE_PAYMENT_BATCH_MAX . ' payments');
+        return;
+    }
+
+    $rows  = [];
+    $index = 0;
+    txBegin($conn);
+    try {
+        foreach ($items as $index => $item) {
+            if (!is_array($item)) {
+                throw new FinanceRuleException('each item must be an object', 400);
+            }
+            $row = prepareFinancePaymentInsert($conn, $item, $username, $company_id);
+            assertFinancePaymentWithinDue($conn, $company_id, $row['party_column'], $row['party_id'], $row['invoice_number'], $row['amount'], null);
+            if (!mysqli_query($conn, $row['sql'])) {
+                throw new Exception(mysqli_error($conn));
+            }
+            $rows[] = $row;
+        }
+        txCommit($conn);
+    } catch (FinanceRuleException $e) {
+        txRollback($conn);
+        jsonResponse($e->getCode(), "items[$index]: " . $e->getMessage());
+        return;
+    } catch (Throwable $e) {
+        txRollback($conn);
+        error_log('Finance payment batch create failed: ' . $e->getMessage());
+        jsonResponse(500, 'Failed to create finance payments', safeErrorResponse($e));
+        return;
+    }
+
+    foreach ($rows as $row) {
+        afterFinancePaymentCreated($conn, $company_id, $row, $username);
+    }
+    jsonResponse(201, 'Finance payments created successfully', [
+        'finance_payment_ids' => array_column($rows, 'id'),
+        'count'               => count($rows),
     ]);
-
-    jsonResponse(201, 'Finance payment created successfully', ['finance_payment_id' => $finance_payment_id]);
 }
 
 function getDetailFinancePayment($conn, $finance_payment_id, $company_id) {
@@ -952,6 +1019,12 @@ function rejectFinancePayment($conn, $finance_payment_id, $input, $username, $ap
     jsonResponse(200, 'Finance payment rejected successfully');
 }
 
+// BE-NTF-03: notification/approvals.php memuat file ini hanya untuk fungsi approve/reject.
+// Router di bawah tidak boleh jalan dalam mode itu.
+if (aluriaInternalCallActive()) {
+    return;
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
@@ -981,6 +1054,11 @@ try {
     } elseif ($finance_payment_id === 'export') {
         if ($method !== 'GET') { methodNotAllowed(['GET']); }
         exportFinancePayments($conn, $company_id, $_GET);
+
+    } elseif ($finance_payment_id === 'batch') {
+        if ($method !== 'POST') { methodNotAllowed(['POST']); }
+        $input = json_decode(file_get_contents('php://input'), true) ?? [];
+        createFinancePaymentBatch($conn, $input, $username, $company_id);
 
     } elseif ($finance_payment_id && $sub_action !== '') {
         $input = in_array($method, ['POST', 'PUT', 'PATCH'])

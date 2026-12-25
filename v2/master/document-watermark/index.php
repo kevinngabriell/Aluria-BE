@@ -49,6 +49,7 @@ function getAllDocumentWatermarks($conn, $company_id, $params) {
 
 function createDocumentWatermark($conn, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'document_watermark', $input);
     if (!isset($input['watermark_name']) || trim((string)$input['watermark_name']) === '') {
         jsonResponse(400, 'watermark_name is required');
         return;
@@ -128,6 +129,7 @@ function getDetailDocumentWatermark($conn, $document_watermark_id, $company_id) 
 
 function updateDocumentWatermark($conn, $document_watermark_id, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'document_watermark', $input);
     $document_watermark_id = mysqli_real_escape_string($conn, $document_watermark_id);
 
     $updates         = [];

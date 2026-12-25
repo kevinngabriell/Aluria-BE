@@ -703,6 +703,12 @@ function exportSalesInvoice($conn, $sales_invoice_id, $company_id) {
     streamXlsx($spreadsheet, 'sales_invoice_' . sanitizeFilename($sales_invoice['invoice_display_number']) . '.xlsx');
 }
 
+// BE-NTF-03: notification/approvals.php memuat file ini hanya untuk fungsi approve/reject.
+// Router di bawah tidak boleh jalan dalam mode itu.
+if (aluriaInternalCallActive()) {
+    return;
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser   = requireAuth();

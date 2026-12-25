@@ -46,6 +46,7 @@ function getAllPaymentTerms($conn, $params) {
 
 function createPaymentTerm($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'payment_term', $input);
     $required = ['term_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -94,6 +95,7 @@ function getDetailPaymentTerm($conn, $payment_term_id) {
 
 function updatePaymentTerm($conn, $payment_term_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'payment_term', $input);
     $payment_term_id = mysqli_real_escape_string($conn, $payment_term_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".payment_term WHERE id = '$payment_term_id' AND deleted_at IS NULL LIMIT 1");

@@ -49,6 +49,7 @@ function getAllWarehouseLocations($conn, $company_id, $params) {
 
 function createWarehouseLocation($conn, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'warehouse_location', $input);
     $required = ['location_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -99,6 +100,7 @@ function getDetailWarehouseLocation($conn, $warehouse_location_id, $company_id) 
 
 function updateWarehouseLocation($conn, $warehouse_location_id, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'warehouse_location', $input);
     $warehouse_location_id = mysqli_real_escape_string($conn, $warehouse_location_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".warehouse_location WHERE id = '$warehouse_location_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");

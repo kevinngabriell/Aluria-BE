@@ -49,6 +49,7 @@ function getAllPurchaseTypes($conn, $params) {
 
 function createPurchaseType($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'purchase_type', $input);
     $required = ['type_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -113,6 +114,7 @@ function getDetailPurchaseType($conn, $purchase_type_id) {
 
 function updatePurchaseType($conn, $purchase_type_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'purchase_type', $input);
     $purchase_type_id = mysqli_real_escape_string($conn, $purchase_type_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_type WHERE id = '$purchase_type_id' AND deleted_at IS NULL LIMIT 1");

@@ -47,6 +47,7 @@ function getAllCurrencies($conn, $params) {
 
 function createCurrency($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'currency', $input);
     $required = ['currency_code', 'currency_symbol'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -96,6 +97,7 @@ function getDetailCurrency($conn, $currency_id) {
 
 function updateCurrency($conn, $currency_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'currency', $input);
     $currency_id = mysqli_real_escape_string($conn, $currency_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".currency WHERE id = '$currency_id' AND deleted_at IS NULL LIMIT 1");

@@ -47,6 +47,7 @@ function getAllUnitOfMeasures($conn, $params) {
 
 function createUnitOfMeasure($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'unit_of_measure', $input);
     $required = ['uom_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -96,6 +97,7 @@ function getDetailUnitOfMeasure($conn, $unit_of_measure_id) {
 
 function updateUnitOfMeasure($conn, $unit_of_measure_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'unit_of_measure', $input);
     $unit_of_measure_id = mysqli_real_escape_string($conn, $unit_of_measure_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".unit_of_measure WHERE id = '$unit_of_measure_id' AND deleted_at IS NULL LIMIT 1");

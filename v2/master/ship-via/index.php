@@ -46,6 +46,7 @@ function getAllShipVias($conn, $params) {
 
 function createShipVia($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'ship_via', $input);
     $required = ['ship_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -90,6 +91,7 @@ function getDetailShipVia($conn, $ship_via_id) {
 
 function updateShipVia($conn, $ship_via_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'ship_via', $input);
     $ship_via_id = mysqli_real_escape_string($conn, $ship_via_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".ship_via WHERE id = '$ship_via_id' AND deleted_at IS NULL LIMIT 1");

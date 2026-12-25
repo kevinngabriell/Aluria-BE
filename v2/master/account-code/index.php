@@ -118,6 +118,7 @@ class AccountCodeRuleException extends Exception {
 
 function createAccountCode($conn, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'account_code', $input);
     $required = ['account_code', 'account_code_name', 'account_type'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -225,6 +226,7 @@ function getDetailAccountCode($conn, $account_code_id, $company_id) {
 
 function updateAccountCode($conn, $account_code_id, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'account_code', $input);
     $raw_account_code_id = (string)$account_code_id; // readAuditFields memakai prepared statement
     $account_code_id = mysqli_real_escape_string($conn, $account_code_id);
 

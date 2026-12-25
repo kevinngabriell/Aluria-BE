@@ -78,7 +78,7 @@ function buildOverviewMonthly($conn, $company_id, $monthly_from, $monthly_to) {
     }
 
     $purchase_result = mysqli_query($conn, "SELECT DATE_FORMAT(pi.invoice_date, '%Y-%m') AS ym,
-            SUM(pii.quantity * pii.unit_price) AS total
+            SUM(pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . ") AS total
         FROM " . APP_SCHEMA . ".purchase_invoice pi
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL

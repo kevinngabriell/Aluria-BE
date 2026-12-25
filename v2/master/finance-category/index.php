@@ -46,6 +46,7 @@ function getAllFinanceCategories($conn, $params) {
 
 function createFinanceCategory($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'finance_category', $input);
     $required = ['category_name', 'category_type'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -96,6 +97,7 @@ function getDetailFinanceCategory($conn, $finance_category_id) {
 
 function updateFinanceCategory($conn, $finance_category_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'finance_category', $input);
     $finance_category_id = mysqli_real_escape_string($conn, $finance_category_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".finance_category WHERE id = '$finance_category_id' AND deleted_at IS NULL LIMIT 1");

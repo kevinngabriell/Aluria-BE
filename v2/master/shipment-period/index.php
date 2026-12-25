@@ -46,6 +46,7 @@ function getAllShipmentPeriods($conn, $params) {
 
 function createShipmentPeriod($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'shipment_period', $input);
     $required = ['period_name', 'sort_order'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
@@ -91,6 +92,7 @@ function getDetailShipmentPeriod($conn, $shipment_period_id) {
 
 function updateShipmentPeriod($conn, $shipment_period_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'shipment_period', $input);
     $shipment_period_id = mysqli_real_escape_string($conn, $shipment_period_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".shipment_period WHERE id = '$shipment_period_id' AND deleted_at IS NULL LIMIT 1");

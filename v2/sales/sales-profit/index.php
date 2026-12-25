@@ -596,6 +596,12 @@ function exportSalesProfit($conn, $sales_profit_id, $company_id) {
     streamXlsx($spreadsheet, 'sales_profit_' . sanitizeFilename($sales_profit['so_display_number'] ?? $sales_profit_id) . '.xlsx');
 }
 
+// BE-NTF-03: notification/approvals.php memuat file ini hanya untuk fungsi approve/reject.
+// Router di bawah tidak boleh jalan dalam mode itu.
+if (aluriaInternalCallActive()) {
+    return;
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser   = requireAuth();

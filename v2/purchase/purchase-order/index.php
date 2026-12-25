@@ -10,6 +10,7 @@ require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/word_export.php';
 require_once __DIR__ . '/../../helpers/document_number.php';
 require_once __DIR__ . '/../../helpers/ppn.php'; // FE-PAGE-02: vat/total pembelian dihitung server
+require_once __DIR__ . '/../../helpers/document_links.php'; // FE-PAGE-13: qty sudah diterima per item
 
 use PhpOffice\PhpWord\TemplateProcessor;
 
@@ -375,6 +376,15 @@ function getDetailPurchaseOrder($conn, $purchase_order_id, $company_id) {
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
             FROM $items_from WHERE poi.purchase_order_id = '$purchase_order_id' AND poi.deleted_at IS NULL ORDER BY poi.created_at ASC");
     $purchase_order['items'] = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
+
+    // FE-PAGE-13: qty yang sudah diterima per item, dari penerimaan barang aktif (tidak Rejected/Voided).
+    // Dicocokkan per nama produk yang dinormalisasi, sama dengan validasi BE-TRX-16 (documentChildTotals).
+    $received = documentChildTotals($conn, $company_id, documentLinkConfig('purchase_receive'), $purchase_order_id, false);
+    foreach ($purchase_order['items'] as &$po_item) {
+        $key = strtolower(trim((string)($po_item['product_name'] ?? '')));
+        $po_item['received_quantity'] = $received[$key]['qty'] ?? '0';
+    }
+    unset($po_item);
 
     jsonResponse(200, 'Purchase order found', $purchase_order);
 }
@@ -793,6 +803,12 @@ function exportPurchaseOrderLocal($purchase_order, $items) {
     $template->setValue('total', poMoneyString(bcadd($grand_total, $tax, 8)));
 
     streamTemplateDocx($template, 'POLocal-' . sanitizeFilename($purchase_order['po_display_number']) . '.docx');
+}
+
+// BE-NTF-03: notification/approvals.php memuat file ini hanya untuk fungsi approve/reject.
+// Router di bawah tidak boleh jalan dalam mode itu.
+if (aluriaInternalCallActive()) {
+    return;
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────

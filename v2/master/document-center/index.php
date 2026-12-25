@@ -56,6 +56,7 @@ function documentCenterUploadedSize($conn, string $file_object_id, string $compa
 
 function createDocumentCenter($conn, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'document_center', $input);
     if (!isset($input['document_name']) || trim((string)$input['document_name']) === '') {
         jsonResponse(400, 'document_name is required');
         return;
@@ -107,6 +108,7 @@ function getDetailDocumentCenter($conn, $document_center_id, $company_id) {
 
 function updateDocumentCenter($conn, $document_center_id, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'document_center', $input);
     $document_center_id = mysqli_real_escape_string($conn, $document_center_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".document_center WHERE id = '$document_center_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");

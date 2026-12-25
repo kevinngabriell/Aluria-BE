@@ -49,6 +49,7 @@ function getAllCompanySettingMenus($conn, $company_id, $params) {
 
 function createCompanySettingMenu($conn, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'company_setting_menu', $input);
     $required = ['setting_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -113,6 +114,7 @@ function getDetailCompanySettingMenu($conn, $company_setting_menu_id, $company_i
 
 function updateCompanySettingMenu($conn, $company_setting_menu_id, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'company_setting_menu', $input);
     $company_setting_menu_id = mysqli_real_escape_string($conn, $company_setting_menu_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".company_setting_menu WHERE id = '$company_setting_menu_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");

@@ -127,18 +127,7 @@ function assertChildWithinParent($conn, string $company_id, array $cfg, string $
         $parent_totals[$row['k']] = ['name' => $row['name'], 'qty' => (string)$row['qty']];
     }
 
-    $child_totals = [];
-    $result = mysqli_query($conn, "SELECT LOWER(TRIM(ci.product_name)) AS k, MIN(ci.product_name) AS name, SUM(ci.quantity) AS qty
-        FROM $schema.{$cfg['child_item']} ci
-        JOIN $schema.{$cfg['child']} c ON c.id = ci.{$cfg['child_item_fk']}
-        LEFT JOIN $schema.{$cfg['child_status']} cs ON cs.id = c.status_id
-        WHERE c.{$cfg['parent_fk']} = '$pid_sql' AND c.company_id = '$cid_sql'
-          AND c.deleted_at IS NULL AND ci.deleted_at IS NULL
-          AND COALESCE(cs.status_code, '') NOT IN ('REJECTED', 'VOIDED')
-        GROUP BY LOWER(TRIM(ci.product_name)) FOR SHARE");
-    while ($result && ($row = mysqli_fetch_assoc($result))) {
-        $child_totals[$row['k']] = ['name' => $row['name'], 'qty' => (string)$row['qty']];
-    }
+    $child_totals = documentChildTotals($conn, $company_id, $cfg, $parent_id, true);
 
     foreach ($child_totals as $k => $child) {
         $allowed = $parent_totals[$k]['qty'] ?? '0';
@@ -149,6 +138,30 @@ function assertChildWithinParent($conn, string $company_id, array $cfg, string $
             throw new BusinessRuleException("Produk {$child['name']} $where", 409);
         }
     }
+}
+
+/**
+ * Total qty per produk dari semua dokumen turunan aktif (tidak Rejected/Voided, tidak dihapus) untuk satu
+ * induk. Kunci = nama produk yang dinormalisasi (LOWER(TRIM)), nilai = {name, qty}. $lock = FOR SHARE,
+ * dipakai saat validasi di dalam transaksi; pembacaan biasa (detail induk) memakai $lock = false.
+ */
+function documentChildTotals($conn, string $company_id, array $cfg, string $parent_id, bool $lock = false): array {
+    $pid_sql = mysqli_real_escape_string($conn, $parent_id);
+    $cid_sql = mysqli_real_escape_string($conn, $company_id);
+    $schema  = APP_SCHEMA;
+    $totals  = [];
+    $result = mysqli_query($conn, "SELECT LOWER(TRIM(ci.product_name)) AS k, MIN(ci.product_name) AS name, SUM(ci.quantity) AS qty
+        FROM $schema.{$cfg['child_item']} ci
+        JOIN $schema.{$cfg['child']} c ON c.id = ci.{$cfg['child_item_fk']}
+        LEFT JOIN $schema.{$cfg['child_status']} cs ON cs.id = c.status_id
+        WHERE c.{$cfg['parent_fk']} = '$pid_sql' AND c.company_id = '$cid_sql'
+          AND c.deleted_at IS NULL AND ci.deleted_at IS NULL
+          AND COALESCE(cs.status_code, '') NOT IN ('REJECTED', 'VOIDED')
+        GROUP BY LOWER(TRIM(ci.product_name))" . ($lock ? " FOR SHARE" : ""));
+    while ($result && ($row = mysqli_fetch_assoc($result))) {
+        $totals[$row['k']] = ['name' => $row['name'], 'qty' => (string)$row['qty']];
+    }
+    return $totals;
 }
 
 /**

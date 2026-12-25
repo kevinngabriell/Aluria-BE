@@ -55,6 +55,7 @@ function getAllOrigins($conn, $params) {
 
 function createOrigin($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'origin', $input);
     $required = ['origin_name', 'region_id'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -113,6 +114,7 @@ function getDetailOrigin($conn, $origin_id) {
 
 function updateOrigin($conn, $origin_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'origin', $input);
     $origin_id = mysqli_real_escape_string($conn, $origin_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".origin WHERE id = '$origin_id' AND deleted_at IS NULL LIMIT 1");

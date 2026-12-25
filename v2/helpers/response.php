@@ -20,7 +20,25 @@
  *                                request's outcome code (if set), then to defaultErrorCode($code).
  * @param array       $extra      Extra top-level keys merged into the body.
  */
+/**
+ * BE-NTF-03: respons yang dilempar, bukan dikirim, saat modul dipanggil langsung dari
+ * notification/approvals.php. Error (bukan Exception) supaya catch (Exception) di modul tidak
+ * menangkapnya. catch (Throwable) di jalur approval wajib meneruskannya.
+ */
+final class InternalResponseSignal extends Error {
+    public function __construct(public int $status, public string $responseMessage, public $payload) {
+        parent::__construct($responseMessage);
+    }
+}
+
+function aluriaInternalCallActive(): bool {
+    return !empty($GLOBALS['aluria_internal_call']);
+}
+
 function respond(int $code, string $message, $data = [], ?string $error_code = null, array $extra = []): void {
+    if (aluriaInternalCallActive()) {
+        throw new InternalResponseSignal($code, $message, $data ?? []);
+    }
     if ($error_code === null && $code >= 400) {
         $error_code = $GLOBALS['_request_error_code'] ?? defaultErrorCode($code);
     }

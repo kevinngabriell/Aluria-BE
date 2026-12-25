@@ -46,6 +46,7 @@ function getAllPurchaseStatuses($conn, $params) {
 
 function createPurchaseStatus($conn, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'purchase_status', $input);
     $required = ['status_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -90,6 +91,7 @@ function getDetailPurchaseStatus($conn, $purchase_status_id) {
 
 function updatePurchaseStatus($conn, $purchase_status_id, $input, $username) {
     $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'purchase_status', $input);
     $purchase_status_id = mysqli_real_escape_string($conn, $purchase_status_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_status WHERE id = '$purchase_status_id' AND deleted_at IS NULL LIMIT 1");
