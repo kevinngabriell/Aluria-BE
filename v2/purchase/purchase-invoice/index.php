@@ -158,7 +158,8 @@ function getAllPurchaseInvoices($conn, $company_id, $params) {
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pi.updated_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = pi.approved_by";
 
-    $result       = mysqli_query($conn, "SELECT pi.*, po.po_display_number, s.supplier_name, pt.term_name, ps.status_name,
+    // FE-68: status PO ikut di daftar agar FE tidak mengambil PO satu per satu.
+    $result       = mysqli_query($conn, "SELECT pi.*, po.po_display_number, po.status_id AS po_status_id, s.supplier_name, pt.term_name, ps.status_name,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
             CONCAT(au.first_name, ' ', au.last_name) AS approved_by
@@ -208,6 +209,8 @@ function createPurchaseInvoice($conn, $input, $username, $company_id) {
                 return;
             }
         }
+        // BE-71: baris PO yang dipetakan harus milik PO faktur ini.
+        documentPurchaseOrderItemLink($conn, $company_id, (string)($input['purchase_order_id'] ?? ''), $item['purchase_order_item_id'] ?? null);
     }
 
     $invoice_display_number = trim(mysqli_real_escape_string($conn, $input['invoice_display_number']));
@@ -297,9 +300,13 @@ function createPurchaseInvoice($conn, $input, $username, $company_id) {
                 }
             }
 
+            // BE-71: baris PO yang dipetakan (sudah divalidasi di atas). NULL = pencocokan lewat nama.
+            $po_item_link = documentPurchaseOrderItemLink($conn, $company_id, (string)$input['purchase_order_id'], $item['purchase_order_item_id'] ?? null);
+            $po_item_sql  = $po_item_link !== null ? "'" . mysqli_real_escape_string($conn, $po_item_link) . "'" : 'NULL';
+
             $item_sql = "INSERT INTO " . APP_SCHEMA . ".purchase_invoice_item
-                         (id, purchase_invoice_id, product_name, product_id, quantity, packaging_size, unit_price, vat, total, created_by, created_at)
-                         VALUES ('$item_id', '$purchase_invoice_id', '$product_name', $product_id_sql, $quantity, $packaging_size, $unit_price, $vat, $total, '$username', '$now')";
+                         (id, purchase_invoice_id, product_name, product_id, purchase_order_item_id, quantity, packaging_size, unit_price, vat, total, created_by, created_at)
+                         VALUES ('$item_id', '$purchase_invoice_id', '$product_name', $product_id_sql, $po_item_sql, $quantity, $packaging_size, $unit_price, $vat, $total, '$username', '$now')";
 
             if (!mysqli_query($conn, $item_sql)) {
                 throw new Exception(mysqli_error($conn));
@@ -731,6 +738,7 @@ $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
 $username   = currentActorId($authUser);
 requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'purchase_invoice', $method);
+requireModuleView($conn, $authUser['app_role_id'] ?? null, 'purchase_invoice', $method); // R2-BE-24
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
@@ -775,7 +783,7 @@ try {
             case 'revision':
                 // FE-PAGE-10 (opsi b): revisi atomik header + item + status dalam satu transaksi.
                 if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
-                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_invoice.approve')) {
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_invoice.revise')) {
                     jsonResponse(403, 'You do not have permission to revise purchase invoices');
                 }
                 require_once __DIR__ . '/revision.php';
@@ -784,7 +792,7 @@ try {
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_invoice.approve')) {
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_invoice.revise')) {
                     jsonResponse(403, 'You do not have permission to revise purchase invoices');
                 }
                 revisePurchaseInvoice($conn, $purchase_invoice_id, $input, $username, $company_id);

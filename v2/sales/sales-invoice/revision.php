@@ -26,6 +26,9 @@ function reviseSalesInvoiceWithAddresses($conn, $sales_invoice_id, $input, $user
 
     withDocumentLock($conn, APP_SCHEMA . '.sales_invoice', $status_table, $sales_invoice_id, $company_id, ['Rejected'], 'Sales invoice', 'revise',
         function () use ($conn, $sales_invoice_id, $company_id, $username, $notes, $now, $id_sql, $cid_sql, $user_sql, $bill_sql, $ship_sql, $status_table) {
+            // BE-27: nilai lama header dan item sebelum revisi, dicatat per item di audit_log.changes.
+            $audit_args  = [APP_SCHEMA . '.sales_invoice', $sales_invoice_id, ['bill_to_address', 'ship_to_address'], APP_SCHEMA . '.sales_invoice_item', 'sales_invoice_id', ['product_name', 'quantity', 'unit_price']];
+            $audit_before = auditRevisionSnapshot($conn, ...$audit_args);
             $draft_id = getDocumentStatusId($conn, $status_table, 'Draft');
             if (!$draft_id) {
                 return ['code' => 500, 'message' => 'Draft status is not configured'];
@@ -40,7 +43,8 @@ function reviseSalesInvoiceWithAddresses($conn, $sales_invoice_id, $input, $user
 
             // BE-TRX-16: customer tetap sama dengan SO.
             assertDocumentLinks($conn, $company_id, 'sales_invoice', $sales_invoice_id);
-            insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'revised', $username, $notes);
+            insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'revised', $username, $notes,
+                auditRevisionChangesJson($audit_before, auditRevisionSnapshot($conn, ...$audit_args)));
             return ['code' => 200, 'message' => 'Sales invoice revised successfully'];
         });
 }

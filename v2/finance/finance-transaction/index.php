@@ -105,7 +105,13 @@ function getAllFinanceTransactions($conn, $company_id, $params) {
 }
 
 function createFinanceTransaction($conn, $input, $username, $company_id) {
-    $required = ['bank_account_id', 'transaction_date', 'amount', 'details', 'finance_category_id'];
+    // BE-96: kategori transfer tidak punya rincian akun; kakinya adalah rekening tujuan.
+    $kind        = financeVoucherKindOf($conn, isset($input['finance_category_id']) ? (string)$input['finance_category_id'] : null);
+    $is_transfer = $kind === 'transfer';
+
+    $required = $is_transfer
+        ? ['bank_account_id', 'transaction_date', 'amount', 'finance_category_id', 'transfer_to_bank_account_id']
+        : ['bank_account_id', 'transaction_date', 'amount', 'details', 'finance_category_id'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
             jsonResponse(400, "$field is required");
@@ -113,7 +119,22 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
         }
     }
 
-    if (!is_array($input['details']) || count($input['details']) === 0) {
+    if ($is_transfer) {
+        if (!empty($input['details'])) {
+            jsonResponse(400, 'Voucher transfer tidak boleh punya rincian akun (details)');
+            return;
+        }
+        if (trim((string)$input['transfer_to_bank_account_id']) === (string)$input['bank_account_id']) {
+            jsonResponse(400, 'Rekening tujuan transfer harus berbeda dengan rekening asal');
+            return;
+        }
+        $input['details'] = [];
+    } elseif (isset($input['transfer_to_bank_account_id']) && trim((string)$input['transfer_to_bank_account_id']) !== '') {
+        jsonResponse(400, 'transfer_to_bank_account_id hanya boleh diisi untuk kategori transfer');
+        return;
+    }
+
+    if (!is_array($input['details']) || (count($input['details']) === 0 && !$is_transfer)) {
         jsonResponse(400, 'details must be a non-empty array');
         return;
     }
@@ -135,7 +156,7 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
     $amount              = sqlPositiveDecimal($input['amount'], 'amount');
     $finance_category_id = mysqli_real_escape_string($conn, $input['finance_category_id']);
 
-    if (bccomp($detail_sum, $amount, 2) !== 0) {
+    if (!$is_transfer && bccomp($detail_sum, $amount, 2) !== 0) {
         jsonResponse(400, 'Sum of details.amount must equal amount');
         return;
     }
@@ -159,19 +180,49 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
         return;
     }
 
+    // BE-96: rekening tujuan transfer harus milik perusahaan, aktif, dan bermata uang sama dengan rekening asal.
+    if ($is_transfer) {
+        $to_id   = trim((string)$input['transfer_to_bank_account_id']);
+        $to_info = dbOne($conn, "SELECT ba.is_active, cur.currency_name FROM " . APP_SCHEMA . ".bank_account ba
+                LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
+                WHERE ba.id = ? AND ba.company_id = ? AND ba.deleted_at IS NULL LIMIT 1", [$to_id, (string)$company_id]);
+        if (!$to_info) {
+            jsonResponse(404, 'Rekening tujuan transfer tidak ditemukan');
+            return;
+        }
+        if ((int)$to_info['is_active'] !== 1) {
+            jsonResponse(409, 'Rekening tujuan transfer nonaktif (diarsipkan)');
+            return;
+        }
+        if (strtoupper((string)($to_info['currency_name'] ?? 'IDR')) !== strtoupper((string)($bank_info['currency_name'] ?? 'IDR'))) {
+            jsonResponse(400, 'Transfer hanya boleh antar rekening dengan mata uang yang sama');
+            return;
+        }
+    }
+
+    $detail_types = [];
     foreach ($input['details'] as $detail) {
         $account_code_id = mysqli_real_escape_string($conn, $detail['account_code_id']);
-        $account_check   = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".account_code WHERE id = '$account_code_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-        if (mysqli_num_rows($account_check) === 0) {
+        $account_check   = mysqli_query($conn, "SELECT account_type FROM " . APP_SCHEMA . ".account_code WHERE id = '$account_code_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+        $account_row     = $account_check ? mysqli_fetch_assoc($account_check) : null;
+        if (!$account_row) {
             jsonResponse(404, 'Account code not found');
             return;
         }
+        $detail_types[] = (string)$account_row['account_type'];
+    }
+    try {
+        assertVoucherKindDetailTypes($kind, $detail_types);
+    } catch (BusinessRuleException $e) {
+        jsonResponse($e->getCode(), $e->getMessage());
+        return;
     }
 
     $voucher_number_sql = isset($input['voucher_number']) && trim($input['voucher_number']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['voucher_number']) . "'" : 'NULL';
     $memo_sql           = isset($input['memo']) && trim($input['memo']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['memo']) . "'" : 'NULL';
     $cheque_number_sql  = isset($input['cheque_number']) && trim($input['cheque_number']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['cheque_number']) . "'" : 'NULL';
     $payee_sql          = isset($input['payee']) && trim($input['payee']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['payee']) . "'" : 'NULL';
+    $transfer_sql       = $is_transfer ? "'" . mysqli_real_escape_string($conn, trim((string)$input['transfer_to_bank_account_id'])) . "'" : 'NULL';
 
     $finance_transaction_id = generateUUID();
     $now                    = date('Y-m-d H:i:s');
@@ -180,9 +231,9 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
     try {
         $sql = "INSERT INTO " . APP_SCHEMA . ".finance_transaction
                 (id, company_id, voucher_number, bank_account_id, transaction_date, memo, amount, exchange_rate, finance_category_id,
-                 created_by, created_at)
+                 transfer_to_bank_account_id, created_by, created_at)
                 VALUES ('$finance_transaction_id', '$company_id', $voucher_number_sql, '$bank_account_id', '$transaction_date', $memo_sql, $amount, '$exchange_rate_sql', '$finance_category_id',
-                        '$username', '$now')";
+                        $transfer_sql, '$username', '$now')";
 
         if (!mysqli_query($conn, $sql)) {
             throw new Exception(mysqli_error($conn));
@@ -263,6 +314,24 @@ function getDetailFinanceTransaction($conn, $finance_transaction_id, $company_id
 
 function updateFinanceTransaction($conn, $finance_transaction_id, $input, $username, $company_id) {
     $updates = [];
+
+    // BE-96: voucher transfer hanya boleh diubah keterangannya. Kaki dan nilainya dibuat ulang lewat voucher baru.
+    $current_kind = dbOne($conn, "SELECT ft.transfer_to_bank_account_id, fc.voucher_kind FROM " . APP_SCHEMA . ".finance_transaction ft
+        LEFT JOIN " . APP_SCHEMA . ".finance_category fc ON fc.id = ft.finance_category_id
+        WHERE ft.id = ? AND ft.company_id = ? AND ft.deleted_at IS NULL LIMIT 1", [$finance_transaction_id, $company_id]);
+    if ($current_kind && !empty($current_kind['transfer_to_bank_account_id'])) {
+        $locked_fields = ['details', 'bank_account_id', 'finance_category_id', 'transfer_to_bank_account_id', 'amount', 'exchange_rate', 'transaction_date'];
+        foreach ($locked_fields as $field) {
+            if (isset($input[$field])) {
+                jsonResponse(409, 'Voucher transfer tidak bisa diubah nilainya. Hapus lalu buat ulang');
+                return;
+            }
+        }
+    }
+    if (isset($input['finance_category_id']) && financeVoucherKindOf($conn, (string)$input['finance_category_id']) === 'transfer') {
+        jsonResponse(400, 'Kategori transfer hanya bisa dipakai saat membuat voucher baru');
+        return;
+    }
 
     $string_fields = ['voucher_number', 'memo', 'cheque_number', 'payee'];
     foreach ($string_fields as $field) {

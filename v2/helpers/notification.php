@@ -34,6 +34,14 @@ function resolveApprovalRecipients($conn, $company_id, $source_module) {
         'purchase_order'   => ['notification.purchase_order.approver'],
         'purchase_invoice' => ['notification.purchase_invoice.approver'],
         'purchase_receive' => ['notification.purchase_receive.approver'],
+        // R2-BE-112: dokumen penjualan lain dan retur. Kunci baru, diberikan lewat migrasi
+        // 2026-12-25_notification_approver_keys.sql.
+        'sales_invoice'    => ['notification.sales_invoice.approver'],
+        'sales_delivery'   => ['notification.sales_delivery.approver'],
+        'sales_sppb'       => ['notification.sales_sppb.approver'],
+        'sales_profit'     => ['notification.sales_profit.approver'],
+        'sales_return'     => ['notification.sales_return.approver'],
+        'purchase_return'  => ['notification.purchase_return.approver'],
         'finance_transaction', 'finance_payment' => ['keuangan.approve_owner', 'keuangan.approve_treasury'],
         default => [],
     };

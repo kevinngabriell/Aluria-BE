@@ -132,11 +132,12 @@ function getPurchaseAnalytics($conn, $company_id, $params) {
     $default_from = mysqli_real_escape_string($conn, $default_from);
     $default_to   = mysqli_real_escape_string($conn, $default_to);
 
-    jsonResponse(200, 'Purchase analytics found', [
+    // BE-94: mengembalikan data (bukan jsonResponse) supaya analytics/index.php bisa menyimpannya di cache.
+    return [
         'summary'         => buildPurchaseSummary($conn, $company_id, $ytd_from, $ytd_to, $default_from, $default_to),
         'monthly'         => buildPurchaseMonthly($conn, $company_id, $monthly_from, $monthly_to),
         'supplier_origin' => buildPurchaseSupplierOrigin($conn, $company_id, $default_from, $default_to),
         'top_products'    => buildPurchaseTopProducts($conn, $company_id, $default_from, $default_to),
         'top_suppliers'   => buildPurchaseTopSuppliers($conn, $company_id, $default_from, $default_to),
-    ]);
+    ];
 }

@@ -12,6 +12,7 @@ require_once __DIR__ . '/../../helpers/document_number.php';
 require_once __DIR__ . '/../../helpers/ppn.php'; // FE-PAGE-02: vat/total pembelian dihitung server
 require_once __DIR__ . '/../../helpers/document_item_input.php'; // BE-66: product_id item PO lewat validasi bersama
 require_once __DIR__ . '/../../helpers/document_links.php'; // FE-PAGE-13: qty sudah diterima per item
+require_once __DIR__ . '/../../helpers/warehouse_stock.php'; // FE-24: findProductIdByName untuk daftar produk yang dilewati
 
 use PhpOffice\PhpWord\TemplateProcessor;
 
@@ -108,7 +109,9 @@ function updateShippingMarksDefault($conn, $input, $username, $company_id) {
 }
 
 function getAllPurchaseOrders($conn, $company_id, $params) {
-    $paging = resolveListPaging($params);
+    // R2-FE-20: daftar PO (mis. di halaman supplier) boleh meminta page size sampai 100, bukan 15 diam-diam.
+    // Respons selalu memuat pagination.total dan pagination.limit yang dipakai, sehingga pemanggil tahu batasnya.
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -517,6 +520,35 @@ function deletePurchaseOrder($conn, $purchase_order_id, $username, $company_id) 
         });
 }
 
+// FE-24: nama produk di PO yang tidak cocok ke master produk. Saat penerimaan disetujui, produk seperti
+// ini dilewati (stok tidak bertambah), jadi daftarnya dikembalikan di respons approve PO.
+function purchaseOrderSkippedProductNames($conn, string $company_id, string $po_id_sql): array {
+    $cid_sql = mysqli_real_escape_string($conn, $company_id);
+    $items = mysqli_query($conn, "SELECT product_name, product_id FROM " . APP_SCHEMA . ".purchase_order_item
+        WHERE purchase_order_id = '$po_id_sql' AND deleted_at IS NULL ORDER BY created_at ASC");
+    $rows = $items ? mysqli_fetch_all($items, MYSQLI_ASSOC) : [];
+
+    $ids = array_values(array_unique(array_filter(array_map(fn($r) => trim((string)($r['product_id'] ?? '')), $rows))));
+    $valid_ids = [];
+    if (!empty($ids)) {
+        $ids_sql = implode(',', array_map(fn($id) => "'" . mysqli_real_escape_string($conn, $id) . "'", $ids));
+        $found = mysqli_query($conn, "SELECT id FROM " . APP_SCHEMA . ".product
+            WHERE company_id = '$cid_sql' AND id IN ($ids_sql) AND deleted_at IS NULL");
+        foreach (($found ? mysqli_fetch_all($found, MYSQLI_ASSOC) : []) as $row) {
+            $valid_ids[strtolower((string)$row['id'])] = true;
+        }
+    }
+
+    $skipped = [];
+    foreach ($rows as $row) {
+        $pid = trim((string)($row['product_id'] ?? ''));
+        if ($pid !== '' && isset($valid_ids[strtolower($pid)])) continue;
+        if ($pid === '' && findProductIdByName($conn, $company_id, $row['product_name']) !== null) continue;
+        $skipped[] = (string)$row['product_name'];
+    }
+    return array_values(array_unique($skipped));
+}
+
 function approvePurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id) {
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
     transitionDocumentStatus($conn, [
@@ -531,6 +563,7 @@ function approvePurchaseOrder($conn, $purchase_order_id, $input, $username, $com
         'success'      => 'Purchase order approved successfully',
         'pre'          => function (array &$ctx) use ($conn, $company_id) {
             $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT po_display_number, created_by FROM " . APP_SCHEMA . ".purchase_order WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
+            $ctx['response_data'] = ['skipped_products' => purchaseOrderSkippedProductNames($conn, $company_id, $ctx['id_sql'])];
             return null;
         },
         'after'        => function (array $ctx) use ($conn, $purchase_order_id, $company_id, $username, $notes) {
@@ -851,6 +884,7 @@ $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
 $username   = currentActorId($authUser);
 requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'purchase_order', $method);
+requireModuleView($conn, $authUser['app_role_id'] ?? null, 'purchase_order', $method); // R2-BE-24
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
@@ -916,7 +950,7 @@ try {
             case 'revision':
                 // FE-PAGE-10 (opsi b): revisi atomik header + item + status dalam satu transaksi.
                 if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
-                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_order.approve')) {
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_order.revise')) {
                     jsonResponse(403, 'You do not have permission to revise purchase orders');
                 }
                 require_once __DIR__ . '/revision.php';
@@ -925,7 +959,7 @@ try {
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_order.approve')) {
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_order.revise')) {
                     jsonResponse(403, 'You do not have permission to revise purchase orders');
                 }
                 revisePurchaseOrder($conn, $purchase_order_id, $input, $username, $company_id);

@@ -102,10 +102,11 @@ function getSalesAnalytics($conn, $company_id, $params) {
     $default_from = mysqli_real_escape_string($conn, $default_from);
     $default_to   = mysqli_real_escape_string($conn, $default_to);
 
-    jsonResponse(200, 'Sales analytics found', [
+    // BE-94: mengembalikan data (bukan jsonResponse) supaya analytics/index.php bisa menyimpannya di cache.
+    return [
         'summary'      => buildSalesSummary($conn, $company_id, $ytd_from, $ytd_to),
         'monthly'      => buildSalesMonthly($conn, $company_id, $monthly_from, $monthly_to),
         'top_products' => buildSalesTopProducts($conn, $company_id, $default_from, $default_to),
         'funnel'       => buildSalesFunnel($conn, $company_id, $default_from, $default_to),
-    ]);
+    ];
 }

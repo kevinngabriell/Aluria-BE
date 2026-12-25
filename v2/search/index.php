@@ -180,7 +180,8 @@ function searchFinanceTransactions($conn, $company_id, $search, $limit) {
 }
 
 function searchFinancePayments($conn, $company_id, $search, $limit) {
-    $result = mysqli_query($conn, "SELECT fp.id, fp.invoice_number, c.customer_name, s.supplier_name
+    // FE-63: customer_id/supplier_id menentukan halaman detail penerimaan (A/R) atau pembayaran (A/P) di FE.
+    $result = mysqli_query($conn, "SELECT fp.id, fp.invoice_number, fp.customer_id, fp.supplier_id, c.customer_name, s.supplier_name
             FROM " . APP_SCHEMA . ".finance_payment fp
             LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
             LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id

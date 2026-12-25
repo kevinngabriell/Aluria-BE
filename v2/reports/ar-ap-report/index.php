@@ -42,9 +42,16 @@ function agingBucket($days) {
 //  - AR: sisa tagihan valas × kurs sales invoice (v77), sama dengan piutang yang diakui di jurnal.
 // Umur (days_overdue) dihitung di sini, bukan di PHP, supaya bucket bisa dipakai di WHERE.
 function arApSourceSql($conn, string $company_id_sql, string $as_of): string {
+    // BE-89: saldo per tanggal as_of. Pembayaran yang sudah posted pada tanggal itu tetap dihitung walau
+    // dibatalkan (voided) sesudahnya, sehingga laporan tanggal lampau tidak berubah setelah ada void.
+    $posted_as_of  = "(fp.transaction_status = 'posted' OR (fp.transaction_status = 'voided' AND DATE(fp.voided_at) > '$as_of'))";
+    $paid_as_of    = "SUM(CASE WHEN $posted_as_of THEN COALESCE(fp.paid_amount, 0) ELSE 0 END)";
+    $disc_as_of    = "SUM(CASE WHEN $posted_as_of THEN COALESCE(fp.discount_amount, 0) ELSE 0 END)";
+    $outstanding_as_of = "(" . FINANCE_INVOICE_DUE_SQL . " - $paid_as_of - $disc_as_of)";
+
     $ar = "SELECT 'ar' AS type, fp.invoice_number, c.customer_name AS partner_name, c.id AS partner_id, si.invoice_date, si.id AS document_id,
-            " . fxSqlArOutstandingIdrJoined() . " AS outstanding,
-            " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, COALESCE(NULLIF(MAX(si.kurs), 0), 1) AS kurs,
+            " . "ROUND(" . $outstanding_as_of . " * COALESCE(NULLIF(MAX(si.kurs), 0), 1), 2)" . " AS outstanding,
+            " . $outstanding_as_of . " AS outstanding_valas, COALESCE(NULLIF(MAX(si.kurs), 0), 1) AS kurs,
             COALESCE(cur_ar.currency_name, 'IDR') AS currency_code,
             COALESCE(DATEDIFF('$as_of', " . sqlArDueDate() . "), 0) AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
@@ -57,8 +64,8 @@ function arApSourceSql($conn, string $company_id_sql, string $as_of): string {
         HAVING outstanding > 0";
 
     $ap = "SELECT 'ap' AS type, fp.invoice_number, s.supplier_name AS partner_name, s.id AS partner_id, pi.invoice_date, pi.id AS document_id,
-            " . fxSqlApOutstandingIdrJoined() . " AS outstanding,
-            " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, COALESCE(NULLIF(MAX(pi.kurs), 0), 1) AS kurs,
+            " . "ROUND(" . $outstanding_as_of . " * COALESCE(NULLIF(MAX(pi.kurs), 0), 1), 2)" . " AS outstanding,
+            " . $outstanding_as_of . " AS outstanding_valas, COALESCE(NULLIF(MAX(pi.kurs), 0), 1) AS kurs,
             COALESCE(cur_ap.currency_name, 'IDR') AS currency_code,
             COALESCE(DATEDIFF('$as_of', " . sqlApDueDate() . "), 0) AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
@@ -117,7 +124,9 @@ function arApParseFilters(array $params): array {
 // BE-GAP-03: aging per tanggal tertentu (as_of_date). Default hari ini, seperti sebelumnya.
 // Invoice dan pembayaran setelah tanggal ini tidak ikut. Kurs memakai kurs invoice (bukan kurs penutupan).
 function arApAsOfDate(array $params): string {
-    $as_of = isset($params['as_of_date']) && trim((string)$params['as_of_date']) !== '' ? trim((string)$params['as_of_date']) : date('Y-m-d');
+    // BE-89: parameter 'as_of' dan 'as_of_date' sama artinya ('as_of' diutamakan).
+    $raw   = $params['as_of'] ?? $params['as_of_date'] ?? '';
+    $as_of = trim((string)$raw) !== '' ? trim((string)$raw) : date('Y-m-d');
     if (!isValidYmdDate($as_of)) {
         throw new InvalidArgumentException('as_of_date harus berformat YYYY-MM-DD');
     }
@@ -186,6 +195,7 @@ function getArApReport($conn, $company_id, $params) {
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => $total_pages,
+            'truncated'   => $paging['all'] && $total > $limit, // BE-95: limit=all dipotong di LIST_ALL_MAX_ROWS
         ],
         'summary' => arApSummary($conn, $company_id, $as_of),
         'as_of_date' => $as_of,

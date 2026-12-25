@@ -149,5 +149,43 @@ $viol = purchasePriceToleranceViolations($po_split);
 check('price tolerance: 2% exactly is allowed', !in_array('A', $viol, true), true, $failures, $total);
 check('price tolerance: 3% below PO is rejected (absolute value)', $viol === ['B'], true, $failures, $total);
 
+// BE-91: jumlah valas pada jurnal manual mengikuti tanda baris (debit = +, credit = -).
+require_once __DIR__ . '/../helpers/bank_reconciliation.php';
+$fx_norm = normalizeManualJournalLines([
+    ['account_code_id' => 'bank-usd', 'debit' => '1000.00', 'credit' => '0', 'foreign_amount' => '100.00'],
+    ['account_code_id' => 'equity',   'debit' => '0', 'credit' => '1000.00'],
+]);
+check('manual valas: jumlah valas terbaca', $fx_norm[0]['foreign_amount'] === '100.00' && $fx_norm[1]['foreign_amount'] === null, true, $failures, $total);
+$fx_post = buildPostableManualJournalLines($fx_norm, ['bank-usd' => 'asset', 'equity' => 'equity']);
+check('manual valas: tanda ikut amount (debit pada aset = +)', $fx_post[0]['foreign_amount'] === '100.00', true, $failures, $total);
+$fx_cr = normalizeManualJournalLines([
+    ['account_code_id' => 'bank-usd', 'debit' => '0', 'credit' => '500.00', 'foreign_amount' => '50.00'],
+    ['account_code_id' => 'expense',  'debit' => '500.00', 'credit' => '0'],
+]);
+$fx_cr_post = buildPostableManualJournalLines($fx_cr, ['bank-usd' => 'asset', 'expense' => 'expense']);
+check('manual valas: kredit pada aset = foreign negatif', $fx_cr_post[0]['foreign_amount'] === '-50.00', true, $failures, $total);
+$fx_bad = false;
+try { normalizeManualJournalLines([['account_code_id' => 'a', 'debit' => '10', 'credit' => '0', 'foreign_amount' => '0']
+    , ['account_code_id' => 'b', 'debit' => '0', 'credit' => '10']]); } catch (BusinessRuleException $e) { $fx_bad = $e->getCode() === 400; }
+check('manual valas: jumlah valas nol ditolak', $fx_bad, true, $failures, $total);
+
+// BE-96: pencocokan rekening koran sederhana (tanggal dan jumlah bertanda sama persis, satu kali pakai).
+$rec = matchBankStatement(
+    [
+        ['date' => '2026-12-01', 'amount' => '-250000', 'description' => 'Biaya admin'],
+        ['date' => '2026-12-02', 'amount' => '1000000', 'description' => 'Transfer masuk'],
+        ['date' => '2026-12-03', 'amount' => '1000000', 'description' => 'Transfer masuk kedua'],
+    ],
+    [
+        ['id' => 'v1', 'date' => '2026-12-01', 'amount' => '-250000.00', 'source' => 'voucher', 'reference' => 'V-1'],
+        ['id' => 'p1', 'date' => '2026-12-02', 'amount' => '1000000.00', 'source' => 'payment', 'reference' => 'INV-1'],
+        ['id' => 'x1', 'date' => '2026-12-09', 'amount' => '-75000.00', 'source' => 'voucher', 'reference' => 'V-2'],
+    ]
+);
+check('rekonsiliasi: dua baris cocok', count($rec['matched']) === 2, true, $failures, $total);
+check('rekonsiliasi: baris rekening koran tanpa pasangan', count($rec['unmatched_statement']) === 1 && $rec['unmatched_statement'][0]['description'] === 'Transfer masuk kedua', true, $failures, $total);
+check('rekonsiliasi: mutasi buku tanpa pasangan', count($rec['unmatched_book']) === 1 && $rec['unmatched_book'][0]['id'] === 'x1', true, $failures, $total);
+check('rekonsiliasi: selisih total', $rec['totals']['difference'] === '1075000.00', true, $failures, $total);
+
 echo PHP_EOL . ($total - $failures) . "/$total passed" . PHP_EOL;
 exit($failures === 0 ? 0 : 1);

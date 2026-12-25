@@ -16,12 +16,18 @@
  * does not exist in this app. Throws a 503 Exception if the query itself fails, so
  * a DB outage is not reported as a revoked session.
  */
-function fetchAuthState(mysqli $conn, string $userId): ?array {
+function fetchAuthState(mysqli $conn, string $userId, ?string $sid = null): ?array {
+    // R2-BE-47: the device session (app_session row of the token's `sid`) comes in the same query, so a
+    // request reads the user, company and session in one round trip. sess_* are null without a session.
     $stmt = $conn->prepare(
         "SELECT u.user_id, u.account_status, u.app_role_id, u.company_id, u.position_id,
-                u.token_version, c.status AS company_status
+                u.token_version, c.status AS company_status,
+                s.session_id AS sess_id, s.token_version AS sess_token_version,
+                s.revoked_at AS sess_revoked_at, (s.expires_at >= NOW()) AS sess_not_expired
          FROM " . CORE_SCHEMA . ".app_user u
          JOIN " . CORE_SCHEMA . ".app_company c ON c.company_id = u.company_id
+         LEFT JOIN " . CORE_SCHEMA . ".app_session s
+                ON s.session_id = ? AND s.user_id = u.user_id AND s.app_id = u.app_id
          WHERE u.user_id = ? AND u.app_id = ?
          LIMIT 1"
     );
@@ -30,7 +36,8 @@ function fetchAuthState(mysqli $conn, string $userId): ?array {
     }
 
     $appId = APP_ID;
-    $stmt->bind_param('ss', $userId, $appId);
+    $sidValue = $sid ?? '';
+    $stmt->bind_param('sss', $sidValue, $userId, $appId);
     if (!$stmt->execute()) {
         $stmt->close();
         throw new Exception('Authentication service unavailable', 503);

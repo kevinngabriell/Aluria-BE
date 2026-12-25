@@ -68,6 +68,7 @@ function getCogsReport($conn, $company_id, $params) {
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
+            'truncated'   => $paging['all'] && $total > $limit, // BE-95
         ],
         'summary' => [
             'total_revenue'          => $total_revenue,

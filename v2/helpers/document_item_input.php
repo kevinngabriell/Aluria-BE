@@ -67,6 +67,27 @@ function salesInvoiceMatchOrderItem(array $order_lines, ?string $product_id, str
 }
 
 /**
+ * BE-71: purchase_order_item_id opsional pada item faktur/penerimaan pembelian. Bila diisi, harus baris PO
+ * aktif milik PO yang sama dan company ini (404 bila tidak). Mengembalikan id atau null bila kosong.
+ * Dengan id ini, item dicocokkan ke baris PO tertentu, jadi produk yang sama dengan harga PO berbeda
+ * tidak lagi memblokir faktur.
+ */
+function documentPurchaseOrderItemLink($conn, string $company_id, string $purchase_order_id, $purchase_order_item_id): ?string {
+    $item_id = trim((string)($purchase_order_item_id ?? ''));
+    if ($item_id === '') {
+        return null;
+    }
+    $row = dbOne($conn, "SELECT poi.id FROM " . APP_SCHEMA . ".purchase_order_item poi
+        JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = poi.purchase_order_id
+        WHERE poi.id = ? AND poi.purchase_order_id = ? AND po.company_id = ?
+          AND poi.deleted_at IS NULL LIMIT 1", [$item_id, $purchase_order_id, $company_id]);
+    if (!$row) {
+        jsonResponse(404, 'Purchase order item not found');
+    }
+    return (string)$row['id'];
+}
+
+/**
  * product_id opsional. Bila diisi, harus milik company ini (404 bila tidak). Mengembalikan
  * ['product_id' => string|null, 'product_name' => string|null]. Nama diambil dari master agar
  * snapshot nama item selalu sama dengan produk yang dipilih.

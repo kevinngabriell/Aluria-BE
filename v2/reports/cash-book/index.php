@@ -7,6 +7,7 @@ require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/fx_rate.php';
 require_once __DIR__ . '/../../helpers/cash_book.php'; // BE-DSH-02: sumber buku kas bersama (dipakai juga dashboard)
+require_once __DIR__ . '/../../helpers/cache.php'; // BE-94: saldo awal per bulan
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
@@ -52,6 +53,7 @@ function getAllCashBooks($conn, $company_id, $params) {
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
+            'truncated'   => $paging['all'] && $total > $limit, // BE-95
         ],
     ]);
 }
@@ -74,10 +76,19 @@ function getDetailCashBook($conn, $bank_account_id, $company_id, $params) {
 
     $union = buildCashBookUnion($company_id);
 
-    $opening_result = mysqli_query($conn, "SELECT COALESCE(SUM(cb.signed_amount), 0) AS opening_balance
-        FROM ($union) cb
-        WHERE cb.bank_account_id = '$bank_account_id' AND cb.transaction_date < '$date_from'");
-    $opening_balance = bcadd(mysqli_fetch_assoc($opening_result)['opening_balance'], '0', 2);
+    // BE-94: saldo awal per bulan dicache. Hanya untuk periode yang sudah lewat (sebelum bulan berjalan),
+    // supaya saldo bulan berjalan selalu dihitung ulang. TTL 300 detik: transaksi yang di-backdate ke bulan
+    // tertutup akan terlihat paling lambat setelah 5 menit (lihat helpers/cache.php, no-op tanpa Redis).
+    $opening_cache_key = "cashbook:opening:$company_id:$bank_account_id:$date_from";
+    $is_closed_period  = $date_from < date('Y-m-01');
+    $opening_balance   = $is_closed_period ? cacheGet($opening_cache_key) : null;
+    if (!is_string($opening_balance)) {
+        $opening_result  = mysqli_query($conn, "SELECT COALESCE(SUM(cb.signed_amount), 0) AS opening_balance
+            FROM ($union) cb
+            WHERE cb.bank_account_id = '$bank_account_id' AND cb.transaction_date < '$date_from'");
+        $opening_balance = bcadd(mysqli_fetch_assoc($opening_result)['opening_balance'], '0', 2);
+        if ($is_closed_period) cacheSet($opening_cache_key, $opening_balance, 300);
+    }
 
     $paging = resolveListPaging($params);
 
@@ -128,6 +139,7 @@ function getDetailCashBook($conn, $bank_account_id, $company_id, $params) {
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
+            'truncated'   => $paging['all'] && $total > $limit, // BE-95
         ],
     ]));
 }

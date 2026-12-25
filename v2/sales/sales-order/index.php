@@ -112,6 +112,8 @@ function createSalesOrder($conn, $input, $username, $company_id) {
         return;
     }
 
+    // BE-79: nama produk semua item diambil dalam satu query (bukan satu query per item).
+    $product_names = loadProductNamesByIds($conn, $company_id, array_map(fn($i) => is_array($i) ? ($i['product_id'] ?? '') : '', (array)$input['items']));
     foreach ($input['items'] as $item) {
         $item_required = ['product_name', 'quantity', 'uom_id', 'currency_id', 'unit_price', 'kurs'];
         foreach ($item_required as $field) {
@@ -121,9 +123,7 @@ function createSalesOrder($conn, $input, $username, $company_id) {
             }
         }
         if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
-            $product_id_check = mysqli_real_escape_string($conn, $item['product_id']);
-            $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_check' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-            if (mysqli_num_rows($product_check) === 0) {
+            if (!isset($product_names[strtolower(trim((string)$item['product_id']))])) {
                 jsonResponse(404, 'Product not found');
                 return;
             }
@@ -198,10 +198,9 @@ function createSalesOrder($conn, $input, $username, $company_id) {
             $product_id_sql = 'NULL';
             if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
                 $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
-                $product_row = mysqli_query($conn, "SELECT product_name FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_val' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
-                $product_row = $product_row ? mysqli_fetch_assoc($product_row) : null;
-                if ($product_row) {
-                    $product_name    = mysqli_real_escape_string($conn, $product_row['product_name']);
+                $master_key     = strtolower(trim((string)$item['product_id']));
+                if (isset($product_names[$master_key])) {
+                    $product_name    = mysqli_real_escape_string($conn, $product_names[$master_key]);
                     $product_id_sql  = "'$product_id_val'";
                 }
             }
@@ -550,6 +549,7 @@ function exportSalesOrder($conn, $sales_order_id, $company_id) {
     $no         = 1;
     $total_dpp  = '0';
     $total_ppn  = '0';
+    $by_currency = [];
     // BE-TRX-29: tarif dan metode 11/12 dari helper yang sama dengan total SO dan notifikasi.
     $ppn_percentage = (float)($sales_order['ppn_percentage'] ?? 0);
     $ppn_name       = $sales_order['ppn_name'] ?? '';
@@ -573,6 +573,10 @@ function exportSalesOrder($conn, $sales_order_id, $company_id) {
 
         $total_dpp = bcadd($total_dpp, $dpp, 2);
         $total_ppn = bcadd($total_ppn, $ppn, 2);
+        // BE-73: total dipisah per mata uang item. Menjumlah USD dan IDR jadi satu angka itu salah.
+        $cur_label = (string)($item['currency_name'] ?? '') !== '' ? (string)$item['currency_name'] : 'IDR';
+        $by_currency[$cur_label]['dpp'] = bcadd($by_currency[$cur_label]['dpp'] ?? '0', $dpp, 2);
+        $by_currency[$cur_label]['ppn'] = bcadd($by_currency[$cur_label]['ppn'] ?? '0', $ppn, 2);
         $row++;
         $no++;
     }
@@ -586,17 +590,22 @@ function exportSalesOrder($conn, $sales_order_id, $company_id) {
     $sheet->getStyle("A$row:J$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     $row++;
 
-    $sheet->setCellValue("F$row", 'Total :');
-    setNumericCell($sheet, "G$row", $total_dpp, 2);
-    setNumericCell($sheet, "I$row", $total_dpp, 2);
-    setNumericCell($sheet, "J$row", $total_ppn, 2);
-    $sheet->getStyle("A$row:J$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
-    $row++;
+    // Satu mata uang: format lama. Lebih dari satu: satu blok total per mata uang, berlabel mata uangnya.
+    $currency_totals = count($by_currency) > 1 ? $by_currency : ['' => ['dpp' => $total_dpp, 'ppn' => $total_ppn]];
+    foreach ($currency_totals as $cur_code => $cur_total) {
+        $suffix = $cur_code === '' ? '' : " ($cur_code)";
+        $sheet->setCellValue("F$row", 'Total' . $suffix . ' :');
+        setNumericCell($sheet, "G$row", $cur_total['dpp'], 2);
+        setNumericCell($sheet, "I$row", $cur_total['dpp'], 2);
+        setNumericCell($sheet, "J$row", $cur_total['ppn'], 2);
+        $sheet->getStyle("A$row:J$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
+        $row++;
 
-    $sheet->mergeCells("I$row:J$row");
-    setNumericCell($sheet, "I$row", bcadd($total_dpp, $total_ppn, 2), 2);
-    $sheet->getStyle("A$row:J$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
-    $row++;
+        $sheet->mergeCells("I$row:J$row");
+        setNumericCell($sheet, "I$row", bcadd($cur_total['dpp'], $cur_total['ppn'], 2), 2);
+        $sheet->getStyle("A$row:J$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
+        $row++;
+    }
 
     $sheet->setCellValue("A$row", 'DIKIRIM Tgl : ');
     $sheet->setCellValue("B$row", formatIndonesianDate($sales_order['send_date']));
@@ -639,6 +648,7 @@ $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
 $username   = currentActorId($authUser);
 requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'sales_order', $method);
+requireModuleView($conn, $authUser['app_role_id'] ?? null, 'sales_order', $method); // R2-BE-24
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -664,7 +674,7 @@ try {
     } elseif ($sales_order_id && $sub_action === 'revision') {
         // FE-PAGE-10 (opsi b): revisi atomik header + item + status Draft dalam satu transaksi.
         if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
-        if (!userHasPermission($conn, $app_role_id, 'sales.so.approve')) {
+        if (!userHasPermission($conn, $app_role_id, 'sales.so.revise')) {
             jsonResponse(403, 'You do not have permission to revise sales orders');
         }
         require_once __DIR__ . '/revision.php';
@@ -697,7 +707,7 @@ try {
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales.so.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales.so.revise')) {
                     jsonResponse(403, 'You do not have permission to revise sales orders');
                 }
                 reviseSalesOrder($conn, $sales_order_id, $input, $username, $company_id);

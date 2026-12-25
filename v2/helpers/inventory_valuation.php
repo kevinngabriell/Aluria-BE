@@ -78,3 +78,26 @@ function weightedLotUnitCost(?string $lot_unit, string $lot_qty, string $in_qty,
     $total_value = bcadd(bcmul($lot_qty, $lot_unit, VALUATION_VALUE_SCALE), bcmul($in_qty, $in_unit, VALUATION_VALUE_SCALE), VALUATION_VALUE_SCALE);
     return bcdiv($total_value, $total_qty, 4);
 }
+
+/**
+ * Saldo nilai dari baris lot (end_balance, unit_cost) satu produk dan lokasi. Dipakai setelah harga lot
+ * diisi (K1): nilai = jumlah saldo x harga lot. complete = 0 bila ada lot bersaldo yang belum punya harga.
+ * Mengembalikan ['qty' => ..., 'value' => ..., 'complete' => bool].
+ */
+function valuationFromLotRows(array $rows): array {
+    $qty      = '0';
+    $value    = '0';
+    $complete = true;
+    foreach ($rows as $row) {
+        $balance = bcadd((string)$row['end_balance'], '0', VALUATION_QTY_SCALE);
+        $qty     = bcadd($qty, $balance, VALUATION_QTY_SCALE);
+        if ($row['unit_cost'] === null) {
+            if (bccomp($balance, '0', VALUATION_QTY_SCALE) !== 0) {
+                $complete = false;
+            }
+            continue;
+        }
+        $value = bcadd($value, bcmul($balance, bcadd((string)$row['unit_cost'], '0', 4), VALUATION_VALUE_SCALE), VALUATION_VALUE_SCALE);
+    }
+    return ['qty' => $qty, 'value' => $value, 'complete' => $complete];
+}

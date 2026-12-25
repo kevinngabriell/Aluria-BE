@@ -202,6 +202,60 @@ function assertDocumentLinks($conn, string $company_id, string $child_key, strin
     if ($child_key === 'purchase_invoice') {
         assertInvoiceWithinReceipts($conn, $company_id, (string)$header['parent_id']);
     }
+    if ($child_key === 'sales_invoice') {
+        assertInvoiceWithinDeliveries($conn, $company_id, (string)$header['parent_id']);
+    }
+}
+
+/**
+ * R2-FE-07: faktur penjualan tidak boleh menagih lebih dari yang sudah terkirim. Qty yang difakturkan per
+ * produk (faktur aktif, tidak Rejected/Voided) tidak boleh melebihi qty Surat Jalan Approved untuk SO yang sama.
+ *   - Produk yang belum pernah dikirim (tidak ada Surat Jalan Approved): ditolak 409.
+ *   - Selisih kurang (terkirim > difakturkan): diizinkan, sisanya tetap terbuka untuk faktur berikutnya.
+ * Dipanggil di dalam transaksi setelah lockApprovedParent() (SO sudah dikunci).
+ */
+function assertInvoiceWithinDeliveries($conn, string $company_id, string $so_id): void {
+    $sid_sql    = mysqli_real_escape_string($conn, $so_id);
+    $cid_sql    = mysqli_real_escape_string($conn, $company_id);
+    $schema     = APP_SCHEMA;
+    $approved   = documentStatusCode('Approved');
+    $excluded   = "'" . documentStatusCode('Rejected') . "', '" . documentStatusCode('Voided') . "'";
+
+    $delivered = [];
+    $key_sql = documentLineKeySql('di');
+    $result = mysqli_query($conn, "SELECT $key_sql AS k, MIN(di.product_name) AS name, SUM(di.quantity) AS qty
+        FROM $schema.sales_delivery_item di
+        JOIN $schema.sales_delivery d ON d.id = di.sales_delivery_id
+        JOIN $schema.sales_status ds ON ds.id = d.status_id
+        WHERE d.sales_order_id = '$sid_sql' AND d.company_id = '$cid_sql' AND d.deleted_at IS NULL
+          AND di.deleted_at IS NULL AND ds.status_code = '$approved'
+        GROUP BY $key_sql FOR SHARE");
+    while ($result && ($row = mysqli_fetch_assoc($result))) {
+        $delivered[$row['k']] = ['name' => $row['name'], 'qty' => (string)$row['qty']];
+    }
+
+    $key_sql = documentLineKeySql('ii');
+    $invoiced = [];
+    $result = mysqli_query($conn, "SELECT $key_sql AS k, MIN(ii.product_name) AS name, SUM(ii.quantity) AS qty
+        FROM $schema.sales_invoice_item ii
+        JOIN $schema.sales_invoice i ON i.id = ii.sales_invoice_id
+        LEFT JOIN $schema.sales_status st ON st.id = i.status_id
+        WHERE i.sales_order_id = '$sid_sql' AND i.company_id = '$cid_sql' AND i.deleted_at IS NULL
+          AND ii.deleted_at IS NULL AND COALESCE(st.status_code, '') NOT IN ($excluded)
+        GROUP BY $key_sql FOR SHARE");
+    while ($result && ($row = mysqli_fetch_assoc($result))) {
+        $invoiced[$row['k']] = ['name' => $row['name'], 'qty' => (string)$row['qty']];
+    }
+
+    foreach ($invoiced as $k => $inv) {
+        $sent = $delivered[$k]['qty'] ?? '0';
+        if (bccomp($inv['qty'], $sent, 4) > 0) {
+            $why = isset($delivered[$k])
+                ? "melebihi qty terkirim (terkirim $sent, difakturkan {$inv['qty']} termasuk faktur ini)"
+                : "belum pernah dikirim (tidak ada Surat Jalan Approved)";
+            throw new BusinessRuleException("Produk {$inv['name']} $why", 409);
+        }
+    }
 }
 
 /**
@@ -267,4 +321,43 @@ function assertTaxPercentageAllowed($conn, string $tax): void {
     if (!$row) {
         throw new BusinessRuleException("tax $tax tidak ada di master PPN (gunakan 0 atau persentase dari master ppn_type)", 400);
     }
+}
+
+/**
+ * BE-71 (sisi penerimaan): baris PO yang dituju item penerimaan.
+ * - $requested_id diisi: harus baris milik PO ini, selain itu 422.
+ * - kosong: cocokkan lewat product_id (atau nama bila product_id kosong). Hanya bila tepat satu baris PO
+ *   yang cocok. Kalau tidak, null (item lama tetap dicocokkan lewat nama di jalur fallback).
+ * $po_items : baris purchase_order_item PO ini (id, product_id, product_name), dimuat pemanggil.
+ */
+function resolvePurchaseOrderItemIdForReceive(array $po_items, ?string $requested_id, ?string $product_id, string $product_name): ?string {
+    $requested = trim((string)$requested_id);
+    if ($requested !== '') {
+        foreach ($po_items as $it) {
+            if (strcasecmp((string)$it['id'], $requested) === 0) {
+                return (string)$it['id'];
+            }
+        }
+        throw new BusinessRuleException('purchase_order_item_id tidak termasuk dalam Purchase Order ini', 422);
+    }
+
+    $pid = strtolower(trim((string)$product_id));
+    $name = strtolower(trim($product_name));
+    $matches = [];
+    foreach ($po_items as $it) {
+        $hit = $pid !== ''
+            ? strtolower(trim((string)($it['product_id'] ?? ''))) === $pid
+            : strtolower(trim((string)$it['product_name'])) === $name;
+        if ($hit) {
+            $matches[] = (string)$it['id'];
+        }
+    }
+    return count($matches) === 1 ? $matches[0] : null;
+}
+
+/** BE-71: baris PO aktif (id, product_id, product_name) untuk dipakai resolvePurchaseOrderItemIdForReceive(). */
+function loadPurchaseOrderItemsForLink($conn, string $purchase_order_id): array {
+    $result = mysqli_query($conn, "SELECT id, product_id, product_name FROM " . APP_SCHEMA . ".purchase_order_item
+        WHERE purchase_order_id = '" . mysqli_real_escape_string($conn, $purchase_order_id) . "' AND deleted_at IS NULL");
+    return $result ? mysqli_fetch_all($result, MYSQLI_ASSOC) : [];
 }

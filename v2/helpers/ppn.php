@@ -74,12 +74,16 @@ function salesInvoiceLineTotal(string $quantity, string $unit_price, string $tax
 // Nilai vat/total dari client TIDAK dipakai. ppn_type_id kosong = dokumen import (tanpa PPN).
 // Basis dan pembulatan sama dengan SO: dpp dibulatkan half-up ke 2 desimal, lalu calculatePpnAmount().
 function purchaseLineAmounts($conn, ?string $ppn_type_id, string $quantity, string $unit_price): array {
+    static $ppn_rows = []; // BE-79: satu query per jenis PPN per request, bukan per item
     $dpp = roundMoneyHalfUp(bcmul($quantity, $unit_price, 6), 2);
     $vat = '0';
     if ($ppn_type_id !== null && trim($ppn_type_id) !== '') {
         $id  = mysqli_real_escape_string($conn, trim($ppn_type_id));
-        $res = mysqli_query($conn, "SELECT ppn_percentage, ppn_name FROM " . APP_SCHEMA . ".ppn_type WHERE id = '$id' LIMIT 1");
-        $row = $res ? mysqli_fetch_assoc($res) : null;
+        if (!array_key_exists($id, $ppn_rows)) {
+            $res = mysqli_query($conn, "SELECT ppn_percentage, ppn_name FROM " . APP_SCHEMA . ".ppn_type WHERE id = '$id' LIMIT 1");
+            $ppn_rows[$id] = ($res ? mysqli_fetch_assoc($res) : null) ?: null;
+        }
+        $row = $ppn_rows[$id];
         if (!$row) {
             throw new RuntimeException("ppn_type_id $id tidak ditemukan");
         }

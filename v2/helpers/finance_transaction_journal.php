@@ -3,6 +3,7 @@
 require_once __DIR__ . '/general_journal.php';
 require_once __DIR__ . '/sql_numeric.php';
 require_once __DIR__ . '/db.php';
+require_once __DIR__ . '/business_rule.php';
 
 // ── Jurnal voucher kas/bank (D, C) ───────────────────────────────────────────
 // Nilai voucher (finance_transaction.amount dan finance_transaction_detail.amount) dinyatakan dalam
@@ -90,6 +91,59 @@ function buildVoucherJournalLines(string $bank_account_code_id, string $voucher_
     return $lines;
 }
 
+// ── Jenis kategori voucher (BE-96) ───────────────────────────────────────────
+// voucher_kind dari finance_category. 'standard' = perilaku lama (akun detail bebas).
+//   advance   : uang muka, detail harus akun asset (piutang uang muka / panjar).
+//   bank_fee  : biaya bank, detail harus akun expense.
+//   tax_remit : setor PPh (atau pajak lain), detail harus akun liability (hutang pajak).
+//   transfer  : transfer antar rekening. Tidak punya detail; kakinya rekening asal dan rekening tujuan.
+const FINANCE_VOUCHER_KINDS = ['standard', 'advance', 'bank_fee', 'tax_remit', 'transfer'];
+
+const FINANCE_VOUCHER_KIND_DETAIL_TYPE = [
+    'advance'   => 'asset',
+    'bank_fee'  => 'expense',
+    'tax_remit' => 'liability',
+];
+
+// Jenis voucher dari kategori. Kategori tidak ada atau nilainya tidak dikenal = 'standard'.
+function financeVoucherKindOf($conn, ?string $finance_category_id): string {
+    if ($finance_category_id === null || trim($finance_category_id) === '') {
+        return 'standard';
+    }
+    $row = dbOne($conn, "SELECT voucher_kind FROM " . APP_SCHEMA . ".finance_category WHERE id = ? AND deleted_at IS NULL LIMIT 1", [$finance_category_id]);
+    $kind = (string)($row['voucher_kind'] ?? 'standard');
+    return in_array($kind, FINANCE_VOUCHER_KINDS, true) ? $kind : 'standard';
+}
+
+// Memastikan jenis akun detail sesuai jenis voucher. $detail_types: daftar account_type tiap detail, berurutan.
+// Melempar BusinessRuleException (400) dengan pesan yang bisa ditampilkan ke user.
+function assertVoucherKindDetailTypes(string $kind, array $detail_types): void {
+    if (!isset(FINANCE_VOUCHER_KIND_DETAIL_TYPE[$kind])) {
+        return;
+    }
+    $expected = FINANCE_VOUCHER_KIND_DETAIL_TYPE[$kind];
+    foreach ($detail_types as $i => $type) {
+        if ($type !== $expected) {
+            $n = $i + 1;
+            throw new BusinessRuleException("Voucher jenis $kind hanya boleh memakai akun bertipe $expected (detail $n bertipe $type)", 400);
+        }
+    }
+}
+
+// Jurnal transfer antar rekening: kredit rekening asal, debit rekening tujuan, nilai sama. Seimbang by construction.
+// Hanya untuk dua rekening dengan mata uang yang sama, jadi kurs yang dipakai sama untuk kedua kaki.
+// Mengembalikan baris siap pakai untuk postGeneralJournalEntry().
+function buildTransferJournalLines(string $from_account_code_id, string $to_account_code_id, string $voucher_amount, string $exchange_rate): array {
+    if (bccomp($exchange_rate, '0', 6) <= 0) {
+        throw new VoucherJournalException('exchange_rate voucher harus lebih besar dari 0');
+    }
+    $idr = roundMoneyHalfUp(bcmul($voucher_amount, $exchange_rate, 6), 2);
+    return [
+        ['account_code_id' => $from_account_code_id, 'amount' => bcmul($idr, '-1', 2), 'memo' => 'Transfer keluar'],
+        ['account_code_id' => $to_account_code_id,   'amount' => $idr,                 'memo' => 'Transfer masuk'],
+    ];
+}
+
 // Memposting jurnal untuk satu voucher yang sudah posted. Idempoten: kalau sudah ada jurnal aktif
 // untuk voucher ini, tidak diposting ulang. Wajib dipanggil di dalam transaksi pemanggil.
 // Mengembalikan id jurnal, atau null kalau sudah pernah diposting.
@@ -100,6 +154,7 @@ function postFinanceTransactionJournal($conn, string $company_id, string $financ
     if ($existing) return null;
 
     $voucher = dbOne($conn, "SELECT ft.voucher_number, ft.transaction_date, ft.amount, ft.exchange_rate, ft.memo,
+            ft.transfer_to_bank_account_id, fc.voucher_kind,
             ba.account_code_id AS bank_account_code_id, fc.category_type, cur.currency_name
         FROM " . APP_SCHEMA . ".finance_transaction ft
         JOIN " . APP_SCHEMA . ".bank_account ba ON ba.id = ft.bank_account_id
@@ -124,6 +179,28 @@ function postFinanceTransactionJournal($conn, string $company_id, string $financ
         $rate = (string)$rate;
     }
 
+    $label = $voucher['voucher_number'] ?: $finance_transaction_id;
+
+    // BE-96: transfer antar rekening. Satu dokumen, dua kaki (rekening asal dan tujuan), jurnal seimbang.
+    if (!empty($voucher['transfer_to_bank_account_id'])) {
+        $to = dbOne($conn, "SELECT ba.account_code_id, cur.currency_name
+            FROM " . APP_SCHEMA . ".bank_account ba
+            LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
+            WHERE ba.id = ? AND ba.company_id = ? AND ba.deleted_at IS NULL LIMIT 1", [$voucher['transfer_to_bank_account_id'], $company_id]);
+        if (!$to || !$to['account_code_id']) {
+            throw new VoucherJournalException('Rekening tujuan transfer belum dipetakan ke akun GL');
+        }
+        $to_currency = strtoupper((string)($to['currency_name'] ?? 'IDR')) ?: 'IDR';
+        if ($to_currency !== $currency) {
+            throw new VoucherJournalException("Transfer hanya boleh antar rekening dengan mata uang sama ($currency vs $to_currency)");
+        }
+        $lines = buildTransferJournalLines((string)$voucher['bank_account_code_id'], (string)$to['account_code_id'],
+            (string)$voucher['amount'], (string)$rate);
+        $memo = "Transfer antar rekening $label" . ($currency !== 'IDR' ? " (valas $currency @ kurs $rate)" : '');
+        return postGeneralJournalEntry($conn, $company_id, substr((string)$voucher['transaction_date'], 0, 10), $memo,
+            'finance_transaction', $finance_transaction_id, $lines, $username);
+    }
+
     $details = dbAll($conn, "SELECT ftd.account_code_id, ftd.amount, ac.account_type
         FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
         JOIN " . APP_SCHEMA . ".account_code ac ON ac.id = ftd.account_code_id
@@ -132,7 +209,6 @@ function postFinanceTransactionJournal($conn, string $company_id, string $financ
     $lines = buildVoucherJournalLines((string)$voucher['bank_account_code_id'], (string)$voucher['amount'], (string)$rate,
         (string)$voucher['category_type'], $details);
 
-    $label = $voucher['voucher_number'] ?: $finance_transaction_id;
     $memo  = "Voucher kas/bank $label" . ($currency !== 'IDR' ? " (valas $currency @ kurs $rate)" : '');
     return postGeneralJournalEntry($conn, $company_id, substr((string)$voucher['transaction_date'], 0, 10), $memo,
         'finance_transaction', $finance_transaction_id, $lines, $username);

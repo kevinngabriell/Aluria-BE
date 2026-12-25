@@ -138,7 +138,8 @@ function getAllPurchaseReceives($conn, $company_id, $params) {
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pr.updated_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user au ON au.user_id COLLATE utf8mb4_general_ci = pr.approved_by";
 
-    $result       = mysqli_query($conn, "SELECT pr.*, po.po_display_number, s.supplier_name, sv.ship_name, ps.status_name,
+    // FE-68: status PO ikut di daftar agar FE tidak mengambil PO satu per satu.
+    $result       = mysqli_query($conn, "SELECT pr.*, po.po_display_number, po.status_id AS po_status_id, s.supplier_name, sv.ship_name, ps.status_name,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by,
             CONCAT(au.first_name, ' ', au.last_name) AS approved_by
@@ -244,6 +245,19 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
     $purchase_receive_id = generateUUID();
     $now                 = date('Y-m-d H:i:s');
 
+    // BE-71: setiap item penerimaan menunjuk baris PO-nya (purchase_order_item_id), bukan hanya nama produk.
+    $po_item_rows  = loadPurchaseOrderItemsForLink($conn, $input['purchase_order_id']);
+    $po_item_links = [];
+    try {
+        foreach (array_values($input['items']) as $idx => $item) {
+            $po_item_links[$idx] = resolvePurchaseOrderItemIdForReceive($po_item_rows,
+                $item['purchase_order_item_id'] ?? null, $item['product_id'] ?? null, (string)$item['product_name']);
+        }
+    } catch (BusinessRuleException $e) {
+        jsonResponse($e->getCode() ?: 422, $e->getMessage());
+        return;
+    }
+
     $conn->begin_transaction();
     try {
         $sql = "INSERT INTO " . APP_SCHEMA . ".purchase_receive
@@ -254,14 +268,17 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
             throw new Exception(mysqli_error($conn));
         }
 
-        foreach ($input['items'] as $item) {
+        // BE-79: jenis PPN PO dibaca sekali untuk semua item, bukan per item.
+        $receive_ppn_type_id = purchaseOrderPpnTypeIdForDoc($conn, 'purchase_order', $purchase_order_id, $company_id);
+        foreach (array_values($input['items']) as $idx => $item) {
             $item_id        = generateUUID();
             $product_name   = mysqli_real_escape_string($conn, $item['product_name']);
+            $po_item_id_sql = ($po_item_links[$idx] ?? null) !== null ? "'" . mysqli_real_escape_string($conn, $po_item_links[$idx]) . "'" : 'NULL';
             $quantity       = sqlPositiveDecimal($item['quantity'], 'quantity');
             $packaging_size = sqlDecimal($item['packaging_size'], 'packaging_size');
             $unit_price     = sqlDecimal($item['unit_price'], 'unit_price', false);
             // FE-PAGE-02: vat/total dihitung server dari ppn_type PO induk. Nilai vat/total dari client diabaikan.
-            $line_amounts = purchaseLineAmounts($conn, purchaseOrderPpnTypeIdForDoc($conn, 'purchase_order', $purchase_order_id, $company_id), $quantity, $unit_price);
+            $line_amounts = purchaseLineAmounts($conn, $receive_ppn_type_id, $quantity, $unit_price);
             $vat          = $line_amounts['vat'];
             $total        = $line_amounts['total'];
 
@@ -280,8 +297,8 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
             }
 
             $item_sql = "INSERT INTO " . APP_SCHEMA . ".purchase_receive_item
-                         (id, purchase_receive_id, product_name, product_id, quantity, packaging_size, unit_price, vat, total, created_by, created_at)
-                         VALUES ('$item_id', '$purchase_receive_id', '$product_name', $product_id_sql, $quantity, $packaging_size, $unit_price, $vat, $total, '$username', '$now')";
+                         (id, purchase_receive_id, product_name, product_id, purchase_order_item_id, quantity, packaging_size, unit_price, vat, total, created_by, created_at)
+                         VALUES ('$item_id', '$purchase_receive_id', '$product_name', $product_id_sql, $po_item_id_sql, $quantity, $packaging_size, $unit_price, $vat, $total, '$username', '$now')";
 
             if (!mysqli_query($conn, $item_sql)) {
                 throw new Exception(mysqli_error($conn));
@@ -759,6 +776,7 @@ $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
 $username   = currentActorId($authUser);
 requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'purchase_receive', $method);
+requireModuleView($conn, $authUser['app_role_id'] ?? null, 'purchase_receive', $method); // R2-BE-24
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
@@ -803,7 +821,7 @@ try {
             case 'revision':
                 // FE-PAGE-10 (opsi b): revisi atomik header + item + status dalam satu transaksi.
                 if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
-                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_receive.approve')) {
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_receive.revise')) {
                     jsonResponse(403, 'You do not have permission to revise purchase receives');
                 }
                 require_once __DIR__ . '/revision.php';
@@ -812,7 +830,7 @@ try {
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_receive.approve')) {
+                if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'purchase_receive.revise')) {
                     jsonResponse(403, 'You do not have permission to revise purchase receives');
                 }
                 revisePurchaseReceive($conn, $purchase_receive_id, $input, $username, $company_id);

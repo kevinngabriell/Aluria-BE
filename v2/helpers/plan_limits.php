@@ -1,20 +1,24 @@
 <?php
-// R2-BE-50: batas jumlah pengguna aktif per paket langganan. SATU-SATUNYA tempat angka batas ini.
+// R2-BE-50 / K7: batas jumlah pengguna aktif per paket langganan. SATU-SATUNYA tempat angka batas ini.
 //
-// STATUS: TBD. Angka per paket belum ditetapkan pemilik. Selama nilainya null, batas tidak diberlakukan
-// (perilaku sama seperti sebelum fitur ini). Setelah angka paket final, isi PLAN_USER_LIMITS dengan
-// service_id paket dari app_services (Movira), mis. 'svc_xxx' => 5. Tidak perlu mengubah kode lain.
+// Keputusan pemilik (K7, dari gambar paket): Starter = 5 user aktif, Business = 15, Enterprise = tidak terbatas (null).
+// Paket yang tersimpan: app_subscription.service_id (sumber kebenaran; app_company tidak punya kolom paket).
+// service_id di bawah adalah id dari movira_core_dev.app_services (dicek lewat SELECT). Pastikan id yang sama
+// di prod sebelum rilis; bila berbeda, isi id prod di sini. Paket yang tidak terdaftar memakai PLAN_USER_LIMIT_DEFAULT (null).
 //
 // Dibaca saat menyetujui karyawan (hr/employee: approve) lewat assertUserLimitAvailable().
 
 require_once __DIR__ . '/subscription.php';
 
-// Batas bila paket tidak ada di PLAN_USER_LIMITS. TBD: null = tidak dibatasi.
+// Batas bila paket tidak ada di PLAN_USER_LIMITS. null = tidak dibatasi.
 const PLAN_USER_LIMIT_DEFAULT = null;
 
-// service_id => jumlah maksimal pengguna berstatus 'verified' (termasuk owner).
-// TBD: isi setelah paket final. Contoh: 'service_id_contoh' => 5,
-const PLAN_USER_LIMITS = [];
+// service_id => jumlah maksimal pengguna berstatus 'verified' (termasuk owner). null = tidak terbatas.
+const PLAN_USER_LIMITS = [
+    'appservice_alu_starter'                => 5,
+    'appservice_alu_business'               => 15,
+    '01a23019-935e-7160-906f-33e1b897aee8'  => null, // Enterprise
+];
 
 /**
  * Batas pengguna untuk perusahaan ini, dari paket langganan yang aktif (atau trial terakhir).
@@ -50,7 +54,7 @@ function assertUserLimitAvailable($conn, string $company_id): void {
     $active = $result ? (int)mysqli_fetch_assoc($result)['n'] : 0;
     if ($active + 1 > $limit) {
         $conn->rollback(); // pemanggil membuka transaksi; tutup dulu sebelum menjawab
-        jsonResponse(409, "Batas pengguna paket ini sudah tercapai ($limit pengguna aktif). Tingkatkan paket untuk menambah pengguna.",
-            ['limit' => $limit, 'active' => $active]);
+        // i18n: hanya kode error yang dikirim. FE menerjemahkan USER_LIMIT_REACHED dan memakai limit/active.
+        respond(409, 'USER_LIMIT_REACHED', ['limit' => $limit, 'active' => $active], 'USER_LIMIT_REACHED');
     }
 }

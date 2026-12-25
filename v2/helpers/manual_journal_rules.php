@@ -48,7 +48,19 @@ function normalizeManualJournalLines(array $lines): array {
         $credit_total = bcadd($credit_total, $credit, 2);
 
         $memo = isset($line['memo']) && trim((string)$line['memo']) !== '' ? trim((string)$line['memo']) : null;
-        $normalized[] = ['account_code_id' => $account, 'debit' => $debit, 'credit' => $credit, 'memo' => $memo];
+
+        // BE-91: jumlah valas opsional (selalu positif, tanda mengikuti debit/credit). Wajib untuk rekening valas,
+        // dicek di finance/general-journal karena perlu tabel bank_account.
+        $foreign = null;
+        if (isset($line['foreign_amount']) && trim((string)$line['foreign_amount']) !== '') {
+            $foreign = trim((string)$line['foreign_amount']);
+            if (!preg_match('/^\d+(\.\d{1,2})?$/', $foreign) || bccomp($foreign, '0', 2) <= 0) {
+                throw new BusinessRuleException("Baris $n: jumlah valas harus angka positif, maksimal 2 desimal", 400);
+            }
+            $foreign = bcadd($foreign, '0', 2);
+        }
+
+        $normalized[] = ['account_code_id' => $account, 'debit' => $debit, 'credit' => $credit, 'memo' => $memo, 'foreign_amount' => $foreign];
     }
 
     if (bccomp($debit_total, $credit_total, 2) !== 0) {
@@ -75,11 +87,17 @@ function buildPostableManualJournalLines(array $normalized, array $account_types
         if ($type === null) {
             throw new BusinessRuleException("Akun {$line['account_code_id']} tidak ditemukan", 400);
         }
-        $lines[] = [
+        $amount = manualJournalAmountFor((string)$type, $line['debit'], $line['credit']);
+        $postable = [
             'account_code_id' => $line['account_code_id'],
-            'amount'          => manualJournalAmountFor((string)$type, $line['debit'], $line['credit']),
+            'amount'          => $amount,
             'memo'            => $line['memo'],
         ];
+        // BE-91: tanda jumlah valas sama dengan amount, supaya saldo valas dan saldo GL searah.
+        if (($line['foreign_amount'] ?? null) !== null) {
+            $postable['foreign_amount'] = bccomp($amount, '0', 2) < 0 ? bcmul($line['foreign_amount'], '-1', 2) : $line['foreign_amount'];
+        }
+        $lines[] = $postable;
     }
     return $lines;
 }

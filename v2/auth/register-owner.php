@@ -224,7 +224,8 @@ function registerOwner($conn, $input): void {
 
     // BE-CORE-06: the free trial and the payment link are NOT started here. They start only after
     // the email is verified (POST /account/verify-email), so a fake or stolen email cannot claim a trial.
-    $email_sent = issueEmailVerificationCode($conn, $email, $language, $ip);
+    // R2-BE-43: the mail is sent after the response (email_sent = queued).
+    $email_sent = issueEmailVerificationCode($conn, $email, $language, $ip, true);
 
     authResponse(201, 'Registration successful. Verify your email with the code we sent to start your free trial or payment.', null, [
         'user_id'                     => $user_id,

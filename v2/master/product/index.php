@@ -155,6 +155,9 @@ function updateProduct($conn, $product_id, $input, $username, $company_id) {
         return;
     }
 
+    // R2-BE-106: old values are read before the update, so the audit row holds from/to.
+    $audit_fields = ['product_name', 'product_code', 'product_desc', 'hs_code', 'product_category', 'base_uom_id', 'reference_price'];
+    $before       = readAuditFields($conn, 'product', $product_id, $company_id, $audit_fields);
     $updates = [];
 
     if (isset($input['product_name'])) {
@@ -220,8 +223,8 @@ function updateProduct($conn, $product_id, $input, $username, $company_id) {
     $updates[] = "updated_at = '$now'";
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".product SET " . implode(', ', $updates) . " WHERE id = '$product_id' AND company_id = '$company_id'");
-    // New values only: the old values are not read back in this change (R2-BE-106 remains partial).
-    insertAuditLog($conn, $company_id, 'product', $product_id, 'update', $username, null, json_encode($input, JSON_UNESCAPED_UNICODE));
+    $after = readAuditFields($conn, 'product', $product_id, $company_id, $audit_fields);
+    insertAuditLog($conn, $company_id, 'product', $product_id, 'update', $username, null, auditFieldDiff($before, $after));
     jsonResponse(200, 'Product updated successfully');
 }
 

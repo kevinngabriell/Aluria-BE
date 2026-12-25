@@ -39,6 +39,8 @@ function buildRevaluationLines(string $bank_account_code_id, string $adjustment,
 }
 
 // Saldo valas rekening sampai $period_end (inklusif).
+// BE-91: jurnal manual di akun rekening ini ikut (foreign_amount, sudah bertanda). Kaki transfer masuk
+// (finance_transaction.transfer_to_bank_account_id, BE-96) juga ikut sebagai penambahan.
 function bankValasBalance($conn, string $company_id, string $bank_account_id, string $period_end): string {
     $row = dbOne($conn, "SELECT COALESCE(SUM(s.amt), 0) AS balance FROM (
             SELECT CASE WHEN fc.category_type = 'debit' THEN ft.amount ELSE -ft.amount END AS amt
@@ -47,11 +49,26 @@ function bankValasBalance($conn, string $company_id, string $bank_account_id, st
             WHERE ft.bank_account_id = ? AND ft.company_id = ? AND ft.deleted_at IS NULL
               AND ft.transaction_status = 'posted' AND ft.transaction_date <= ?
             UNION ALL
+            SELECT ft.amount AS amt
+            FROM " . APP_SCHEMA . ".finance_transaction ft
+            WHERE ft.transfer_to_bank_account_id = ? AND ft.company_id = ? AND ft.deleted_at IS NULL
+              AND ft.transaction_status = 'posted' AND ft.transaction_date <= ?
+            UNION ALL
             SELECT CASE WHEN fp.customer_id IS NOT NULL THEN fp.paid_amount ELSE -fp.paid_amount END AS amt
             FROM " . APP_SCHEMA . ".finance_payment fp
             WHERE fp.bank_account_id = ? AND fp.company_id = ? AND fp.deleted_at IS NULL
               AND fp.transaction_status = 'posted' AND fp.paid_amount IS NOT NULL AND fp.payment_date <= ?
-        ) s", [$bank_account_id, $company_id, $period_end, $bank_account_id, $company_id, $period_end]);
+            UNION ALL
+            SELECT gjd.foreign_amount AS amt
+            FROM " . APP_SCHEMA . ".general_journal_detail gjd
+            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL
+                AND gj.transaction_status = 'posted' AND gj.company_id = ? AND gj.transaction_date <= ?
+            JOIN " . APP_SCHEMA . ".bank_account ba ON ba.id = ? AND ba.account_code_id = gjd.account_code_id
+            WHERE gjd.foreign_amount IS NOT NULL AND gjd.deleted_at IS NULL
+        ) s", [$bank_account_id, $company_id, $period_end,
+               $bank_account_id, $company_id, $period_end,
+               $bank_account_id, $company_id, $period_end,
+               $company_id, $period_end, $bank_account_id]);
     return bcadd((string)$row['balance'], '0', 2);
 }
 
@@ -90,10 +107,11 @@ function computeBankRevaluation($conn, string $company_id, string $bank_account_
     $untracked = dbOne($conn, "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".general_journal_detail gjd
         JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
         WHERE gjd.account_code_id = ? AND gjd.deleted_at IS NULL AND gj.company_id = ? AND gj.transaction_date <= ?
+          AND gjd.foreign_amount IS NULL
           AND gj.source_module NOT IN ('finance_transaction', 'finance_transaction_void', 'finance_payment', 'finance_payment_void', 'fx_revaluation')",
         [$bank['account_code_id'], $company_id, $period_end]);
     if ((int)$untracked['n'] > 0) {
-        return $base + ['status' => 'error', 'message' => 'Ada ' . (int)$untracked['n'] . ' baris jurnal di akun rekening ini yang tidak punya jumlah valas (mis. jurnal manual). Revaluasi ditolak sampai saldo itu dipindah ke voucher atau diberi saldo valas'];
+        return $base + ['status' => 'error', 'message' => 'Ada ' . (int)$untracked['n'] . ' baris jurnal di akun rekening ini yang tidak punya jumlah valas. Isi jumlah valas pada jurnal manual, atau pindahkan saldo itu ke voucher, lalu coba lagi'];
     }
 
     $already = dbOne($conn, "SELECT id FROM " . APP_SCHEMA . ".fx_revaluation

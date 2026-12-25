@@ -18,15 +18,17 @@ const WAREHOUSE_TRANSACTION_TYPES = ['stock_in', 'stock_out', 'adjustment', 'tra
 const WAREHOUSE_SHORTFALL_POLICIES = ['block', 'allow_with_flag'];
 
 function getWarehouseCompanySetting($conn, $company_id) {
-    $result = mysqli_query($conn, "SELECT qc_hold_enabled, fifo_enabled, auto_stock_in_enabled, shortfall_policy
+    $result = mysqli_query($conn, "SELECT qc_hold_enabled, fifo_enabled, auto_stock_in_enabled, shortfall_policy, transfer_approval_enabled
         FROM " . APP_SCHEMA . ".warehouse_company_setting WHERE company_id = '$company_id' LIMIT 1");
     $row = $result && mysqli_num_rows($result) > 0 ? mysqli_fetch_assoc($result) : null;
     $policy = $row['shortfall_policy'] ?? 'block';
     return [
-        'qc_hold_enabled'       => $row ? (bool)(int)$row['qc_hold_enabled'] : true,
-        'fifo_enabled'          => $row ? (bool)(int)$row['fifo_enabled'] : true,
-        'auto_stock_in_enabled' => $row ? (bool)(int)($row['auto_stock_in_enabled'] ?? 1) : true,
-        'shortfall_policy'      => in_array($policy, WAREHOUSE_SHORTFALL_POLICIES, true) ? $policy : 'block',
+        'qc_hold_enabled'            => $row ? (bool)(int)$row['qc_hold_enabled'] : true,
+        'fifo_enabled'               => $row ? (bool)(int)$row['fifo_enabled'] : true,
+        'auto_stock_in_enabled'      => $row ? (bool)(int)($row['auto_stock_in_enabled'] ?? 1) : true,
+        'shortfall_policy'           => in_array($policy, WAREHOUSE_SHORTFALL_POLICIES, true) ? $policy : 'block',
+        // BE-103: approval transfer. Default mati (perilaku lama).
+        'transfer_approval_enabled'  => $row ? (bool)(int)($row['transfer_approval_enabled'] ?? 0) : false,
     ];
 }
 
@@ -665,11 +667,17 @@ function receiveWarehouseStockIn($conn, $company_id, $username, $product_id, $lo
 // null = semua lokasi (perilaku lama, hanya untuk dokumen tanpa lokasi).
 // Lot dikunci FOR UPDATE di dalam transaksi pemanggil, jadi dua approval paralel tidak bisa
 // mengambil qty yang sama.
-function allocateWarehouseStockOutFifo($conn, $company_id, array $lines, ?string $location_id = null): array {
+// BE-69: $source_document_ids (opsional) membatasi lot ke penerimaan asal (source_module purchase_receive).
+// Kosong = perilaku lama (FIFO dari semua lot).
+function allocateWarehouseStockOutFifo($conn, $company_id, array $lines, ?string $location_id = null, array $source_document_ids = []): array {
     $company_sql  = mysqli_real_escape_string($conn, $company_id);
     $location_sql = $location_id !== null && trim($location_id) !== ''
         ? " AND location_id = '" . mysqli_real_escape_string($conn, $location_id) . "'"
         : '';
+    if (!empty($source_document_ids)) {
+        $source_sql = implode(',', array_map(fn($id) => "'" . mysqli_real_escape_string($conn, (string)$id) . "'", $source_document_ids));
+        $location_sql .= " AND source_module = 'purchase_receive' AND source_document_id IN ($source_sql)";
+    }
     $lots_by_product = [];   // product_id => list of ['id', 'available'] (decimal string)
     $consumed_by_lot = [];   // warehouse_lot_id => ['product_id', 'quantity'] (decimal string)
     $shortfalls      = [];

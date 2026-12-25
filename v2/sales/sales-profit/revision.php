@@ -52,6 +52,9 @@ function reviseSalesProfitWithItems($conn, $sales_profit_id, $input, $username, 
 
     withDocumentLock($conn, APP_SCHEMA . '.sales_profit', $status_table, $sales_profit_id, $company_id, ['Rejected'], 'Sales profit', 'revise',
         function () use ($conn, $sales_profit_id, $company_id, $username, $rows, $method, $notes, $now, $id_sql, $cid_sql, $user_sql, $status_table) {
+            // BE-27: nilai lama header dan item sebelum revisi, dicatat per item di audit_log.changes.
+            $audit_args  = [APP_SCHEMA . '.sales_profit', $sales_profit_id, ['status_id'], APP_SCHEMA . '.sales_profit_item', 'sales_profit_id', ['product_name', 'quantity', 'price', 'landed_cost']];
+            $audit_before = auditRevisionSnapshot($conn, ...$audit_args);
             $draft_id = getDocumentStatusId($conn, $status_table, 'Draft');
             if (!$draft_id) {
                 return ['code' => 500, 'message' => 'Draft status is not configured'];
@@ -107,7 +110,8 @@ function reviseSalesProfitWithItems($conn, $sales_profit_id, $input, $username, 
             // BE-68: revisi Profit dibatasi qty SO dan pihak yang sama (sama dengan create).
             assertDocumentLinks($conn, $company_id, 'sales_profit', $sales_profit_id);
 
-            insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'revised', $username, $notes);
+            insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'revised', $username, $notes,
+                auditRevisionChangesJson($audit_before, auditRevisionSnapshot($conn, ...$audit_args)));
             return ['code' => 200, 'message' => 'Sales profit revised successfully'];
         });
 }

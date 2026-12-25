@@ -74,8 +74,17 @@ function revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $userna
             $product_name = trim((string)$item['product_name']);
             if ($product_name === '') { jsonResponse(400, "items[$i].product_name cannot be empty"); return; }
         }
+        // R2-BE-17: product_id ikut diubah bersama nama. Bila dikirim, nama mengikuti master produk.
+        $product = null;
+        if (array_key_exists('product_id', $item)) {
+            $product = documentItemProduct($conn, $company_id, $item['product_id']);
+            if ($product['product_id'] !== null) {
+                $product_name = $product['product_name'];
+            }
+        }
         $rows[] = [
             'id'           => $item_id,
+            'product_id'   => $product,
             'product_name' => $product_name,
             'quantity'     => sqlPositiveDecimal((string)($item['quantity'] ?? ''), "items[$i].quantity"),
             'unit_price'   => sqlDecimal((string)($item['unit_price'] ?? ''), "items[$i].unit_price", false),
@@ -105,6 +114,12 @@ function revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $userna
             if (!$draft_id) {
                 return ['code' => 500, 'message' => 'Draft status is not configured'];
             }
+
+            // R2-BE-27: nilai lama header dan item, dicatat ke audit_log.changes per item.
+            $audit_fields_header = array_keys($header);
+            $audit_fields_item   = ['product_id', 'product_name', 'quantity', 'unit_price'];
+            $audit_before_header = auditItemSnapshot($conn, APP_SCHEMA . '.purchase_order', 'id', $purchase_order_id, $audit_fields_header);
+            $audit_before_items  = auditItemSnapshot($conn, APP_SCHEMA . '.purchase_order_item', 'purchase_order_id', $purchase_order_id, $audit_fields_item);
 
             // 1. Header + status Draft
             $set = [];
@@ -141,6 +156,11 @@ function revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $userna
                     return ['code' => 404, 'message' => "Purchase order item {$row['id']} not found"];
                 }
                 $item_set = [];
+                if ($row['product_id'] !== null) {
+                    $item_set[] = $row['product_id']['product_id'] !== null
+                        ? "product_id = '" . mysqli_real_escape_string($conn, $row['product_id']['product_id']) . "'"
+                        : "product_id = NULL";
+                }
                 if ($row['product_name'] !== null) {
                     $item_set[] = "product_name = '" . mysqli_real_escape_string($conn, $row['product_name']) . "'";
                 }
@@ -170,7 +190,11 @@ function revisePurchaseOrderWithItems($conn, $purchase_order_id, $input, $userna
                 }
             }
 
-            insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'revised', $username, $notes);
+            $audit_changes = json_encode([
+                'header' => auditItemChanges($audit_before_header, auditItemSnapshot($conn, APP_SCHEMA . '.purchase_order', 'id', $purchase_order_id, $audit_fields_header)),
+                'items'  => auditItemChanges($audit_before_items, auditItemSnapshot($conn, APP_SCHEMA . '.purchase_order_item', 'purchase_order_id', $purchase_order_id, $audit_fields_item)),
+            ], JSON_UNESCAPED_UNICODE);
+            insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'revised', $username, $notes, $audit_changes);
             return ['code' => 200, 'message' => 'Purchase order revised successfully'];
         });
 }

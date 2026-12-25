@@ -494,6 +494,8 @@ function createFinancePayment($conn, $input, $username, $company_id) {
         if (!mysqli_query($conn, $row['sql'])) {
             throw new Exception(mysqli_error($conn));
         }
+        // R2-BE-48: the idempotency response is stored in the same transaction as the payment.
+        stageIdempotentResponse($conn, 201, 'Finance payment created successfully', ['finance_payment_id' => $row['id']]);
         txCommit($conn);
     } catch (FinanceRuleException $e) {
         txRollback($conn);

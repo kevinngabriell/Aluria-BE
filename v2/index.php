@@ -79,6 +79,11 @@ switch ($module) {
         require __DIR__ . '/lookup/index.php';
         break;
 
+    // Deploy health check and smoke test (R2-BE-39). No login, no data.
+    case 'health':
+        require __DIR__ . '/health/index.php';
+        break;
+
     // ── Master data — global lookups ────────────────────────────────────────
     case 'region':
         require __DIR__ . '/master/region/index.php';
@@ -206,6 +211,9 @@ switch ($module) {
     case 'finance-payment':
         require __DIR__ . '/finance/finance-payment/index.php';
         break;
+    case 'bank-reconciliation': // BE-96: rekonsiliasi rekening koran sederhana
+        require __DIR__ . '/finance/bank-reconciliation/index.php';
+        break;
     case 'general-journal':
         require __DIR__ . '/finance/general-journal/index.php';
         break;
@@ -234,6 +242,18 @@ switch ($module) {
         break;
     case 'warehouse-summary':
         require __DIR__ . '/warehouse/warehouse-summary/index.php';
+        break;
+    case 'unit-cost-gaps': // K1: lot bersaldo tanpa harga beli
+        require __DIR__ . '/warehouse/unit-cost-gaps/index.php';
+        break;
+    case 'unit-cost-fill': // K1: isi harga lot (pembelian terakhir atau manual)
+        require __DIR__ . '/warehouse/unit-cost-fill/index.php';
+        break;
+    case 'stock-opname': // BE-103: stok opname
+        require __DIR__ . '/warehouse/stock-opname/index.php';
+        break;
+    case 'transfer-request': // BE-103: approval transfer gudang
+        require __DIR__ . '/warehouse/transfer-request/index.php';
         break;
 
     // ── HR ───────────────────────────────────────────────────────────────────

@@ -46,10 +46,13 @@ SET @sql := (SELECT IF(COUNT(*) = 0,
   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'document_center' AND COLUMN_NAME = 'file_object_id');
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
--- index untuk cek "file sudah dipakai dokumen lain"
+-- R2-BE-113: satu file upload hanya boleh dipakai satu dokumen. UNIQUE, bukan INDEX biasa.
+-- MySQL mengizinkan banyak NULL pada kolom UNIQUE, jadi dokumen lama tanpa file tidak bermasalah.
+-- Bila ALTER ini gagal karena ada file_object_id ganda, cari dengan:
+--   SELECT file_object_id, COUNT(*) FROM document_center WHERE file_object_id IS NOT NULL GROUP BY file_object_id HAVING COUNT(*) > 1;
 SET @sql := (SELECT IF(COUNT(*) = 0,
-    'ALTER TABLE document_center ADD INDEX idx_document_center_file_object (file_object_id)',
+    'ALTER TABLE document_center ADD UNIQUE INDEX uq_document_center_file_object (file_object_id)',
     'SELECT 1')
   FROM information_schema.STATISTICS
-  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'document_center' AND INDEX_NAME = 'idx_document_center_file_object');
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'document_center' AND INDEX_NAME = 'uq_document_center_file_object');
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;

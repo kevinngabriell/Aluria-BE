@@ -97,8 +97,9 @@ function getOverviewAnalytics($conn, $company_id, $params) {
     $monthly_from = mysqli_real_escape_string($conn, $monthly_from);
     $monthly_to   = mysqli_real_escape_string($conn, $monthly_to);
 
-    jsonResponse(200, 'Overview analytics found', [
+    // BE-94: mengembalikan data (bukan jsonResponse) supaya analytics/index.php bisa menyimpannya di cache.
+    return [
         'summary' => buildOverviewSummary($conn, $company_id, $ytd_from, $ytd_to),
         'monthly' => buildOverviewMonthly($conn, $company_id, $monthly_from, $monthly_to),
-    ]);
+    ];
 }

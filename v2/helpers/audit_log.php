@@ -57,3 +57,84 @@ function readAuditFields($conn, string $table, string $id, string $company_id, a
         WHERE id = ? AND company_id = ? LIMIT 1", [$id, $company_id]);
     return $row ?? [];
 }
+
+/**
+ * R2-BE-27: snapshot baris item (atau header) dokumen untuk audit revisi per item. Mengembalikan
+ * [id => [kolom => nilai]] untuk baris yang belum dihapus. Dipanggil dua kali di dalam lock dokumen:
+ * sebelum dan sesudah UPDATE, lalu dibandingkan dengan auditItemChanges().
+ *
+ * @param string   $table         Nama tabel lengkap, mis. APP_SCHEMA . '.purchase_order_item'.
+ * @param string   $parent_column Kolom induk, mis. 'purchase_order_id'; 'id' untuk header.
+ * @param string   $parent_id     Nilai induk (sudah dikutip oleh pemanggil bila perlu; di sini di-escape).
+ * @param string[] $fields        Kolom yang dicatat. Hanya huruf kecil dan underscore (dipasang ke SQL).
+ */
+function auditItemSnapshot($conn, string $table, string $parent_column, string $parent_id, array $fields): array {
+    foreach (array_merge([$parent_column], $fields) as $field) {
+        if (!preg_match('/^[a-z_]+$/', $field)) {
+            throw new InvalidArgumentException("Invalid audit field: $field");
+        }
+    }
+    $cols = implode(', ', array_unique(array_merge(['id'], $fields)));
+    $res  = mysqli_query($conn, "SELECT $cols FROM $table
+        WHERE $parent_column = '" . mysqli_real_escape_string($conn, $parent_id) . "' AND deleted_at IS NULL");
+    $map  = [];
+    if ($res) {
+        foreach (mysqli_fetch_all($res, MYSQLI_ASSOC) as $row) {
+            $map[(string)$row['id']] = $row;
+        }
+    }
+    return $map;
+}
+
+/**
+ * R2-BE-27: selisih snapshot sebelum dan sesudah revisi, per id. Item yang dihapus ditandai
+ * 'deleted' => true dengan nilai lama. Item yang tidak berubah tidak muncul. Hasil berupa array,
+ * pemanggil yang menyimpan ke audit_log.changes dengan json_encode().
+ */
+function auditItemChanges(array $before, array $after): array {
+    $changes = [];
+    foreach ($before as $id => $old) {
+        if (!isset($after[$id])) {
+            $changes[$id] = ['deleted' => true, 'before' => $old];
+            continue;
+        }
+        $diff = [];
+        foreach ($old as $field => $from) {
+            if ($field === 'id') continue;
+            $to = $after[$id][$field] ?? null;
+            if ((string)$from !== (string)$to) {
+                $diff[$field] = ['from' => $from, 'to' => $to];
+            }
+        }
+        if ($diff) $changes[$id] = $diff;
+    }
+    foreach ($after as $id => $new) {
+        if (!isset($before[$id])) {
+            $changes[$id] = ['added' => true, 'after' => $new];
+        }
+    }
+    return $changes;
+}
+
+/**
+ * BE-27: snapshot header dan item sebelum/sesudah revisi. $id = id header. Dipanggil dua kali di dalam
+ * transaksi revisi (sebelum UPDATE dan sesudah UPDATE), lalu hasilnya dibandingkan lewat auditRevisionChangesJson().
+ *
+ * @param string[] $header_fields kolom header yang bisa berubah
+ * @param string[] $item_fields   kolom item yang bisa berubah
+ */
+function auditRevisionSnapshot($conn, string $header_table, string $id, array $header_fields,
+                               string $item_table, string $parent_column, array $item_fields): array {
+    return [
+        'header' => auditItemSnapshot($conn, $header_table, 'id', $id, $header_fields),
+        'items'  => auditItemSnapshot($conn, $item_table, $parent_column, $id, $item_fields),
+    ];
+}
+
+/** BE-27: JSON perubahan revisi (header dan per item, nilai lama dan baru) untuk audit_log.changes. */
+function auditRevisionChangesJson(array $before, array $after): string {
+    return json_encode([
+        'header' => auditItemChanges($before['header'], $after['header']),
+        'items'  => auditItemChanges($before['items'], $after['items']),
+    ], JSON_UNESCAPED_UNICODE);
+}

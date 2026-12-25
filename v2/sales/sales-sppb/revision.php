@@ -52,6 +52,9 @@ function reviseSalesSppbWithItems($conn, $sales_sppb_id, $input, $username, $com
 
     withDocumentLock($conn, APP_SCHEMA . '.sales_sppb', $status_table, $sales_sppb_id, $company_id, ['Rejected'], 'Sales SPPB', 'revise',
         function () use ($conn, $sales_sppb_id, $company_id, $username, $rows, $notes, $now, $id_sql, $cid_sql, $user_sql, $status_table) {
+            // BE-27: nilai lama header dan item sebelum revisi, dicatat per item di audit_log.changes.
+            $audit_args  = [APP_SCHEMA . '.sales_sppb', $sales_sppb_id, ['status_id'], APP_SCHEMA . '.sales_sppb_item', 'sales_sppb_id', ['product_name', 'quantity', 'uom_id', 'send_to_address', 'description']];
+            $audit_before = auditRevisionSnapshot($conn, ...$audit_args);
             $draft_id = getDocumentStatusId($conn, $status_table, 'Draft');
             if (!$draft_id) {
                 return ['code' => 500, 'message' => 'Draft status is not configured'];
@@ -99,7 +102,8 @@ function reviseSalesSppbWithItems($conn, $sales_sppb_id, $input, $username, $com
             // BE-68: qty SPPB yang direvisi tetap dibatasi qty SO (sama dengan create dan approve).
             assertDocumentLinks($conn, $company_id, 'sales_sppb', $sales_sppb_id);
 
-            insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'revised', $username, $notes);
+            insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'revised', $username, $notes,
+                auditRevisionChangesJson($audit_before, auditRevisionSnapshot($conn, ...$audit_args)));
             return ['code' => 200, 'message' => 'Sales SPPB revised successfully'];
         });
 }

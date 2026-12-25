@@ -80,6 +80,9 @@ function revisePurchaseReceiveWithItems($conn, $purchase_receive_id, $input, $us
 
     withDocumentLock($conn, APP_SCHEMA . '.purchase_receive', $status_table, $purchase_receive_id, $company_id, ['Rejected'], 'Purchase receive', 'revise',
         function () use ($conn, $purchase_receive_id, $company_id, $username, $header, $rows, $qc_hold_enabled, $notes, $now, $id_sql, $cid_sql, $user_sql, $status_table, $ppn_type_id) {
+            // BE-27: nilai lama header dan item sebelum revisi, dicatat per item di audit_log.changes.
+            $audit_args  = [APP_SCHEMA . '.purchase_receive', $purchase_receive_id, ['ship_via_id', 'receiving_date', 'ship_date'], APP_SCHEMA . '.purchase_receive_item', 'purchase_receive_id', ['product_id', 'product_name', 'quantity', 'unit_price', 'packaging_size']];
+            $audit_before = auditRevisionSnapshot($conn, ...$audit_args);
             $draft_id = getDocumentStatusId($conn, $status_table, 'Draft');
             if (!$draft_id) {
                 return ['code' => 500, 'message' => 'Draft status is not configured'];
@@ -162,7 +165,8 @@ function revisePurchaseReceiveWithItems($conn, $purchase_receive_id, $input, $us
 
             // BE-TRX-16: supplier tetap sama dengan PO dan qty tetap dalam sisa PO.
             assertDocumentLinks($conn, $company_id, 'purchase_receive', $purchase_receive_id);
-            insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'revised', $username, $notes);
+            insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'revised', $username, $notes,
+                auditRevisionChangesJson($audit_before, auditRevisionSnapshot($conn, ...$audit_args)));
             return ['code' => 200, 'message' => 'Purchase receive revised successfully'];
         });
 }

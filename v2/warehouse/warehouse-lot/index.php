@@ -29,7 +29,7 @@ function getAllWarehouseLots($conn, $company_id, $params) {
         $location_id = mysqli_real_escape_string($conn, $params['location_id']);
         $where .= " AND wl.location_id = '$location_id'";
     }
-    if (isset($params['qc_status']) && in_array($params['qc_status'], ['pending', 'passed', 'hold'], true)) {
+    if (isset($params['qc_status']) && in_array($params['qc_status'], ['pending', 'passed', 'hold', 'rejected'], true)) {
         $where .= " AND wl.qc_status = '" . $params['qc_status'] . "'";
     }
     if (isset($params['source_module']) && trim($params['source_module']) !== '') {
@@ -38,14 +38,22 @@ function getAllWarehouseLots($conn, $company_id, $params) {
     if (isset($params['source_document_id']) && trim($params['source_document_id']) !== '') {
         $where .= " AND wl.source_document_id = '" . mysqli_real_escape_string($conn, $params['source_document_id']) . "'";
     }
+    // FE-43 / BE-103: expiring=1 -> lot bersaldo yang kedaluwarsa dalam 30 hari atau sudah lewat
+    // (aturan yang sama dengan expiringItems di warehouse-summary).
+    if (isset($params['expiring']) && (string)$params['expiring'] === '1') {
+        $where .= " AND wl.end_balance > 0 AND wl.expired_at IS NOT NULL AND wl.expired_at <= DATE_ADD(CURDATE(), INTERVAL 30 DAY)";
+    }
 
+    // FE-43: nama produk ikut di respons lot, supaya widget tidak perlu satu request per produk.
     $from = APP_SCHEMA . ".warehouse_lot wl
+            LEFT JOIN " . APP_SCHEMA . ".product p ON p.id = wl.product_id AND p.company_id = wl.company_id
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = wl.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = wl.updated_by";
 
     $order_sql = $all_for_product ? 'wl.lot_date ASC, wl.created_at ASC' : 'wl.created_at DESC';
     $limit_sql = $all_for_product ? '' : "LIMIT $limit OFFSET $offset";
     $result       = mysqli_query($conn, "SELECT wl.*,
+            p.product_name AS product_name,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
             FROM $from WHERE $where ORDER BY $order_sql $limit_sql");
@@ -262,6 +270,11 @@ function releaseWarehouseLotQc($conn, $warehouse_lot_id, $username, $company_id)
         jsonResponse(400, 'Warehouse lot is not on QC hold');
         return;
     }
+    // K1/BE-103: lot yang sudah ditolak QC tidak bisa dilepas lagi. Sisa stoknya dikoreksi lewat penyesuaian.
+    if ($lot['qc_status'] === 'rejected') {
+        jsonResponse(409, 'Warehouse lot was rejected by QC and cannot be released. Write off the stock with an adjustment');
+        return;
+    }
 
     $now = date('Y-m-d H:i:s');
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot SET qc_status = 'passed', updated_by = '$username', updated_at = '$now' WHERE id = '$warehouse_lot_id' AND company_id = '$company_id'");
@@ -271,6 +284,35 @@ function releaseWarehouseLotQc($conn, $warehouse_lot_id, $username, $company_id)
         checkReorderPointAndNotify($conn, $company_id, $lot['product_id'], $lot['location_id'], $username);
     }
     jsonResponse(200, 'Warehouse lot QC released successfully');
+}
+
+// BE-103 (sisa): tolak QC. Lot yang hold/pending/lulus pindah ke 'rejected' dengan alasan wajib.
+// Lot ditolak tidak bisa dikeluarkan lewat stok keluar, penjualan (FIFO), atau transfer. Sisa saldonya
+// hanya bisa dikoreksi lewat penyesuaian (adjustment) yang beralasan.
+function rejectWarehouseLotQc($conn, $warehouse_lot_id, $input, $username, $company_id) {
+    $reason = trim((string)($input['reason'] ?? ''));
+    if ($reason === '') {
+        jsonResponse(400, 'reason is required to reject QC');
+        return;
+    }
+    $warehouse_lot_id = mysqli_real_escape_string($conn, $warehouse_lot_id);
+
+    $check = mysqli_query($conn, "SELECT qc_status FROM " . APP_SCHEMA . ".warehouse_lot WHERE id = '$warehouse_lot_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+    if (!$check || mysqli_num_rows($check) === 0) {
+        jsonResponse(404, 'Warehouse lot not found');
+        return;
+    }
+    $lot = mysqli_fetch_assoc($check);
+    if ($lot['qc_status'] === 'rejected') {
+        jsonResponse(409, 'Warehouse lot is already rejected');
+        return;
+    }
+
+    $now = date('Y-m-d H:i:s');
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot SET qc_status = 'rejected', updated_by = '$username', updated_at = '$now' WHERE id = '$warehouse_lot_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'warehouse_lot', $warehouse_lot_id, 'qc_rejected', $username, $reason,
+        auditFieldDiff(['qc_status' => $lot['qc_status']], ['qc_status' => 'rejected']));
+    jsonResponse(200, 'Warehouse lot QC rejected successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -302,6 +344,14 @@ try {
             jsonResponse(403, 'You do not have permission to release QC hold');
         }
         releaseWarehouseLotQc($conn, $warehouse_lot_id, $username, $company_id);
+
+    } elseif ($warehouse_lot_id && $sub_action === 'reject-qc') {
+        if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+        if (!userHasPermission($conn, $app_role_id, 'warehouse.qc.release')) {
+            jsonResponse(403, 'You do not have permission to change QC status');
+        }
+        $input = json_decode(file_get_contents('php://input'), true) ?? [];
+        rejectWarehouseLotQc($conn, $warehouse_lot_id, $input, $username, $company_id);
 
     } elseif ($warehouse_lot_id) {
         switch ($method) {

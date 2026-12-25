@@ -29,11 +29,14 @@ function purchaseInvoiceItemSplits($conn, string $company_id, string $pi_id): ar
     $pi = dbOne($conn, "SELECT purchase_order_id FROM " . APP_SCHEMA . ".purchase_invoice
         WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$pi_id, $company_id]);
 
-    $po_prices = [];
+    // BE-71: harga PO per baris (id) dan per nama (cadangan untuk item lama tanpa purchase_order_item_id).
+    $po_prices    = [];
+    $po_price_ids = [];
     if ($pi && !empty($pi['purchase_order_id'])) {
-        foreach (dbAll($conn, "SELECT product_name, unit_price FROM " . APP_SCHEMA . ".purchase_order_item
+        foreach (dbAll($conn, "SELECT id, product_name, unit_price FROM " . APP_SCHEMA . ".purchase_order_item
                 WHERE purchase_order_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
                 [$pi['purchase_order_id']]) as $row) {
+            $po_price_ids[(string)$row['id']] = (string)$row['unit_price'];
             $key = strtolower(trim((string)$row['product_name']));
             if (!isset($po_prices[$key])) {
                 $po_prices[$key] = (string)$row['unit_price'];
@@ -42,7 +45,7 @@ function purchaseInvoiceItemSplits($conn, string $company_id, string $pi_id): ar
     }
 
     $splits = [];
-    foreach (dbAll($conn, "SELECT id, product_name, quantity, vat, total FROM " . APP_SCHEMA . ".purchase_invoice_item
+    foreach (dbAll($conn, "SELECT id, product_name, purchase_order_item_id, quantity, vat, total FROM " . APP_SCHEMA . ".purchase_invoice_item
             WHERE purchase_invoice_id = ? AND deleted_at IS NULL", [$pi_id]) as $item) {
         $qty   = (string)$item['quantity'];
         $gross = roundMoneyHalfUp((string)$item['total'], MONEY_SCALE);
@@ -50,11 +53,13 @@ function purchaseInvoiceItemSplits($conn, string $company_id, string $pi_id): ar
         $net   = bcsub($gross, $vat, MONEY_SCALE);
 
         $key     = strtolower(trim((string)$item['product_name']));
-        $po_net  = isset($po_prices[$key]) ? roundMoneyHalfUp(bcmul($qty, $po_prices[$key], 6), MONEY_SCALE) : $net;
+        $link    = (string)($item['purchase_order_item_id'] ?? '');
+        $po_price = $link !== '' && isset($po_price_ids[$link]) ? $po_price_ids[$link] : ($po_prices[$key] ?? null);
+        $po_net  = $po_price !== null ? roundMoneyHalfUp(bcmul($qty, $po_price, 6), MONEY_SCALE) : $net;
 
         $splits[$item['id']] = [
             'product_name' => (string)$item['product_name'],
-            'po_matched'   => isset($po_prices[$key]),
+            'po_matched'   => $po_price !== null,
             'quantity' => $qty,
             'gross'    => $gross,
             'vat'      => $vat,

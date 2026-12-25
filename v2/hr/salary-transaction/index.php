@@ -123,6 +123,9 @@ function updateSalaryTransaction($conn, $salary_transaction_id, $input, $usernam
         return;
     }
 
+    // R2-BE-106: old values are read before the update, so the audit row holds from/to.
+    $audit_fields = ['salary_category_id', 'salary_amount'];
+    $before       = readAuditFields($conn, 'salary_transaction', $salary_transaction_id, $company_id, $audit_fields);
     $updates = [];
 
     if (isset($input['salary_category_id'])) {
@@ -151,9 +154,9 @@ function updateSalaryTransaction($conn, $salary_transaction_id, $input, $usernam
     $updates[] = "updated_at = '$now'";
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".salary_transaction SET " . implode(', ', $updates) . " WHERE id = '$salary_transaction_id' AND company_id = '$company_id'");
-    // New values are recorded here. The old values are not read back in this change (R2-BE-106 remains partial).
+    $after = readAuditFields($conn, 'salary_transaction', $salary_transaction_id, $company_id, $audit_fields);
     insertAuditLog($conn, $company_id, 'salary_transaction', $salary_transaction_id, 'update', $username, null,
-        json_encode($input, JSON_UNESCAPED_UNICODE));
+        auditFieldDiff($before, $after));
     jsonResponse(200, 'Salary transaction updated successfully');
 }
 

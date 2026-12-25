@@ -110,3 +110,37 @@ function romanMonthLabel(int $month): string {
     static $romans = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
     return $romans[$month - 1];
 }
+
+/**
+ * BE-73: label nomor lot per baris item Surat Jalan dari alokasi stok keluar.
+ * $items : baris item dokumen (product_id, quantity), urut sesuai tampilan.
+ * $lots  : baris alokasi (product_id, quantity, lot_number), urut FIFO/tanggal lot.
+ * Lot dibagikan berurutan per produk: qty item diisi dari lot pertama yang masih bersisa.
+ * Hasil: array label per index item (string, kosong bila tidak ada lot).
+ */
+function documentLotLabelsForItems(array $items, array $lots): array {
+    $queues = [];
+    foreach ($lots as $lot) {
+        $pid = strtolower(trim((string)($lot['product_id'] ?? '')));
+        $qty = bcadd((string)($lot['quantity'] ?? '0'), '0', 3);
+        if (bccomp($qty, '0', 3) <= 0) continue;
+        $queues[$pid][] = ['lot' => trim((string)($lot['lot_number'] ?? '')), 'left' => $qty];
+    }
+
+    $labels = [];
+    foreach ($items as $idx => $item) {
+        $pid  = strtolower(trim((string)($item['product_id'] ?? '')));
+        $need = bcadd((string)($item['quantity'] ?? '0'), '0', 3);
+        $used = [];
+        foreach ($queues[$pid] ?? [] as $k => $slot) {
+            if (bccomp($need, '0', 3) <= 0) break;
+            if (bccomp($slot['left'], '0', 3) <= 0) continue;
+            $take = bccomp($slot['left'], $need, 3) <= 0 ? $slot['left'] : $need;
+            $queues[$pid][$k]['left'] = bcsub($slot['left'], $take, 3);
+            $need = bcsub($need, $take, 3);
+            $used[] = $slot['lot'] !== '' ? $slot['lot'] : '-';
+        }
+        $labels[$idx] = implode(', ', array_values(array_unique($used)));
+    }
+    return $labels;
+}

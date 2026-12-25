@@ -34,6 +34,7 @@ require_once __DIR__ . '/landed_cost.php';
 require_once __DIR__ . '/sql_numeric.php';
 require_once __DIR__ . '/accounting_period.php';
 require_once __DIR__ . '/audit_log.php';
+require_once __DIR__ . '/notification.php';
 require_once __DIR__ . '/invoice_tax_math.php';
 require_once __DIR__ . '/invoice_tax_split.php';
 require_once __DIR__ . '/tax_accounts.php';
@@ -255,6 +256,18 @@ function createReturnDocument($conn, string $kind, array $input, string $usernam
         throw $e;
     }
 
+    // R2-BE-112: permintaan approval untuk retur yang baru dibuat.
+    notify($conn, [
+        'company_id'         => $company_id,
+        'type'               => 'approval_pending',
+        'source_module'      => $cfg['source_module'],
+        'source_document_id' => $return_id,
+        'title'              => "{$cfg['label']} Menunggu Approval",
+        'body'               => "Dokumen {$cfg['label']} *$number* membutuhkan persetujuan Bapak/Ibu. Silakan klik link di bawah untuk meninjau dan menyetujui:",
+        'created_by'         => $username,
+        'recipients'         => resolveApprovalRecipients($conn, $company_id, $cfg['source_module']),
+    ]);
+
     jsonResponse(201, "{$cfg['label']} created", ['id' => $return_id, 'return_display_number' => $number]);
 }
 
@@ -469,7 +482,11 @@ function approveReturnInTransaction($conn, string $kind, string $return_id, stri
     // ── Stok ──
     if ($kind === 'purchase') {
         $lines = array_map(fn($r) => ['product_id' => $r['product_id'], 'quantity' => $r['quantity']], $resolved);
-        $alloc = allocateWarehouseStockOutFifo($conn, $company_id, $lines, $location_id);
+        // BE-69: retur pembelian mengeluarkan lot dari penerimaan PO faktur ini, bukan lot tertua mana pun.
+        $origin_receives = dbAll($conn, "SELECT id FROM $schema.purchase_receive
+            WHERE purchase_order_id = ? AND company_id = ? AND deleted_at IS NULL", [$parent['purchase_order_id'] ?? '', $company_id]);
+        $origin_ids = array_column($origin_receives, 'id');
+        $alloc = allocateWarehouseStockOutFifo($conn, $company_id, $lines, $location_id, $origin_ids);
         $short = [];
         foreach ($resolved as $idx => $r) {
             if (bccomp((string)($alloc['shortfalls'][$idx] ?? '0'), '0', 3) > 0) {

@@ -96,13 +96,26 @@ function completeIdempotentRequest(int $code, string $message, array $data): voi
     $ctx = $GLOBALS['_idempotency'] ?? null;
     if ($ctx === null || $ctx['done'] || $code >= 500) return;
 
+    stageIdempotentResponse($ctx['conn'], $code, $message, $data);
+    $GLOBALS['_idempotency']['done'] = true;
+}
+
+/**
+ * Writes the response of the reserved key on the given connection (R2-BE-48). Call it INSIDE the
+ * transaction that writes the business data, just before COMMIT: then the stored response and the
+ * data commit or roll back together. A crash after COMMIT leaves the key with its response, so a retry
+ * replays it instead of creating the record a second time. Safe to call more than once.
+ */
+function stageIdempotentResponse($conn, int $code, string $message, array $data): void {
+    $ctx = $GLOBALS['_idempotency'] ?? null;
+    if ($ctx === null || $ctx['done'] || $code >= 500) return;
+
     $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
-    $stmt = $ctx['conn']->prepare("UPDATE " . APP_SCHEMA . ".idempotency_key
-                                   SET response_code = ?, response_message = ?, response_data = ?
-                                   WHERE user_id = ? AND idempotency_key = ?");
+    $stmt = $conn->prepare("UPDATE " . APP_SCHEMA . ".idempotency_key
+                            SET response_code = ?, response_message = ?, response_data = ?
+                            WHERE user_id = ? AND idempotency_key = ?");
     if (!$stmt) return;
     $stmt->bind_param('issss', $code, $message, $json, $ctx['user_id'], $ctx['key']);
     $stmt->execute();
     $stmt->close();
-    $GLOBALS['_idempotency']['done'] = true;
 }

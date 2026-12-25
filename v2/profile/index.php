@@ -140,7 +140,7 @@ function updateMyProfile($conn, $app_user_id, $input, $username, $company_id) {
     $phone_otp_id = null;
     if ($phone_change !== null) {
         $email = (string)$user_row['email'];
-        if (checkRateLimitByEmail($conn, $email, 'profile_phone_change_failed', 5, 15)) {
+        if (consumeRateLimit($conn, 'profile_phone_change_failed:email:' . $email, 5, 15)) {
             jsonResponse(429, 'Too many failed attempts. Please try again in 15 minutes.');
             return;
         }
@@ -156,6 +156,7 @@ function updateMyProfile($conn, $app_user_id, $input, $username, $company_id) {
             return;
         }
 
+        releaseRateLimit($conn, 'profile_phone_change_failed:email:' . $email, 15);
         $phone_otp_code = is_string($input['phone_otp_code'] ?? null) ? trim($input['phone_otp_code']) : '';
         if (!preg_match('/^[0-9]{6}$/', $phone_otp_code)) {
             jsonResponse(400, 'phone_otp_code is required to change phone_number (request it via POST /profile/phone-otp)');
@@ -252,11 +253,12 @@ function requestPhoneChangeOtp($conn, $app_user_id, $input, $company_id) {
     }
 
     $email = (string)$user_row['email'];
-    if (checkRateLimitByEmail($conn, $email, 'profile_phone_otp_requested', 5, 60)) {
+    if (consumeRateLimit($conn, 'profile_phone_otp_requested:email:' . $email, 5, 60)) {
         jsonResponse(429, 'Too many verification codes requested. Please try again later.');
         return;
     }
-    if (checkRateLimitByEmail($conn, $email, 'profile_phone_change_failed', 5, 15)) {
+    // R2-BE-26: a wrong password is counted; a correct one gives the unit back (see below).
+    if (consumeRateLimit($conn, 'profile_phone_change_failed:email:' . $email, 5, 15)) {
         jsonResponse(429, 'Too many failed attempts. Please try again in 15 minutes.');
         return;
     }
@@ -282,6 +284,7 @@ function requestPhoneChangeOtp($conn, $app_user_id, $input, $company_id) {
         return;
     }
 
+    releaseRateLimit($conn, 'profile_phone_change_failed:email:' . $email, 15);
     $normalized = normalizeIndonesianPhone($raw_phone);
     // channel_target = the new number, so the code only works for that number (checked at phone change).
     $otp_code   = issueOtpRecord($conn, $normalized, 'change_phone', getUserIP(), $normalized)['code'];

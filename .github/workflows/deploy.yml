@@ -2,11 +2,11 @@ name: Deploy Venken API
 
 on:
   push:
-    branches: [main, "dev/release/v*"]
+    branches: [main]
   # Pull requests run only the quality job (lint, tests, audit). The deploy jobs
   # check github.ref, so they are skipped for pull_request runs.
   pull_request:
-    branches: [main, "dev/release/v*"]
+    branches: [main]
 
 # One deploy per branch at a time. Never cancel a running deploy: a cancelled
 # run can leave the server half-updated.
@@ -19,7 +19,6 @@ permissions:
 
 env:
   PROD_DIR: /home/ubuntu/apps/erpAPI-v.1.0
-  DEV_DIR: /home/ubuntu/apps/erpAPI-dev
   REQUIRED_PHP_EXTENSIONS: xml zip gd mbstring intl bcmath
 
 jobs:
@@ -139,13 +138,21 @@ jobs:
           sudo systemctl restart notification-ws
           sudo systemctl is-active --quiet notification-ws
 
+      # HEALTH_URL (repository variable) = https://<host>/api/v2/health. Missing = the deploy fails here,
+      # so a release is never reported as healthy without a check. Failure rolls back (below).
       - name: Health check
         run: |
           if [ -z "$HEALTH_URL" ]; then
-            echo "::warning::vars.HEALTH_URL is not set, HTTP health check skipped"
-            exit 0
+            echo "::error::vars.HEALTH_URL is not set. Set it to https://<host>/api/v2/health"
+            exit 1
           fi
           curl --fail --silent --show-error --max-time 10 --retry 5 --retry-delay 3 "$HEALTH_URL" -o /dev/null
+
+      # Smoke test: the health endpoint must answer with status ok (DB reachable after the new code runs).
+      - name: Smoke test
+        run: |
+          body=$(curl --fail --silent --show-error --max-time 10 "$HEALTH_URL")
+          echo "$body" | grep -q '"status":"ok"' || { echo "::error::Smoke test failed: $body"; exit 1; }
 
       # Runs only when an earlier step failed: restore the previous commit,
       # its dependencies, permissions and services. Database migrations are NOT
@@ -162,54 +169,3 @@ jobs:
           sudo systemctl reload php8.3-fpm
           sudo systemctl restart notification-ws
           echo "::warning::Rolled back to $PREV_SHA. Check migrations before retrying."
-
-  deploy-dev:
-    name: Deploy development
-    needs: quality
-    if: startsWith(github.ref, 'refs/heads/dev/release/v')
-    runs-on: self-hosted
-    environment: development
-    timeout-minutes: 20
-    env:
-      REPO_SLUG: ${{ github.repository }}
-    steps:
-      - name: Pull latest code
-        run: |
-          sudo mkdir -p "$DEV_DIR"
-          sudo chown -R $USER:$USER "$DEV_DIR"
-          git config --global --add safe.directory "$DEV_DIR"
-          cd "$DEV_DIR"
-          if [ ! -d .git ]; then
-            git clone "https://github.com/${REPO_SLUG}.git" .
-          fi
-          git fetch origin "${GITHUB_REF#refs/heads/}"
-          git reset --hard "origin/${GITHUB_REF#refs/heads/}"
-          git clean -fd
-
-      - name: Ensure PHP extensions (apt only when one is missing)
-        run: |
-          missing=""
-          for ext in $REQUIRED_PHP_EXTENSIONS; do
-            php -m | grep -qix "$ext" || missing="$missing php8.3-$ext"
-          done
-          if [ -n "$missing" ]; then
-            sudo apt-get install -y $missing
-          fi
-
-      - name: Install dependencies
-        run: |
-          cd "$DEV_DIR"
-          composer install --no-dev --optimize-autoloader --no-interaction
-
-      - name: Fix permissions
-        if: always()
-        run: |
-          sudo chown -R www-data:www-data "$DEV_DIR"
-          sudo find "$DEV_DIR" -type d -exec chmod 755 {} +
-          sudo find "$DEV_DIR" -type f -perm -u+x -exec chmod 755 {} +
-          sudo find "$DEV_DIR" -type f ! -perm -u+x -exec chmod 644 {} +
-          # .env holds secrets: readable by PHP-FPM (www-data) only.
-          sudo find "$DEV_DIR" -name .env -type f -exec chown root:www-data {} \; -exec chmod 640 {} \;
-
-      - name: Reload PHP-FPM (flush opcache)
-        run: sudo systemctl reload php8.3-fpm

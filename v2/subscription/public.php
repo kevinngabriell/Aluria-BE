@@ -25,8 +25,11 @@ function ownerCheckout($conn, array $input): void {
 
     // One bucket with login (BE-CORE-22): a failed password check is logged as login_failed, so
     // guesses against an email share the same quota whichever endpoint they go through.
+    // R2-BE-26: counted atomically before the password check. A correct password gives the units back below.
     $ip = getUserIP();
-    if (checkRateLimitByIP($conn, $ip, 'login_failed', 10, 15) || checkRateLimitByEmail($conn, $email, 'login_failed', 5, 15)) {
+    $ip_scope    = 'login_failed:ip:' . $ip;
+    $email_scope = 'login_failed:email:' . $email;
+    if (consumeRateLimit($conn, $ip_scope, 10, 15) || consumeRateLimit($conn, $email_scope, 5, 15)) {
         authResponse(429, 'Too many attempts. Please try again in 15 minutes.', 'RATE_001');
         return;
     }
@@ -52,6 +55,8 @@ function ownerCheckout($conn, array $input): void {
         authResponse(401, 'Invalid email or password', 'AUTH_001');
         return;
     }
+    releaseRateLimit($conn, $ip_scope, 15);
+    releaseRateLimit($conn, $email_scope, 15);
     // No payment link before the email is verified (BE-CORE-06): otherwise a fake sign-up could pay or trial without proof.
     if (emailVerificationPending($user)) {
         authResponse(403, 'Please verify your email address first.', 'EMAIL_001');

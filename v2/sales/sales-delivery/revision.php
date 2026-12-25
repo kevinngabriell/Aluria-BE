@@ -52,6 +52,20 @@ function reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $userna
         ];
     }
 
+    // BE-78: item yang dihapus dari Surat Jalan didaftarkan di removed_item_ids (sama seperti revisi PO).
+    $removed = $input['removed_item_ids'] ?? [];
+    if (!is_array($removed)) {
+        jsonResponse(400, 'removed_item_ids must be an array');
+        return;
+    }
+    $removed_ids = [];
+    foreach ($removed as $i => $rid) {
+        $rid = trim((string)$rid);
+        if ($rid === '') { jsonResponse(400, "removed_item_ids[$i] cannot be empty"); return; }
+        if (isset($seen[$rid])) { jsonResponse(400, "removed_item_ids[$i] is also listed in items"); return; }
+        $removed_ids[$rid] = true;
+    }
+
     $audit_notes  = isset($input['notes']) && trim((string)$input['notes']) !== '' ? trim((string)$input['notes']) : null;
     $now          = date('Y-m-d H:i:s');
     $id_sql       = mysqli_real_escape_string($conn, $sales_delivery_id);
@@ -62,7 +76,10 @@ function reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $userna
     $status_table = APP_SCHEMA . '.sales_status';
 
     withDocumentLock($conn, APP_SCHEMA . '.sales_delivery', $status_table, $sales_delivery_id, $company_id, ['Rejected'], 'Sales delivery', 'revise',
-        function () use ($conn, $sales_delivery_id, $company_id, $username, $rows, $audit_notes, $now, $id_sql, $cid_sql, $user_sql, $date_sql, $ship_sql, $status_table) {
+        function () use ($conn, $sales_delivery_id, $company_id, $username, $rows, $removed_ids, $audit_notes, $now, $id_sql, $cid_sql, $user_sql, $date_sql, $ship_sql, $status_table) {
+            // BE-27: nilai lama header dan item sebelum revisi, dicatat per item di audit_log.changes.
+            $audit_args  = [APP_SCHEMA . '.sales_delivery', $sales_delivery_id, ['delivery_date', 'ship_to_address'], APP_SCHEMA . '.sales_delivery_item', 'sales_delivery_id', ['product_name', 'product_id', 'quantity', 'notes']];
+            $audit_before = auditRevisionSnapshot($conn, ...$audit_args);
             $draft_id = getDocumentStatusId($conn, $status_table, 'Draft');
             if (!$draft_id) {
                 return ['code' => 500, 'message' => 'Draft status is not configured'];
@@ -74,10 +91,25 @@ function reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $userna
             if (!$active) {
                 throw new Exception(mysqli_error($conn));
             }
-            $listed = array_column($rows, 'id');
+            $listed = array_merge(array_column($rows, 'id'), array_keys($removed_ids));
             foreach (mysqli_fetch_all($active, MYSQLI_ASSOC) as $row) {
                 if (!in_array($row['id'], $listed, true)) {
                     return ['code' => 400, 'message' => "items must include every active item; missing {$row['id']}"];
+                }
+            }
+
+            // BE-78: item yang dihapus di-soft delete. Status Rejected berarti belum ada stok keluar dari dokumen ini.
+            foreach (array_keys($removed_ids) as $rid) {
+                $rid_sql = mysqli_real_escape_string($conn, $rid);
+                $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_delivery_item
+                    WHERE id = '$rid_sql' AND sales_delivery_id = '$id_sql' AND deleted_at IS NULL LIMIT 1");
+                if (!$check || mysqli_num_rows($check) === 0) {
+                    return ['code' => 404, 'message' => "Sales delivery item $rid not found"];
+                }
+                if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_delivery_item
+                        SET deleted_at = '$now', updated_by = '$user_sql', updated_at = '$now'
+                        WHERE id = '$rid_sql' AND sales_delivery_id = '$id_sql'")) {
+                    throw new Exception(mysqli_error($conn));
                 }
             }
 
@@ -110,7 +142,8 @@ function reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $userna
 
             // BE-TRX-16: qty tetap dalam sisa SO.
             assertDocumentLinks($conn, $company_id, 'sales_delivery', $sales_delivery_id);
-            insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'revised', $username, $audit_notes);
+            insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'revised', $username, $audit_notes,
+                auditRevisionChangesJson($audit_before, auditRevisionSnapshot($conn, ...$audit_args)));
             return ['code' => 200, 'message' => 'Sales delivery revised successfully'];
         });
 }

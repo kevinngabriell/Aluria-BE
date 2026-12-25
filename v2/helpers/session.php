@@ -74,6 +74,36 @@ function sessionAllowsRequest($conn, array $claims, int $currentTokenVersion): b
     return true;
 }
 
+/**
+ * Same rule as sessionAllowsRequest(), but on the row that fetchAuthState() already read (R2-BE-47:
+ * one query per request). $state carries sess_* columns (null when the token has no session).
+ */
+function sessionStateAllowsRequest(?array $state, array $claims): bool {
+    $sid = $claims['sid'] ?? null;
+    if ($sid === null || $sid === '') {
+        return true; // tokens without `sid` are not checked here (see the header)
+    }
+    if ($state === null || ($state['sess_id'] ?? null) === null) {
+        return false;
+    }
+    if ($state['sess_revoked_at'] !== null || (int)$state['sess_not_expired'] !== 1) {
+        return false;
+    }
+    return (int)$state['sess_token_version'] === (int)$state['token_version'];
+}
+
+/** Refreshes last_seen_at at most once per throttle window. Call only after the request is allowed. */
+function touchAuthSession($conn, string $sid): void {
+    $seconds = SESSION_LAST_SEEN_THROTTLE_SECONDS;
+    $stmt = $conn->prepare(
+        "UPDATE " . CORE_SCHEMA . ".app_session SET last_seen_at = NOW()
+         WHERE session_id = ? AND last_seen_at < DATE_SUB(NOW(), INTERVAL ? SECOND)"
+    );
+    $stmt->bind_param('si', $sid, $seconds);
+    $stmt->execute();
+    $stmt->close();
+}
+
 /** Active sessions of a user, newest first. Only sessions of the current token_version are shown. */
 function listActiveSessions($conn, string $userId, int $currentTokenVersion, ?string $currentSid): array {
     $appId = APP_ID;

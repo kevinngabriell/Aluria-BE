@@ -11,6 +11,16 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/document_return.php';
 
+// R2-BE-112: fungsi approve untuk tautan approval (notification/approvals.php). Router di bawah
+// tidak boleh jalan dalam mode itu.
+function approveSalesReturnFromLink($conn, $return_id, $input, $username, $company_id) {
+    approveReturnDocument($conn, 'sales', $return_id, $company_id, $username);
+}
+
+if (aluriaInternalCallActive()) {
+    return;
+}
+
 $authUser    = requireAuth();
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
@@ -28,6 +38,7 @@ try {
     $conn     = getConn();
     $username = (string)currentActorId($authUser);
     $company_id = mysqli_real_escape_string($conn, $company_id);
+    requireModuleView($conn, $app_role_id, 'sales_return', $method); // R2-BE-24
 
     if ($return_id && $sub_action === 'approve') {
         if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); exit; }

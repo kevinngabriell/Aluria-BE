@@ -44,6 +44,12 @@ set_exception_handler(function (Throwable $e): void {
         setRequestOutcome($http_code, defaultErrorCode($http_code), $e->getMessage());
         errorResponse($http_code, $e->getMessage());
     }
+    // R2-BE-82: input that cannot be decoded (or is the wrong shape for a JSON call) is a 400, not a 500.
+    if ($e instanceof JsonException) {
+        setRequestException($e);
+        setRequestOutcome(400, 'ERR_BAD_REQUEST', 'Request body is not valid JSON');
+        errorResponse(400, 'Request body is not valid JSON');
+    }
     if ($e instanceof Exception && ($e->getCode() === 401 || $e->getCode() === 403)) {
         $http_code = $e->getCode();
         setRequestException($e);
@@ -107,13 +113,18 @@ function requireAuth(): array {
         // Re-check the session on every request. The token alone is not enough:
         // suspended users, inactive companies, and tokens revoked by a password
         // reset or logout-all must be rejected even before `exp`.
-        $state = fetchAuthState(getConn(), (string)($payload['user_id'] ?? ''));
+        // R2-BE-47: user, company and device session are read in ONE query (fetchAuthState with the sid).
+        $sid   = is_string($payload['sid'] ?? null) ? $payload['sid'] : null;
+        $state = fetchAuthState(getConn(), (string)($payload['user_id'] ?? ''), $sid);
         if (!isAuthStateValid($state, $payload)) {
             throw new Exception('Session is no longer valid. Please log in again.', 401);
         }
         // The device session behind this token must still be open (single-device revoke, BE-CORE-24).
-        if (!sessionAllowsRequest(getConn(), $payload, (int)$state['token_version'])) {
+        if (!sessionStateAllowsRequest($state, $payload)) {
             throw new Exception('Session is no longer valid. Please log in again.', 401);
+        }
+        if ($sid !== null && $sid !== '') {
+            touchAuthSession(getConn(), $sid); // throttled write, after the checks
         }
         // R2-BE-38 / D3: after the subscription grace period the company is read-only. Reads stay open;
         // writes answer 403 SUB_READ_ONLY, except the subscription (paying) and auth endpoints.

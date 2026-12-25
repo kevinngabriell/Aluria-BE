@@ -244,7 +244,8 @@ function registerUser($conn, $input): void {
 
     // BE-CORE-06: the account cannot log in until the email is verified. A send failure does not
     // fail registration; the user can request a new code via /account/resend-email-verification.
-    $email_sent = issueEmailVerificationCode($conn, $email, $language, $ip);
+    // R2-BE-43: the mail is sent after the response (email_sent = queued).
+    $email_sent = issueEmailVerificationCode($conn, $email, $language, $ip, true);
 
     authResponse(201, 'Registration successful. Verify your email with the code we sent. Your account is then pending approval by your company administrator.', null, [
         'email_verification_required' => true,

@@ -18,6 +18,7 @@ require_once __DIR__ . '/sql_numeric.php';
 require_once __DIR__ . '/inventory_valuation.php';
 require_once __DIR__ . '/warehouse_stock.php';
 require_once __DIR__ . '/general_journal.php';
+require_once __DIR__ . '/unit_cost_fill.php';
 require_once __DIR__ . '/tax_accounts.php';
 
 const LANDED_COST_METHODS = ['manual', 'fifo', 'average'];
@@ -134,24 +135,25 @@ function purchaseOrderUnitPriceByName($conn, string $purchase_order_id, string $
  * Syarat mengganti metode HPP (R2-BE-60). Metode fifo butuh setiap lot bersaldo punya harga beli;
  * metode average butuh saldo nilai per produk dan lokasi yang lengkap. Manual tidak butuh syarat.
  */
-function assertLandedCostMethodChangeAllowed($conn, string $company_id, string $new_method): void {
+function assertLandedCostMethodChangeAllowed($conn, string $company_id, string $new_method, string $username = 'system'): void {
     if ($new_method === 'manual') {
         return;
     }
-    if ($new_method === 'fifo') {
-        $row = dbOne($conn, "SELECT COUNT(*) AS c FROM " . APP_SCHEMA . ".warehouse_lot
-            WHERE company_id = ? AND deleted_at IS NULL AND end_balance > 0 AND unit_cost IS NULL", [$company_id]);
-        $count = (int)($row['c'] ?? 0);
-        if ($count > 0) {
-            throw new BusinessRuleException("Metode fifo belum bisa diaktifkan: $count lot bersaldo belum punya harga beli. Lengkapi harga lot dulu.", 409);
-        }
-        return;
-    }
-    $row = dbOne($conn, "SELECT COUNT(*) AS c FROM " . APP_SCHEMA . ".warehouse_stock_valuation
-        WHERE company_id = ? AND is_complete = 0 AND qty <> 0", [$company_id]);
-    $count = (int)($row['c'] ?? 0);
+    // K1: average dan fifo sama-sama butuh setiap lot bersaldo punya harga. Hitungan dari lot, bukan dari
+    // saldo nilai, supaya tidak ada lot yang lolos karena saldo nilainya kebetulan lengkap.
+    $count = countUnitCostGapLots($conn, $company_id);
     if ($count > 0) {
-        throw new BusinessRuleException("Metode average belum bisa diaktifkan: $count produk/lokasi punya saldo yang lot-nya belum punya harga beli. Lengkapi harga lot dulu.", 409);
+        $label = $new_method === 'fifo' ? 'fifo' : 'average';
+        throw new BusinessRuleException("Metode $label belum bisa diaktifkan: $count lot bersaldo belum punya harga beli. Isi harga lot lewat daftar \"unit-cost-gaps\" (harga pembelian terakhir atau manual) dulu.", 409);
+    }
+    // Tidak ada lot yang kurang harga, jadi saldo nilai yang masih bertanda belum lengkap (sisa impor lama)
+    // bisa dihitung ulang dari lot sekarang.
+    if ($new_method === 'average') {
+        $stale = dbAll($conn, "SELECT product_id, location_key FROM " . APP_SCHEMA . ".warehouse_stock_valuation
+            WHERE company_id = ? AND is_complete = 0 AND qty <> 0", [$company_id]);
+        foreach ($stale as $row) {
+            recalculateStockValuationFromLots($conn, $company_id, (string)$row['product_id'], (string)$row['location_key'], $username);
+        }
     }
 }
 

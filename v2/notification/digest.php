@@ -18,12 +18,32 @@ require_once __DIR__ . '/../helpers/notification.php';
 require_once __DIR__ . '/../helpers/permission.php';
 require_once __DIR__ . '/../helpers/finance_payment.php';
 require_once __DIR__ . '/../helpers/fx_rate.php';
+require_once __DIR__ . '/../helpers/finance_invoice_match.php'; // BE-08: join faktur per pihak, bukan nomor saja
 const DIGEST_MODULE_LABELS = [
     'sales_order'         => 'Sales',
     'purchase_order'      => 'Purchase',
     'finance_transaction' => 'Finance',
     'finance_payment'     => 'Finance',
 ];
+
+/**
+ * R2-BE-110: true when the user turned the daily digest off (APP_SCHEMA.notification_preference,
+ * migration 2026-12-25_notification_digest_preference.sql). A missing row means the digest is sent.
+ * If the table is not migrated yet, the query fails and the digest is still sent (no opt-out known).
+ */
+function digestOptedOut($conn, string $user_id): bool {
+    try {
+        $stmt = $conn->prepare("SELECT digest_opt_out FROM " . APP_SCHEMA . ".notification_preference WHERE user_id = ? LIMIT 1");
+        $stmt->bind_param('s', $user_id);
+        $stmt->execute();
+        $row = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+        return (int)($row['digest_opt_out'] ?? 0) === 1;
+    } catch (Throwable $e) {
+        error_log('[digest] opt-out lookup failed: ' . $e->getMessage());
+        return false;
+    }
+}
 
 function getPendingDocuments($conn, $company_id, $module) {
     switch ($module) {
@@ -69,13 +89,14 @@ function documentRecipientsFor($all_recipients, $document) {
 // v2/reports/ar-ap-report/index.php's fetchArRows()/fetchApRows() but summed
 // for a digest line instead of paginated for a report screen.
 function getArApDueSoon($conn, $company_id, $days = 3) {
-    $ar_result = mysqli_query($conn, "SELECT " . fxSqlReceivableOutstandingIdr() . " AS outstanding,
+    // BE-08: faktur dicocokkan per pihak (atau invoice_id bila kolom sudah ada), supaya nomor kembar tidak tergabung.
+    $ar_result = mysqli_query($conn, "SELECT " . fxSqlArOutstandingIdrJoined() . " AS outstanding,
             DATEDIFF(DATE_ADD(si.invoice_date, INTERVAL COALESCE(c.customer_top_days, 0) DAY), CURDATE()) AS days_until_due
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
-        LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON si.invoice_display_number = fp.invoice_number AND si.company_id = fp.company_id
+        " . financeSalesInvoiceJoinSql($conn, $company_id) . "
         WHERE fp.company_id = '$company_id' AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
-        GROUP BY fp.invoice_number, fp.company_id, si.invoice_date, c.customer_top_days
+        GROUP BY fp.customer_id, fp.invoice_number, fp.company_id, si.invoice_date, c.customer_top_days
         HAVING outstanding > 0 AND days_until_due BETWEEN 0 AND $days");
 
     // BE-MST-06: total dijumlahkan dengan bcmath (string), bukan float.
@@ -84,14 +105,14 @@ function getArApDueSoon($conn, $company_id, $days = 3) {
         $ar_due = bcadd($ar_due, (string)$row['outstanding'], 2);
     }
 
-    $ap_result = mysqli_query($conn, "SELECT " . fxSqlPayableOutstandingIdr() . " AS outstanding,
+    $ap_result = mysqli_query($conn, "SELECT " . fxSqlApOutstandingIdrJoined() . " AS outstanding,
             DATEDIFF(DATE_ADD(pi.invoice_date, INTERVAL COALESCE(pt.days, 0) DAY), CURDATE()) AS days_until_due
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
         LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = s.supplier_term_id
-        LEFT JOIN " . APP_SCHEMA . ".purchase_invoice pi ON pi.invoice_display_number = fp.invoice_number AND pi.company_id = fp.company_id
+        " . financePurchaseInvoiceJoinSql($conn, $company_id) . "
         WHERE fp.company_id = '$company_id' AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
-        GROUP BY fp.invoice_number, pi.invoice_date, pt.days
+        GROUP BY fp.supplier_id, fp.invoice_number, pi.invoice_date, pt.days
         HAVING outstanding > 0 AND days_until_due BETWEEN 0 AND $days");
 
     $ap_due = '0.00';
@@ -168,8 +189,11 @@ function runDigestForCompany($conn, $company) {
 
     $sent_count = 0;
     foreach ($perUser as $user_id => $items) {
-        // One failing recipient must not stop the others (R2-BE-110).
+        // One failing recipient must not stop the others (R2-BE-110). A user who turned the digest off is skipped.
         try {
+        if (digestOptedOut($conn, (string)$user_id)) {
+            continue;
+        }
         $is_finance_holder = in_array($user_id, resolveApprovalRecipients($conn, $company_id, 'finance_transaction'), true);
         $ar_ap_summary     = $is_finance_holder ? getArApDueSoon($conn, $company_id) : null;
 

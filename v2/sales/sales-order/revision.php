@@ -50,8 +50,15 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
             return;
         }
         $seen[$item_id] = true;
+        // R2-BE-17: bila product_id dikirim, nama dan product_id ditulis dari master (tidak boleh berbeda).
+        $product = null;
+        if (array_key_exists('product_id', $item) || array_key_exists('product_name', $item)) {
+            $product = resolveDocumentItemProduct($conn, $company_id, $item['product_id'] ?? null, $item['product_name'] ?? null);
+            if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+        }
         $rows[] = [
             'id'         => $item_id,
+            'product'    => $product,
             'quantity'   => sqlPositiveDecimal((string)($item['quantity'] ?? ''), "items[$i].quantity"),
             'unit_price' => sqlDecimal((string)($item['unit_price'] ?? ''), "items[$i].unit_price", false),
         ];
@@ -70,6 +77,12 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
             if (!$draft_id) {
                 return ['code' => 500, 'message' => 'Draft status is not configured'];
             }
+
+            // R2-BE-27: nilai lama header dan item, dicatat ke audit_log.changes per item.
+            $audit_fields_header = array_keys($header);
+            $audit_fields_item   = ['product_id', 'product_name', 'quantity', 'unit_price'];
+            $audit_before_header = auditItemSnapshot($conn, APP_SCHEMA . '.sales_order', 'id', $sales_order_id, $audit_fields_header);
+            $audit_before_items  = auditItemSnapshot($conn, APP_SCHEMA . '.sales_order_item', 'sales_order_id', $sales_order_id, $audit_fields_item);
 
             $set = [];
             foreach ($header as $field => $val) {
@@ -103,15 +116,26 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
                 if (!$check || mysqli_num_rows($check) === 0) {
                     return ['code' => 404, 'message' => "Sales order item {$row['id']} not found"];
                 }
-                if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order_item
-                        SET quantity = {$row['quantity']}, unit_price = {$row['unit_price']},
-                            updated_by = '$user_sql', updated_at = '$now'
-                        WHERE id = '$item_sql' AND sales_order_id = '$id_sql'")) {
+                $set_item = [];
+                if ($row['product'] !== null) {
+                    $set_item[] = "product_name = '" . mysqli_real_escape_string($conn, $row['product']['product_name']) . "'";
+                    $set_item[] = "product_id = " . ($row['product']['product_id'] !== null ? "'" . mysqli_real_escape_string($conn, $row['product']['product_id']) . "'" : 'NULL');
+                }
+                $set_item[] = "quantity = {$row['quantity']}";
+                $set_item[] = "unit_price = {$row['unit_price']}";
+                $set_item[] = "updated_by = '$user_sql'";
+                $set_item[] = "updated_at = '$now'";
+                if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order_item SET " . implode(', ', $set_item)
+                        . " WHERE id = '$item_sql' AND sales_order_id = '$id_sql'")) {
                     throw new Exception(mysqli_error($conn));
                 }
             }
 
-            insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'revised', $username, $notes);
+            $audit_changes = json_encode([
+                'header' => auditItemChanges($audit_before_header, auditItemSnapshot($conn, APP_SCHEMA . '.sales_order', 'id', $sales_order_id, $audit_fields_header)),
+                'items'  => auditItemChanges($audit_before_items, auditItemSnapshot($conn, APP_SCHEMA . '.sales_order_item', 'sales_order_id', $sales_order_id, $audit_fields_item)),
+            ], JSON_UNESCAPED_UNICODE);
+            insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'revised', $username, $notes, $audit_changes);
             return ['code' => 200, 'message' => 'Sales order revised successfully'];
         });
 }

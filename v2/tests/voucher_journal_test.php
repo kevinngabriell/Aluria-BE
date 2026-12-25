@@ -134,5 +134,23 @@ check_eq('rate: valas tanpa kurs = null', financeTransactionRateSql('USD', null)
 check_eq('rate: valas kurs nol = null', financeTransactionRateSql('USD', '0'), null, $failures, $total);
 check_eq('rate: valas kurs tidak valid = null', financeTransactionRateSql('USD', '1; DROP'), null, $failures, $total);
 
+// BE-96: transfer antar rekening (dua kaki seimbang) dan aturan jenis kategori voucher.
+$tr = buildTransferJournalLines('acc-bank-a', 'acc-bank-b', '1500000.00', '1');
+check_eq('transfer: dua kaki', count($tr), 2, $failures, $total);
+check_eq('transfer: kaki keluar negatif', $tr[0]['amount'], '-1500000.00', $failures, $total);
+check_eq('transfer: kaki masuk positif', $tr[1]['amount'], '1500000.00', $failures, $total);
+check_eq('transfer: seimbang (jumlah 0)', bcadd($tr[0]['amount'], $tr[1]['amount'], 2), '0.00', $failures, $total);
+$tr_valas = buildTransferJournalLines('acc-usd-a', 'acc-usd-b', '100.00', '15800.50');
+check_eq('transfer valas: nilai IDR dibulatkan', $tr_valas[1]['amount'], '1580050.00', $failures, $total);
+check_eq('transfer valas: tetap seimbang', bcadd($tr_valas[0]['amount'], $tr_valas[1]['amount'], 2), '0.00', $failures, $total);
+check_throws('transfer: kurs nol ditolak', fn() => buildTransferJournalLines('a', 'b', '10.00', '0'), $failures, $total);
+
+$kind_ok = true;
+try { assertVoucherKindDetailTypes('advance', ['asset', 'asset']); assertVoucherKindDetailTypes('bank_fee', ['expense']); assertVoucherKindDetailTypes('standard', ['liability']); } catch (Throwable $e) { $kind_ok = false; }
+check_eq('kind: tipe akun sesuai lolos', $kind_ok, true, $failures, $total);
+$kind_bad = false;
+try { assertVoucherKindDetailTypes('bank_fee', ['expense', 'asset']); } catch (BusinessRuleException $e) { $kind_bad = $e->getCode() === 400; }
+check_eq('kind: biaya bank dengan akun aset ditolak (400)', $kind_bad, true, $failures, $total);
+
 echo PHP_EOL . ($total - $failures) . "/$total passed" . PHP_EOL;
 exit($failures === 0 ? 0 : 1);

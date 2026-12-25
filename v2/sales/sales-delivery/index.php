@@ -11,6 +11,7 @@ require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/warehouse_stock.php';
+require_once __DIR__ . '/../../helpers/document_common.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 
@@ -222,6 +223,17 @@ function createSalesDelivery($conn, $input, $username, $company_id) {
         insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'created', $username);
 
         $conn->commit();
+        // R2-BE-112: permintaan approval untuk dokumen yang baru dibuat.
+        notify($conn, [
+            'company_id'         => $company_id,
+            'type'               => 'approval_pending',
+            'source_module'      => 'sales_delivery',
+            'source_document_id' => $sales_delivery_id,
+            'title'              => 'Surat Jalan Menunggu Approval',
+            'body'               => "Dokumen Surat Jalan *$do_display_number* membutuhkan persetujuan Bapak/Ibu. Silakan klik link di bawah untuk meninjau dan menyetujui:",
+            'created_by'         => $username,
+            'recipients'         => resolveApprovalRecipients($conn, $company_id, 'sales_delivery'),
+        ]);
         jsonResponse(201, 'Sales delivery created successfully', ['sales_delivery_id' => $sales_delivery_id, 'do_display_number' => $do_display_number]);
     } catch (BusinessRuleException $e) {
         $conn->rollback();
@@ -599,6 +611,17 @@ function exportSalesDelivery($conn, $sales_delivery_id, $company_id) {
             WHERE sales_delivery_id = '$sales_delivery_id' AND deleted_at IS NULL ORDER BY created_at ASC");
     $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
 
+    // BE-73: nomor lot dari alokasi stok keluar Surat Jalan ini, bukan teks placeholder.
+    $lot_result = mysqli_query($conn, "SELECT wti.product_id, wti.quantity, wl.lot_number
+            FROM " . APP_SCHEMA . ".warehouse_transaction wt
+            JOIN " . APP_SCHEMA . ".warehouse_transaction_item wti ON wti.warehouse_transaction_id = wt.id AND wti.deleted_at IS NULL
+            JOIN " . APP_SCHEMA . ".warehouse_lot wl ON wl.id = wti.warehouse_lot_id
+            WHERE wt.company_id = '$company_id' AND wt.source_module = 'sales_delivery'
+              AND wt.source_document_id = '$sales_delivery_id' AND wt.transaction_type = 'stock_out' AND wt.deleted_at IS NULL
+            ORDER BY wl.lot_date ASC, wti.created_at ASC");
+    $lot_rows   = $lot_result ? mysqli_fetch_all($lot_result, MYSQLI_ASSOC) : [];
+    $lot_labels = documentLotLabelsForItems($items, $lot_rows);
+
     $spreadsheet = new Spreadsheet();
     $sheet       = $spreadsheet->getActiveSheet();
 
@@ -612,14 +635,14 @@ function exportSalesDelivery($conn, $sales_delivery_id, $company_id) {
     $sheet->setCellValue('C8', 'Nama Barang');
 
     $row = 9;
-    foreach ($items as $item) {
+    foreach ($items as $idx => $item) {
         $sheet->setCellValue("A$row", $item['quantity']);
         $sheet->setCellValue("C$row", $item['product_name']);
         $row++;
         $sheet->setCellValue("C$row", $item['notes'] ?? '');
         $row++;
         $sheet->setCellValue("C$row", 'Lot No:');
-        $sheet->setCellValue("D$row", '[Nomor Lot]');
+        $sheet->setCellValue("D$row", $lot_labels[$idx] !== '' ? $lot_labels[$idx] : '-');
         $row++;
     }
 
@@ -645,6 +668,7 @@ $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
 $username   = currentActorId($authUser);
 requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'sales_delivery', $method);
+requireModuleView($conn, $authUser['app_role_id'] ?? null, 'sales_delivery', $method); // R2-BE-24
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -691,7 +715,7 @@ try {
             case 'revision':
                 // FE-PAGE-10 (opsi b): revisi atomik dalam satu transaksi.
                 if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales_delivery.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales_delivery.revise')) {
                     jsonResponse(403, 'You do not have permission to revise sales deliverys');
                 }
                 require_once __DIR__ . '/revision.php';
@@ -700,7 +724,7 @@ try {
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales_delivery.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales_delivery.revise')) {
                     jsonResponse(403, 'You do not have permission to revise sales deliveries');
                 }
                 reviseSalesDelivery($conn, $sales_delivery_id, $input, $username, $company_id);

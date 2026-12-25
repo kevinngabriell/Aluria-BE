@@ -179,6 +179,17 @@ function createSalesProfit($conn, $input, $username, $company_id) {
         insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'created', $username);
 
         $conn->commit();
+        // R2-BE-112: permintaan approval untuk dokumen yang baru dibuat.
+        notify($conn, [
+            'company_id'         => $company_id,
+            'type'               => 'approval_pending',
+            'source_module'      => 'sales_profit',
+            'source_document_id' => $sales_profit_id,
+            'title'              => 'Laporan Laba Penjualan Menunggu Approval',
+            'body'               => "Dokumen Laba Penjualan membutuhkan persetujuan Bapak/Ibu. Silakan klik link di bawah untuk meninjau dan menyetujui:",
+            'created_by'         => $username,
+            'recipients'         => resolveApprovalRecipients($conn, $company_id, 'sales_profit'),
+        ]);
         jsonResponse(201, 'Sales profit created successfully', ['sales_profit_id' => $sales_profit_id]);
     } catch (BusinessRuleException $e) {
         $conn->rollback();
@@ -612,6 +623,7 @@ $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
 $username   = currentActorId($authUser);
 requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'sales_profit', $method);
+requireModuleView($conn, $authUser['app_role_id'] ?? null, 'sales_profit', $method); // R2-BE-24
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -654,7 +666,7 @@ try {
             case 'revision':
                 // FE-PAGE-10 (opsi b): revisi atomik dalam satu transaksi.
                 if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales_profit.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales_profit.revise')) {
                     jsonResponse(403, 'You do not have permission to revise sales profits');
                 }
                 require_once __DIR__ . '/revision.php';
@@ -663,7 +675,7 @@ try {
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales_profit.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales_profit.revise')) {
                     jsonResponse(403, 'You do not have permission to revise sales profits');
                 }
                 reviseSalesProfit($conn, $sales_profit_id, $input, $username, $company_id);

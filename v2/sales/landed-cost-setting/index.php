@@ -44,19 +44,27 @@ try {
             jsonResponse(200, 'Landed cost method unchanged', ['landed_cost_method' => $value]);
             exit;
         }
-        assertLandedCostMethodChangeAllowed($conn, $company_id, $value);
+        // K1: aktivasi average/fifo ditolak selama masih ada lot bersaldo tanpa harga (pesan menyebut jumlahnya).
+        txBegin($conn);
+        try {
+            assertLandedCostMethodChangeAllowed($conn, $company_id, $value, $username);
 
-        $now = date('Y-m-d H:i:s');
-        dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".sales_company_setting
-                (company_id, landed_cost_method, landed_cost_method_effective_at, created_by, created_at, updated_by, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON DUPLICATE KEY UPDATE landed_cost_method = VALUES(landed_cost_method),
-                landed_cost_method_effective_at = VALUES(landed_cost_method_effective_at),
-                updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)",
-            [$company_id, $value, $now, $username, $now, $username, $now]);
+            $now = date('Y-m-d H:i:s');
+            dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".sales_company_setting
+                    (company_id, landed_cost_method, landed_cost_method_effective_at, created_by, created_at, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON DUPLICATE KEY UPDATE landed_cost_method = VALUES(landed_cost_method),
+                    landed_cost_method_effective_at = VALUES(landed_cost_method_effective_at),
+                    updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)",
+                [$company_id, $value, $now, $username, $now, $username, $now]);
 
-        insertAuditLog($conn, $company_id, 'sales_company_setting', $company_id, 'landed_cost_method_changed', $username,
-            "$previous -> $value", auditFieldDiff(['landed_cost_method' => $previous], ['landed_cost_method' => $value]));
+            insertAuditLog($conn, $company_id, 'sales_company_setting', $company_id, 'landed_cost_method_changed', $username,
+                "$previous -> $value", auditFieldDiff(['landed_cost_method' => $previous], ['landed_cost_method' => $value]));
+            txCommit($conn);
+        } catch (Throwable $e) {
+            txRollback($conn);
+            throw $e;
+        }
         jsonResponse(200, 'Landed cost method updated', ['landed_cost_method' => $value, 'effective_at' => $now]);
     } else {
         methodNotAllowed(['GET', 'PUT']);

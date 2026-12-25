@@ -116,10 +116,19 @@ function postGeneralJournalEntry($conn, $company_id, $transaction_date, $memo, $
             $amount        = $normalized_amounts[$idx];
             $line_memo     = isset($line['memo']) && trim($line['memo']) !== '' ? (string)$line['memo'] : null;
 
-            dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".general_journal_detail
-                    (id, general_journal_id, account_code_id, amount, memo, created_by, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [$detail_id, $general_journal_id, (string)$line['account_code_id'], $amount, $line_memo, $username, $now]);
+            // BE-91: jumlah valas (foreign_amount) hanya ditulis bila ada, supaya baris biasa tetap seperti sebelumnya.
+            // Tanda foreign_amount mengikuti amount (positif = menambah saldo normal akun).
+            if (isset($line['foreign_amount']) && $line['foreign_amount'] !== null && $line['foreign_amount'] !== '') {
+                dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".general_journal_detail
+                        (id, general_journal_id, account_code_id, amount, foreign_amount, memo, created_by, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        [$detail_id, $general_journal_id, (string)$line['account_code_id'], $amount, (string)$line['foreign_amount'], $line_memo, $username, $now]);
+            } else {
+                dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".general_journal_detail
+                        (id, general_journal_id, account_code_id, amount, memo, created_by, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        [$detail_id, $general_journal_id, (string)$line['account_code_id'], $amount, $line_memo, $username, $now]);
+            }
         }
     } catch (Throwable $e) {
         txRollback($conn);

@@ -4,16 +4,22 @@ require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 
 // Backs the 4 stat cards on the Warehouse overview page (totalItems,
-// expiringItems, receivedItems, issuedItems). No expiry_date column exists on
-// warehouse_lot yet (see docs/api/warehouse-lot.md), so expiringItems stays 0
-// until that's tracked — the frontend treats it as not-live rather than
-// pretending it's a real count.
+// expiringItems, receivedItems, issuedItems).
+// BE-103: expiringItems = lot bersaldo dengan expired_at dalam 30 hari ke depan atau sudah lewat
+// (kolom expired_at ada di warehouse_lot sejak 2026-12-25_gudang_hpp_persediaan).
 function getWarehouseSummary($conn, $company_id) {
     $totalItems = 0;
     $result = mysqli_query($conn, "SELECT COUNT(DISTINCT product_id) AS total
         FROM " . APP_SCHEMA . ".warehouse_lot
         WHERE company_id = '$company_id' AND deleted_at IS NULL AND end_balance > 0");
     if ($result) $totalItems = (int)mysqli_fetch_assoc($result)['total'];
+
+    $expiringItems = 0;
+    $result = mysqli_query($conn, "SELECT COUNT(*) AS total
+        FROM " . APP_SCHEMA . ".warehouse_lot
+        WHERE company_id = '$company_id' AND deleted_at IS NULL AND end_balance > 0
+          AND expired_at IS NOT NULL AND expired_at <= DATE_ADD(CURDATE(), INTERVAL 30 DAY)");
+    if ($result) $expiringItems = (int)mysqli_fetch_assoc($result)['total'];
 
     $movementCounts = ['stock_in' => 0, 'stock_out' => 0];
     $result = mysqli_query($conn, "SELECT transaction_type, COUNT(*) AS total
@@ -28,7 +34,7 @@ function getWarehouseSummary($conn, $company_id) {
 
     jsonResponse(200, 'Warehouse summary found', [
         'totalItems'    => $totalItems,
-        'expiringItems' => 0,
+        'expiringItems' => $expiringItems,
         'receivedItems' => $movementCounts['stock_in'],
         'issuedItems'   => $movementCounts['stock_out'],
     ]);

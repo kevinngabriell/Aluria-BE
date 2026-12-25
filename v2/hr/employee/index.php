@@ -92,6 +92,9 @@ function getAllEmployees($conn, $company_id, $params) {
             'total'     => $employee_total,
             'by_status' => $by_status,
             'by_role'   => $by_role,
+            // K7: batas user aktif paket dan jumlah user terverifikasi (null = tidak dibatasi).
+            'user_limit'   => planUserLimit($conn, $company_id),
+            'active_users' => (int)$by_status['verified'],
         ],
     ]);
 }
@@ -324,6 +327,8 @@ function changeEmployeeAccess($conn, string $target_id, string $company_id, stri
             $stmt = $conn->prepare("UPDATE " . CORE_SCHEMA . ".app_user SET account_status = 'suspended', updated_by = ?, updated_at = ? WHERE user_id = ? AND app_id = ?");
             $stmt->bind_param('ssss', $actor_id, $now, $target_id, $app_id);
         } elseif ($action === 'activate') {
+            // R2-BE-50: an activated (re-enabled) user is an active user again, so the plan limit applies.
+            assertUserLimitAvailable($conn, $company_id);
             $stmt = $conn->prepare("UPDATE " . CORE_SCHEMA . ".app_user SET account_status = 'verified', updated_by = ?, updated_at = ? WHERE user_id = ? AND app_id = ?");
             $stmt->bind_param('ssss', $actor_id, $now, $target_id, $app_id);
         } else {

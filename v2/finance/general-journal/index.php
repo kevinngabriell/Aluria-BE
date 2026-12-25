@@ -149,6 +149,42 @@ function assertManualJournalAccountsAllowed($conn, string $company_id, array $ac
     }
 }
 
+// BE-91: jurnal manual yang menyentuh akun rekening valas WAJIB mencatat jumlah valasnya, supaya revaluasi
+// kurs bisa ikut menghitungnya. Jumlah valas tidak boleh diisi untuk akun yang bukan rekening valas.
+// Dicek saat usulan dibuat dan lagi saat diposting (sama seperti assertManualJournalAccountsAllowed).
+function assertManualJournalForeignAmounts($conn, string $company_id, array $lines): void {
+    $account_ids = array_values(array_unique(array_column($lines, 'account_code_id')));
+    if (empty($account_ids)) {
+        return;
+    }
+    $placeholders = implode(',', array_fill(0, count($account_ids), '?'));
+    $rows = dbAll($conn, "SELECT ba.account_code_id, cur.currency_name
+        FROM " . APP_SCHEMA . ".bank_account ba
+        LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
+        WHERE ba.company_id = ? AND ba.deleted_at IS NULL AND ba.account_code_id IN ($placeholders)",
+        [$company_id, ...$account_ids]);
+
+    $valas = [];
+    foreach ($rows as $row) {
+        $code = strtoupper(trim((string)($row['currency_name'] ?? '')));
+        if ($code !== '' && $code !== 'IDR') {
+            $valas[$row['account_code_id']] = $code;
+        }
+    }
+
+    foreach (array_values($lines) as $i => $line) {
+        $n  = $i + 1;
+        $fa = $line['foreign_amount'] ?? null;
+        $code = $valas[$line['account_code_id']] ?? null;
+        if ($code !== null && $fa === null) {
+            throw new BusinessRuleException("Baris $n: jumlah valas wajib diisi untuk rekening $code", 422);
+        }
+        if ($code === null && $fa !== null) {
+            throw new BusinessRuleException("Baris $n: jumlah valas hanya boleh diisi untuk akun rekening valas", 422);
+        }
+    }
+}
+
 function createManualJournalRequest($conn, $input, string $username, string $company_id): void {
     $memo = trim((string)($input['memo'] ?? ''));
     if ($memo === '') {
@@ -167,6 +203,7 @@ function createManualJournalRequest($conn, $input, string $username, string $com
     $types = loadAccountTypesForJournal($conn, $company_id, array_column($lines, 'account_code_id'));
     buildPostableManualJournalLines($lines, $types); // memastikan semua akun ada
     assertManualJournalAccountsAllowed($conn, $company_id, array_column($lines, 'account_code_id'));
+    assertManualJournalForeignAmounts($conn, $company_id, $lines);
 
     $id  = generateUUID();
     $now = date('Y-m-d H:i:s');
@@ -251,6 +288,7 @@ function approveManualJournalRequest($conn, string $request_id, string $username
         $lines      = normalizeManualJournalLines(json_decode((string)$req['lines'], true) ?: []);
         $types      = loadAccountTypesForJournal($conn, $company_id, array_column($lines, 'account_code_id'));
         assertManualJournalAccountsAllowed($conn, $company_id, array_column($lines, 'account_code_id'));
+        assertManualJournalForeignAmounts($conn, $company_id, $lines);
         $postable   = buildPostableManualJournalLines($lines, $types);
 
         $general_journal_id = postGeneralJournalEntry($conn, $company_id, $req['transaction_date'], $req['memo'],

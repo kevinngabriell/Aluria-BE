@@ -158,7 +158,12 @@ function computeFxMismatchRows(mysqli $conn, ?string $company_id = null): array 
                (SELECT ABS(gjd.amount) FROM general_journal_detail gjd WHERE gjd.general_journal_id = gj.id LIMIT 1) AS posted_amount
         FROM finance_payment fp
         JOIN general_journal gj ON gj.source_module = 'finance_payment' AND gj.source_document_id = fp.id AND gj.deleted_at IS NULL
-        LEFT JOIN purchase_invoice pi ON pi.invoice_display_number = fp.invoice_number AND pi.company_id = fp.company_id AND pi.deleted_at IS NULL
+        -- BE-08: faktur dicocokkan per supplier (nomor faktur pembelian bisa kembar antar supplier). Satu baris per pembayaran.
+        LEFT JOIN purchase_invoice pi ON pi.id = (
+            SELECT px.id FROM purchase_invoice px
+            WHERE px.company_id = fp.company_id AND px.supplier_id = fp.supplier_id
+              AND px.invoice_display_number = fp.invoice_number AND px.deleted_at IS NULL
+            ORDER BY px.created_at ASC LIMIT 1)
         LEFT JOIN purchase_order po ON po.id = pi.purchase_order_id
         LEFT JOIN currency cur ON cur.id = po.currency_id
         WHERE fp.deleted_at IS NULL $company_filter

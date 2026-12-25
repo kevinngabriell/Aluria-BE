@@ -54,9 +54,17 @@ function fetchTrialBalanceLedgerCheck($conn, string $company_id, string $date_fr
     ];
 }
 
+// BE-89: as_of = tanggal posisi neraca (saldo per tanggal itu). Jika diisi, menggantikan date_to, sehingga
+// jurnal setelah tanggal itu tidak ikut. date_from tetap default awal bulan dari tanggal tersebut.
 function buildTrialBalanceData($conn, string $company_id, $params): array {
-    $date_from = isset($params['date_from']) && trim($params['date_from']) !== '' ? trim($params['date_from']) : date('Y-m-01');
-    $date_to   = isset($params['date_to']) && trim($params['date_to']) !== '' ? trim($params['date_to']) : date('Y-m-d');
+    $as_of = isset($params['as_of']) && trim((string)$params['as_of']) !== '' ? trim((string)$params['as_of']) : null;
+    if ($as_of !== null && !isValidYmdDate($as_of)) {
+        throw new InvalidArgumentException('as_of harus berformat YYYY-MM-DD');
+    }
+    $date_to   = $as_of ?? (isset($params['date_to']) && trim($params['date_to']) !== '' ? trim($params['date_to']) : date('Y-m-d'));
+    $date_from = isset($params['date_from']) && trim($params['date_from']) !== ''
+        ? trim($params['date_from'])
+        : ($as_of !== null ? date('Y-m-01', strtotime($as_of)) : date('Y-m-01'));
     foreach (['date_from' => $date_from, 'date_to' => $date_to] as $field => $value) {
         if (!isValidYmdDate($value)) {
             throw new InvalidArgumentException("$field harus berformat YYYY-MM-DD");
@@ -108,6 +116,7 @@ function buildTrialBalanceData($conn, string $company_id, $params): array {
     return [
         'date_from'    => $date_from,
         'date_to'      => $date_to,
+        'as_of'        => $date_to,
         'data'         => $rows,
         'totals'       => ['debit' => $totals['movement']['debit'], 'credit' => $totals['movement']['credit']],
         'totals_by_period' => $totals,

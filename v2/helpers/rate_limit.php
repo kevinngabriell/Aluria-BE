@@ -163,6 +163,10 @@ function enforceJsonRequestBody(bool $exempt): void {
     if (!str_contains($content_type, 'application/json')) {
         jsonResponse(415, 'Content-Type must be application/json');
     }
+    // R2-BE-82: a broken JSON body is the client's error (400), not a server fault (500).
+    if (json_decode($body, true) === null && json_last_error() !== JSON_ERROR_NONE) {
+        jsonResponse(400, 'Request body is not valid JSON');
+    }
 }
 
 function validateJsonContentType(): void {

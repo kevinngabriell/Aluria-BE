@@ -118,12 +118,14 @@ function buildCashPosition($conn, $company_id) {
 
 function computeCashPosition($conn, $company_id) {
     // BE-DSH-02: saldo = jumlah signed_amount buku kas (masuk positif, keluar negatif, termasuk pelunasan).
-    $result = mysqli_query($conn, "SELECT ba.id, ba.bank_name, ba.bank_number,
+    // FE-64: mata uang rekening ikut dikirim agar widget menampilkan saldo dalam mata uangnya.
+    $result = mysqli_query($conn, "SELECT ba.id, ba.bank_name, ba.bank_number, cur.currency_code,
             COALESCE(SUM(u.signed_amount), 0) AS balance
         FROM " . APP_SCHEMA . ".bank_account ba
+        LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
         LEFT JOIN (" . buildCashBookUnion($company_id) . ") u ON u.bank_account_id = ba.id
         WHERE ba.company_id = '$company_id' AND ba.deleted_at IS NULL
-        GROUP BY ba.id, ba.bank_name, ba.bank_number
+        GROUP BY ba.id, ba.bank_name, ba.bank_number, cur.currency_code
         LIMIT 100");
 
     $accounts    = [];
@@ -135,6 +137,7 @@ function computeCashPosition($conn, $company_id) {
             'bank_account_id' => $row['id'],
             'bank_name'       => $row['bank_name'],
             'bank_number'     => $row['bank_number'],
+            'currency_code'   => $row['currency_code'],
             'balance'         => $balance,
         ];
     }

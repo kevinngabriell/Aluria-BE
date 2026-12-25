@@ -8,6 +8,7 @@ require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/general_journal.php';
 require_once __DIR__ . '/../../helpers/warehouse_stock.php';
+require_once __DIR__ . '/../../helpers/warehouse_transfer_request.php';
 require_once __DIR__ . '/../../helpers/invoice_void.php';
 require_once __DIR__ . '/../../helpers/accounting_period.php';
 require_once __DIR__ . '/../../helpers/sql_numeric.php';
@@ -190,6 +191,26 @@ function createWarehouseTransaction($conn, $input, $username, $company_id, $app_
             'expired_at'        => $item['expired_at'] ?? null,
             'notes'             => $item['notes'] ?? null,
         ];
+    }
+
+    // BE-103: dengan approval transfer aktif, transfer hanya diajukan. Saldo baru berubah saat disetujui.
+    if ($transaction_type === 'transfer' && getWarehouseCompanySetting($conn, $company_id)['transfer_approval_enabled']) {
+        txBegin($conn);
+        try {
+            $transfer_request_id = createWarehouseTransferRequest($conn, $company_id, $username, $transaction_date, $items, $notes);
+            txCommit($conn);
+        } catch (WarehouseStockException | BusinessRuleException $e) {
+            txRollback($conn);
+            jsonResponse($e->getCode(), $e->getMessage());
+            return;
+        } catch (Throwable $e) {
+            txRollback($conn);
+            error_log('Warehouse transfer request failed: ' . $e->getMessage());
+            jsonResponse(500, 'Failed to request warehouse transfer', safeErrorResponse($e));
+            return;
+        }
+        jsonResponse(202, 'Transfer menunggu persetujuan', ['transfer_request_id' => $transfer_request_id, 'status' => 'pending']);
+        return;
     }
 
     txBegin($conn);

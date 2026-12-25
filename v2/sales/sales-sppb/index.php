@@ -206,6 +206,17 @@ function createSalesSppb($conn, $input, $username, $company_id) {
         insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'created', $username);
 
         $conn->commit();
+        // R2-BE-112: permintaan approval untuk dokumen yang baru dibuat.
+        notify($conn, [
+            'company_id'         => $company_id,
+            'type'               => 'approval_pending',
+            'source_module'      => 'sales_sppb',
+            'source_document_id' => $sales_sppb_id,
+            'title'              => 'SPPB Menunggu Approval',
+            'body'               => "Dokumen SPPB *$sppb_display_number* membutuhkan persetujuan Bapak/Ibu. Silakan klik link di bawah untuk meninjau dan menyetujui:",
+            'created_by'         => $username,
+            'recipients'         => resolveApprovalRecipients($conn, $company_id, 'sales_sppb'),
+        ]);
         jsonResponse(201, 'Sales SPPB created successfully', ['sales_sppb_id' => $sales_sppb_id, 'sppb_display_number' => $sppb_display_number]);
     } catch (BusinessRuleException $e) {
         $conn->rollback();
@@ -604,6 +615,7 @@ $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
 $username   = currentActorId($authUser);
 requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'sales_sppb', $method);
+requireModuleView($conn, $authUser['app_role_id'] ?? null, 'sales_sppb', $method); // R2-BE-24
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -650,7 +662,7 @@ try {
             case 'revision':
                 // FE-PAGE-10 (opsi b): revisi atomik dalam satu transaksi.
                 if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales_sppb.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales_sppb.revise')) {
                     jsonResponse(403, 'You do not have permission to revise sales sppbs');
                 }
                 require_once __DIR__ . '/revision.php';
@@ -659,7 +671,7 @@ try {
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales_sppb.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales_sppb.revise')) {
                     jsonResponse(403, 'You do not have permission to revise sales SPPBs');
                 }
                 reviseSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id);

@@ -57,7 +57,9 @@ function countRecentEmailVerificationCodes($conn, string $email): int {
 
 // Invalidates older unused codes for this email, stores a new one and emails it.
 // Returns false only when the mail could not be sent; the caller decides what to tell the user.
-function issueEmailVerificationCode($conn, string $email, string $language, string $ip): bool {
+// $defer_send = true (R2-BE-43): the code is stored now, the SMTP send runs after the response is
+// flushed (runAfterResponse), so a slow mail server does not hold the request. Returns true = queued.
+function issueEmailVerificationCode($conn, string $email, string $language, string $ip, bool $defer_send = false): bool {
     $now = date('Y-m-d H:i:s');
 
     $stmt = $conn->prepare(
@@ -96,10 +98,17 @@ function issueEmailVerificationCode($conn, string $email, string $language, stri
                  . "Kode ini berlaku 10 menit. Jika Anda tidak merasa membuat akun Aluria, abaikan email ini.";
     }
 
-    $result = sendEmail($email, $subject, $body);
-    if (!$result['success']) {
-        error_log('Email verification send failed for ' . $email . ': ' . ($result['error'] ?? 'unknown'));
-        return false;
+    $send = static function () use ($email, $subject, $body): bool {
+        $result = sendEmail($email, $subject, $body);
+        if (!$result['success']) {
+            error_log('Email verification send failed for ' . $email . ': ' . ($result['error'] ?? 'unknown'));
+            return false;
+        }
+        return true;
+    };
+    if ($defer_send) {
+        runAfterResponse(static function () use ($send): void { $send(); });
+        return true;
     }
-    return true;
+    return $send();
 }

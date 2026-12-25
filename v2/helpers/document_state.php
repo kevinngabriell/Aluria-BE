@@ -223,6 +223,7 @@ function transitionDocumentStatus($conn, array $cfg, string $id, string $company
             return [
                 'code'    => 200,
                 'message' => $cfg['success'],
+                'data'    => $ctx['response_data'] ?? [], // FE-24: data tambahan respons (mis. skipped_products)
                 'after_commit' => $after ? function () use ($after, $ctx) { $after($ctx); } : null,
             ];
         }, $cfg['action'] === 'approve' ? $username : null); // maker-checker (BE-TRX-24) hanya untuk approve

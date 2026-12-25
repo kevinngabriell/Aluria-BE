@@ -108,6 +108,26 @@ function updatePurchaseReceiveItem($conn, $purchase_receive_id, $purchase_receiv
         }
     }
 
+    // BE-71: baris PO item penerimaan diisi ulang bila produk atau purchase_order_item_id diubah.
+    if (array_key_exists('purchase_order_item_id', $input) || isset($input['product_name']) || array_key_exists('product_id', $input)) {
+        $pr_row = mysqli_fetch_assoc(mysqli_query($conn, "SELECT purchase_order_id FROM " . APP_SCHEMA . ".purchase_receive
+            WHERE id = '" . mysqli_real_escape_string($conn, $purchase_receive_id) . "' AND company_id = '" . mysqli_real_escape_string($conn, $company_id) . "' AND deleted_at IS NULL LIMIT 1"));
+        if (!empty($pr_row['purchase_order_id'])) {
+            try {
+                $link_id = resolvePurchaseOrderItemIdForReceive(
+                    loadPurchaseOrderItemsForLink($conn, $pr_row['purchase_order_id']),
+                    $input['purchase_order_item_id'] ?? null,
+                    $product['product_id'] ?? null,
+                    (string)($product['product_name'] ?? '')
+                );
+            } catch (BusinessRuleException $e) {
+                jsonResponse($e->getCode() ?: 422, $e->getMessage());
+                return;
+            }
+            $updates[] = "purchase_order_item_id = " . ($link_id !== null ? "'" . mysqli_real_escape_string($conn, $link_id) . "'" : 'NULL');
+        }
+    }
+
     if (empty($updates) && !$has_lots) {
         jsonResponse(400, 'No fields provided for update');
         return;
