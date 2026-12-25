@@ -54,11 +54,24 @@ function createSalesOrderItem($conn, $sales_order_id, $input, $username, $compan
     }
 
     $product_name = trim(mysqli_real_escape_string($conn, $input['product_name']));
-    $quantity     = sqlPositiveDecimal($input['quantity'], 'quantity');
     $uom_id       = mysqli_real_escape_string($conn, $input['uom_id']);
     $currency_id  = mysqli_real_escape_string($conn, $input['currency_id']);
-    $unit_price   = sqlDecimal($input['unit_price'], 'unit_price', false);
-    $kurs         = sqlDecimal($input['kurs'], 'kurs');
+    // BE-65 / BE-29: validasi qty, harga, dan kurs sama dengan pembuatan SO.
+    $nums         = documentItemNumbers($conn, $input, (string)$input['currency_id']);
+    $quantity     = $nums['quantity'];
+    $unit_price   = $nums['unit_price'];
+    $kurs         = $nums['kurs'];
+    // BE-66: product_id divalidasi dan disimpan. Nama item mengikuti master produk.
+    $product      = documentItemProduct($conn, $company_id, $input['product_id'] ?? null);
+    $product_id_sql = $product['product_id'] !== null ? "'" . mysqli_real_escape_string($conn, $product['product_id']) . "'" : 'NULL';
+    if ($product['product_name'] !== null) {
+        $product_name = mysqli_real_escape_string($conn, $product['product_name']);
+    }
+    // BE-67: PO sumber harus milik company ini.
+    if (!isTenantRefValid($conn, 'purchase_order', $input['purchase_order_id'] ?? null, $company_id)) {
+        jsonResponse(404, 'Purchase order not found');
+        return;
+    }
     $purchase_order_id_sql = isset($input['purchase_order_id']) && trim($input['purchase_order_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['purchase_order_id']) . "'" : 'NULL';
 
     $item_id = generateUUID();
@@ -66,12 +79,12 @@ function createSalesOrderItem($conn, $sales_order_id, $input, $username, $compan
 
     // Item hanya boleh ditambah saat SO masih Draft (dikunci lewat dokumen induk).
     withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Draft'], 'Sales order', 'add items to',
-        function () use ($conn, $sales_order_id, $purchase_order_id_sql, $product_name, $quantity, $uom_id, $currency_id, $unit_price, $kurs, $item_id, $now, $username) {
+        function () use ($conn, $sales_order_id, $purchase_order_id_sql, $product_id_sql, $product_name, $quantity, $uom_id, $currency_id, $unit_price, $kurs, $item_id, $now, $username) {
             $so_sql   = mysqli_real_escape_string($conn, $sales_order_id);
             $user_sql = mysqli_real_escape_string($conn, $username);
             $sql = "INSERT INTO " . APP_SCHEMA . ".sales_order_item
-                    (id, sales_order_id, purchase_order_id, product_name, quantity, uom_id, currency_id, unit_price, kurs, created_by, created_at)
-                    VALUES ('$item_id', '$so_sql', $purchase_order_id_sql, '$product_name', $quantity, '$uom_id', '$currency_id', $unit_price, $kurs, '$user_sql', '$now')";
+                    (id, sales_order_id, purchase_order_id, product_id, product_name, quantity, uom_id, currency_id, unit_price, kurs, created_by, created_at)
+                    VALUES ('$item_id', '$so_sql', $purchase_order_id_sql, $product_id_sql, '$product_name', $quantity, '$uom_id', '$currency_id', $unit_price, $kurs, '$user_sql', '$now')";
             if (!mysqli_query($conn, $sql)) {
                 throw new Exception(mysqli_error($conn));
             }
@@ -118,16 +131,37 @@ function updateSalesOrderItem($conn, $sales_order_id, $sales_order_item_id, $inp
     }
 
     if (array_key_exists('purchase_order_id', $input)) {
+        // BE-67: PO sumber harus milik company ini.
+        if (!isTenantRefValid($conn, 'purchase_order', $input['purchase_order_id'], $company_id)) {
+            jsonResponse(404, 'Purchase order not found');
+            return;
+        }
         $updates[] = ($input['purchase_order_id'] !== null && trim($input['purchase_order_id']) !== '')
             ? "purchase_order_id = '" . mysqli_real_escape_string($conn, $input['purchase_order_id']) . "'"
             : "purchase_order_id = NULL";
     }
 
-    $numeric_fields = ['quantity', 'unit_price', 'kurs'];
-    foreach ($numeric_fields as $field) {
-        if (isset($input[$field]) && $input[$field] !== '') {
-            $updates[] = "$field = '" . sqlDecimal($input[$field], $field) . "'";
-        }
+    // BE-66: product_id diganti lewat master produk company ini; nama item ikut master.
+    if (array_key_exists('product_id', $input)) {
+        $product = documentItemProduct($conn, $company_id, $input['product_id']);
+        $updates[] = $product['product_id'] !== null
+            ? "product_id = '" . mysqli_real_escape_string($conn, $product['product_id']) . "', product_name = '" . mysqli_real_escape_string($conn, $product['product_name']) . "'"
+            : "product_id = NULL";
+    }
+
+    // BE-65: qty > 0, harga tidak negatif, dan kurs > 0 untuk valas. Aturan sama dengan POST.
+    if (isset($input['quantity']) && $input['quantity'] !== '') {
+        $updates[] = "quantity = '" . sqlPositiveDecimal($input['quantity'], 'quantity') . "'";
+    }
+    if (isset($input['unit_price']) && $input['unit_price'] !== '') {
+        $updates[] = "unit_price = '" . sqlDecimal($input['unit_price'], 'unit_price', false) . "'";
+    }
+    if (isset($input['kurs']) && $input['kurs'] !== '') {
+        $currency_for_kurs = isset($input['currency_id']) && trim((string)$input['currency_id']) !== ''
+            ? (string)$input['currency_id']
+            : (string)((dbOne($conn, "SELECT currency_id FROM " . APP_SCHEMA . ".sales_order_item WHERE id = ? AND sales_order_id = ? LIMIT 1",
+                [$sales_order_item_id, $sales_order_id]) ?? [])['currency_id'] ?? '');
+        $updates[] = "kurs = '" . documentItemKurs($conn, $currency_for_kurs, $input['kurs']) . "'";
     }
 
     if (empty($updates)) {

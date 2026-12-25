@@ -3,6 +3,10 @@ name: Deploy Venken API
 on:
   push:
     branches: [main, "dev/release/v*"]
+  # Pull requests run only the quality job (lint, tests, audit). The deploy jobs
+  # check github.ref, so they are skipped for pull_request runs.
+  pull_request:
+    branches: [main, "dev/release/v*"]
 
 # One deploy per branch at a time. Never cancel a running deploy: a cancelled
 # run can leave the server half-updated.
@@ -81,12 +85,17 @@ jobs:
     runs-on: self-hosted
     environment: production
     timeout-minutes: 20
+    env:
+      HEALTH_URL: ${{ vars.HEALTH_URL }}
     steps:
       - name: Pull latest code
         run: |
-          sudo chown -R $USER:$USER "$PROD_DIR"
+          # .env is excluded: it stays root:www-data 640 (see Fix permissions).
+          sudo find "$PROD_DIR" -name .env -prune -o -exec chown "$USER:$USER" {} +
           git config --global --add safe.directory "$PROD_DIR"
           cd "$PROD_DIR"
+          # Remember the running commit so a failed deploy can roll back to it.
+          echo "PREV_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           git fetch origin main
           git reset --hard origin/main
           git clean -fd
@@ -107,6 +116,7 @@ jobs:
           composer install --no-dev --optimize-autoloader --no-interaction
 
       - name: Fix permissions
+        if: always()
         run: |
           sudo chown -R www-data:www-data "$PROD_DIR"
           sudo find "$PROD_DIR" -type d -exec chmod 755 {} +
@@ -114,6 +124,12 @@ jobs:
           sudo find "$PROD_DIR" -type f ! -perm -u+x -exec chmod 644 {} +
           # .env holds secrets: readable by PHP-FPM (www-data) only.
           sudo find "$PROD_DIR" -name .env -type f -exec chown root:www-data {} \; -exec chmod 640 {} \;
+
+      # Migration gate: fails when a file in v2/migrations/ is pending or drifted
+      # (migration_status.php exits 1). Apply the migration and record it first.
+      # Runs as www-data because .env is readable by PHP-FPM only.
+      - name: Migration gate
+        run: sudo -u www-data php "$PROD_DIR/v2/scripts/migration_status.php"
 
       - name: Reload PHP-FPM (flush opcache)
         run: sudo systemctl reload php8.3-fpm
@@ -123,8 +139,29 @@ jobs:
           sudo systemctl restart notification-ws
           sudo systemctl is-active --quiet notification-ws
 
-      # DB migrations are not run automatically. Apply v2/migrations/ and the
-      # checklists in v2/docs/migrations/ by hand before pushing to main.
+      - name: Health check
+        run: |
+          if [ -z "$HEALTH_URL" ]; then
+            echo "::warning::vars.HEALTH_URL is not set, HTTP health check skipped"
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 10 --retry 5 --retry-delay 3 "$HEALTH_URL" -o /dev/null
+
+      # Runs only when an earlier step failed: restore the previous commit,
+      # its dependencies, permissions and services. Database migrations are NOT
+      # reverted here; they are applied by hand (see v2/docs/migrations/).
+      - name: Roll back to previous commit
+        if: failure() && env.PREV_SHA != ''
+        run: |
+          cd "$PROD_DIR"
+          sudo chown -R "$USER:$USER" .
+          git reset --hard "$PREV_SHA"
+          composer install --no-dev --optimize-autoloader --no-interaction
+          sudo chown -R www-data:www-data "$PROD_DIR"
+          sudo find "$PROD_DIR" -name .env -type f -exec chown root:www-data {} \; -exec chmod 640 {} \;
+          sudo systemctl reload php8.3-fpm
+          sudo systemctl restart notification-ws
+          echo "::warning::Rolled back to $PREV_SHA. Check migrations before retrying."
 
   deploy-dev:
     name: Deploy development
@@ -165,6 +202,7 @@ jobs:
           composer install --no-dev --optimize-autoloader --no-interaction
 
       - name: Fix permissions
+        if: always()
         run: |
           sudo chown -R www-data:www-data "$DEV_DIR"
           sudo find "$DEV_DIR" -type d -exec chmod 755 {} +

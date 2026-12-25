@@ -6,6 +6,7 @@ require_once __DIR__ . '/../../helpers/sql_numeric.php';
 require_once __DIR__ . '/../../helpers/accounting_period.php';
 require_once __DIR__ . '/../../helpers/general_journal.php';
 require_once __DIR__ . '/../../helpers/manual_journal_rules.php';
+require_once __DIR__ . '/../../helpers/tax_accounts.php';
 
 // Jurnal yang dihasilkan sistem (approval faktur, pelunasan, pembalikan) tidak bisa diedit di sini.
 // BE-TRX-21: jurnal manual dibuat lewat usulan (general_journal_request). Usulan tidak masuk buku besar
@@ -114,6 +115,40 @@ function loadAccountTypesForJournal($conn, string $company_id, array $account_id
     return $map;
 }
 
+// BE-92 (D6): jurnal manual tidak boleh menyentuh akun kontrol (piutang, hutang, persediaan) yang
+// saldonya dikelola dokumen, dan tidak boleh memakai akun nonaktif. Dicek saat usulan dibuat dan
+// lagi saat diposting, karena status akun bisa berubah di antara keduanya.
+// Akun kontrol: akun default piutang/hutang (is_default_receivable, is_default_payable), serta akun
+// persediaan dan penerimaan barang belum ditagih yang dibuat sistem (lewat nama, lihat tax_accounts.php).
+function assertManualJournalAccountsAllowed($conn, string $company_id, array $account_ids): void {
+    $account_ids = array_values(array_unique($account_ids));
+    if (empty($account_ids)) {
+        return;
+    }
+    $placeholders = implode(',', array_fill(0, count($account_ids), '?'));
+    $rows = dbAll($conn, "SELECT id, account_code, account_code_name, is_active, is_default_receivable, is_default_payable
+        FROM " . APP_SCHEMA . ".account_code
+        WHERE id IN ($placeholders) AND company_id = ? AND deleted_at IS NULL",
+        [...$account_ids, $company_id]);
+
+    $control_names = [
+        strtoupper(trim(taxAccountSpec('inventory')['name'])),
+        strtoupper(trim(taxAccountSpec('grni')['name'])),
+    ];
+    foreach ($rows as $row) {
+        $label = "{$row['account_code']} {$row['account_code_name']}";
+        if ((int)$row['is_active'] !== 1) {
+            throw new BusinessRuleException("Akun $label nonaktif dan tidak bisa dipakai di jurnal manual", 422);
+        }
+        $is_control = (int)$row['is_default_receivable'] === 1
+            || (int)$row['is_default_payable'] === 1
+            || in_array(strtoupper(trim((string)$row['account_code_name'])), $control_names, true);
+        if ($is_control) {
+            throw new BusinessRuleException("Akun $label adalah akun kontrol (piutang, hutang, atau persediaan). Saldonya dikelola dokumen terkait, jadi tidak bisa dijurnal manual", 422);
+        }
+    }
+}
+
 function createManualJournalRequest($conn, $input, string $username, string $company_id): void {
     $memo = trim((string)($input['memo'] ?? ''));
     if ($memo === '') {
@@ -131,6 +166,7 @@ function createManualJournalRequest($conn, $input, string $username, string $com
     $lines = normalizeManualJournalLines(is_array($input['lines'] ?? null) ? $input['lines'] : []);
     $types = loadAccountTypesForJournal($conn, $company_id, array_column($lines, 'account_code_id'));
     buildPostableManualJournalLines($lines, $types); // memastikan semua akun ada
+    assertManualJournalAccountsAllowed($conn, $company_id, array_column($lines, 'account_code_id'));
 
     $id  = generateUUID();
     $now = date('Y-m-d H:i:s');
@@ -214,6 +250,7 @@ function approveManualJournalRequest($conn, string $request_id, string $username
 
         $lines      = normalizeManualJournalLines(json_decode((string)$req['lines'], true) ?: []);
         $types      = loadAccountTypesForJournal($conn, $company_id, array_column($lines, 'account_code_id'));
+        assertManualJournalAccountsAllowed($conn, $company_id, array_column($lines, 'account_code_id'));
         $postable   = buildPostableManualJournalLines($lines, $types);
 
         $general_journal_id = postGeneralJournalEntry($conn, $company_id, $req['transaction_date'], $req['memo'],

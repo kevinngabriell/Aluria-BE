@@ -11,7 +11,8 @@ require_once __DIR__ . '/../helpers/email_verification.php';
 
 function registerUser($conn, $input): void {
     // 1. Required field validation
-    $required = ['first_name', 'last_name', 'email', 'phone_number', 'password', 'password_confirmation', 'company_code', 'otp_code'];
+    // last_name is optional (D14).
+    $required = ['first_name', 'email', 'phone_number', 'password', 'password_confirmation', 'company_code', 'otp_code'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || trim((string)$input[$field]) === '') {
             authResponse(400, "The {$field} field is required.");
@@ -21,7 +22,7 @@ function registerUser($conn, $input): void {
 
     // 2. Format validation
     $first_name   = strip_tags(trim($input['first_name']));
-    $last_name    = strip_tags(trim($input['last_name']));
+    $last_name    = strip_tags(trim((string)($input['last_name'] ?? '')));
     $email        = strtolower(strip_tags(trim($input['email'])));
     $phone_number = strip_tags(trim($input['phone_number']));
     $password     = $input['password'];
@@ -33,11 +34,11 @@ function registerUser($conn, $input): void {
                     : 'id';
 
     if (!validatePersonName($first_name)) {
-        authResponse(400, 'The first_name field must be 2-100 characters and contain letters, spaces, or hyphens only.');
+        authResponse(400, 'The first_name field must be 1-100 characters of letters, spaces, dots, apostrophes, commas, or hyphens.');
         return;
     }
-    if (!validatePersonName($last_name)) {
-        authResponse(400, 'The last_name field must be 2-100 characters and contain letters, spaces, or hyphens only.');
+    if (!validateOptionalPersonName($last_name)) {
+        authResponse(400, 'The last_name field must be 1-100 characters of letters, spaces, dots, apostrophes, commas, or hyphens.');
         return;
     }
     if (!validateEmailAddress($email)) {
@@ -107,7 +108,7 @@ function registerUser($conn, $input): void {
 
     // 8. Email uniqueness within this app
     $stmt = $conn->prepare(
-        "SELECT user_id FROM " . CORE_SCHEMA . ".app_user
+        "SELECT user_id, email_verified_at, created_at FROM " . CORE_SCHEMA . ".app_user
          WHERE email = ? AND app_id = '" . APP_ID . "'
          LIMIT 1"
     );
@@ -115,6 +116,14 @@ function registerUser($conn, $input): void {
     $stmt->execute();
     $dup = $stmt->get_result()->fetch_assoc();
     $stmt->close();
+
+    // A stale unverified account (never verified, older than the TTL) releases the email (R2-BE-45).
+    // It is freed inside the registration transaction below.
+    $stale_user_id = null;
+    if ($dup && isStaleUnverifiedAccount($dup)) {
+        $stale_user_id = (string)$dup['user_id'];
+        $dup           = null;
+    }
 
     // Answer exactly like a wrong OTP, so this endpoint cannot list registered emails (BE-CORE-22).
     // send-otp sends no code for an existing email, so a legitimate sign-up never reaches this point.
@@ -174,6 +183,14 @@ function registerUser($conn, $input): void {
     $conn->begin_transaction();
 
     try {
+        // Free the email of a stale unverified account first (R2-BE-45). If it verified in the meantime, stop.
+        if ($stale_user_id !== null && !releaseStaleUnverifiedAccount($conn, $stale_user_id)) {
+            $conn->rollback();
+            writeAuthLog($conn, 'register_failed', null, $email);
+            authResponse(409, 'An account with this email already exists.', 'REG_003');
+            return;
+        }
+
         // Insert user
         $user_id  = 'usr_' . bin2hex(random_bytes(10));
         $username = $email;

@@ -168,6 +168,8 @@ function runDigestForCompany($conn, $company) {
 
     $sent_count = 0;
     foreach ($perUser as $user_id => $items) {
+        // One failing recipient must not stop the others (R2-BE-110).
+        try {
         $is_finance_holder = in_array($user_id, resolveApprovalRecipients($conn, $company_id, 'finance_transaction'), true);
         $ar_ap_summary     = $is_finance_holder ? getArApDueSoon($conn, $company_id) : null;
 
@@ -183,13 +185,17 @@ function runDigestForCompany($conn, $company) {
                 (id, company_id, type, source_module, source_document_id, title, body, target_user_id, created_by, created_at)
                 VALUES ('$notification_id', '$company_id_sql', 'digest_daily', 'notification', 'digest', 'Rekap Pending Approval', '$body_sql', '$user_id_sql', 'system_digest_cron', '$now')");
 
-        $phone = getUserPhone($conn, $user_id);
+        // The message goes to notification_outbox like every other WhatsApp notification (notifyNow() in
+        // helpers/notification.php). The worker sends it, retries it, and sends each row only once. No WAHA
+        // call happens inside this loop (R2-BE-110). Status 'queued' is what notifyNow() writes too.
+        $phone       = getUserPhone($conn, $user_id);
+        $delivery_id = generateUUID();
         if ($phone) {
-            $wa_result   = sendWhatsAppText(buildWhatsAppChatId($phone), $body);
-            $wa_status   = !empty($wa_result['success']) ? 'sent' : 'failed';
-            $sent_at_sql = $wa_status === 'sent' ? "'$now'" : 'NULL';
-            $error_sql   = $wa_status === 'failed' ? "'" . mysqli_real_escape_string($conn, substr(json_encode($wa_result), 0, 1000)) . "'" : 'NULL';
-            $phone_sql   = mysqli_real_escape_string($conn, $phone);
+            $wa_status   = 'queued';
+            $sent_at_sql = 'NULL';
+            $error_sql   = 'NULL';
+            // Quoted: an unquoted phone lost its leading 0 (the number is a text column).
+            $phone_sql   = "'" . mysqli_real_escape_string($conn, $phone) . "'";
         } else {
             $wa_status   = 'skipped';
             $sent_at_sql = 'NULL';
@@ -197,12 +203,29 @@ function runDigestForCompany($conn, $company) {
             $phone_sql   = 'NULL';
         }
 
-        $delivery_id = generateUUID();
         mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".notification_delivery
                 (id, notification_id, company_id, channel, recipient_user_id, recipient_phone, status, error_message, sent_at, created_by, created_at)
                 VALUES ('$delivery_id', '$notification_id', '$company_id_sql', 'whatsapp', '$user_id_sql', $phone_sql, '$wa_status', $error_sql, $sent_at_sql, 'system_digest_cron', '$now')");
 
-        if ($wa_status === 'sent') $sent_count++;
+        if ($wa_status === 'queued') {
+            enqueueWhatsAppOutbox($conn, [[
+                'company_id'         => $company_id,
+                'notification_id'    => $notification_id,
+                'delivery_id'        => $delivery_id,
+                'recipient_user_id'  => $user_id,
+                'phone'              => $phone,
+                'recipient_name'     => '',
+                'body'               => $body,
+                'type'               => 'digest_daily',
+                'source_module'      => 'notification',
+                'source_document_id' => 'digest',
+                'username'           => 'system_digest_cron',
+            ]]);
+            $sent_count++;
+        }
+        } catch (Throwable $e) {
+            error_log('[digest] recipient ' . $user_id . ' failed: ' . $e->getMessage());
+        }
     }
 
     return ['company_id' => $company_id, 'company_name' => $company['company_name'], 'sent' => true, 'recipients_notified' => $sent_count];

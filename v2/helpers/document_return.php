@@ -37,6 +37,7 @@ require_once __DIR__ . '/audit_log.php';
 require_once __DIR__ . '/invoice_tax_math.php';
 require_once __DIR__ . '/invoice_tax_split.php';
 require_once __DIR__ . '/tax_accounts.php';
+require_once __DIR__ . '/finance_payment.php';
 
 function returnKindConfig(string $kind): array {
     $configs = [
@@ -90,12 +91,19 @@ function resolveReturnItems($conn, array $cfg, string $company_id, string $paren
         : salesInvoiceItemSplits($conn, $company_id, $parent_id);
 
     $resolved = [];
+    $seen_invoice_items = [];
     foreach (array_values($items) as $i => $item) {
         $n = $i + 1;
         $invoice_item_id = trim((string)($item['invoice_item_id'] ?? ''));
         if ($invoice_item_id === '') {
             throw new BusinessRuleException("Item $n: invoice_item_id wajib diisi", 400);
         }
+        // BE-14: satu item faktur hanya boleh muncul sekali per retur. Qty dibandingkan sisa per baris,
+        // jadi dua baris untuk item yang sama bisa melampaui sisa.
+        if (isset($seen_invoice_items[$invoice_item_id])) {
+            throw new BusinessRuleException("Item $n: invoice_item_id $invoice_item_id sudah dipakai di baris sebelumnya. Gabungkan qty-nya dalam satu baris", 400);
+        }
+        $seen_invoice_items[$invoice_item_id] = true;
         $quantity = sqlPositiveDecimal($item['quantity'] ?? '', 'quantity');
 
         $src = dbOne($conn, "SELECT ii.id, ii.product_id, ii.product_name, ii.quantity, ii.unit_price
@@ -184,10 +192,26 @@ function createReturnDocument($conn, string $kind, array $input, string $usernam
 
     assertAccountingPeriodOpen($conn, $company_id, $return_date);
 
-    $parent = dbOne($conn, "SELECT id, {$cfg['party']} AS party FROM " . APP_SCHEMA . ".{$cfg['parent']}
-        WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$parent_id, $company_id]);
+    // BE-69: lokasi, rekening bank, dan status faktur induk diperiksa saat draft dibuat, bukan saat approve.
+    // Draft yang tidak mungkin disetujui tidak tersimpan.
+    $parent = dbOne($conn, "SELECT p.id, p.{$cfg['party']} AS party, st.status_code AS parent_status_code
+        FROM " . APP_SCHEMA . ".{$cfg['parent']} p
+        LEFT JOIN " . APP_SCHEMA . ".{$cfg['status_table']} st ON st.id = p.status_id
+        WHERE p.id = ? AND p.company_id = ? AND p.deleted_at IS NULL LIMIT 1", [$parent_id, $company_id]);
     if (!$parent) {
         jsonResponse(404, "{$cfg['parent_label']} not found");
+        return;
+    }
+    if (($parent['parent_status_code'] ?? '') !== documentStatusCode('Approved')) {
+        jsonResponse(409, "{$cfg['parent_label']} harus Approved sebelum retur dibuat");
+        return;
+    }
+    if (!isTenantRefValid($conn, 'warehouse_location', $location_id, $company_id)) {
+        jsonResponse(404, 'Warehouse location not found');
+        return;
+    }
+    if ($refund === 'cash_refund' && !isTenantRefValid($conn, 'bank_account', $bank_account_id, $company_id)) {
+        jsonResponse(404, 'Bank account not found');
         return;
     }
 
@@ -274,24 +298,59 @@ function getReturnDocument($conn, string $kind, string $id, string $company_id):
     jsonResponse(200, "{$cfg['label']} found", $row);
 }
 
-/** Sisa tagihan faktur (dalam mata uang faktur): baseline due dikurangi pembayaran posted. */
-function invoiceOutstanding($conn, string $company_id, string $invoice_number): string {
-    $base = dbOne($conn, "SELECT COALESCE(SUM(due_amount), 0) AS due FROM " . APP_SCHEMA . ".finance_payment
-        WHERE company_id = ? AND invoice_number = ? AND payment_date IS NULL AND deleted_at IS NULL",
-        [$company_id, $invoice_number]);
-    $paid = dbOne($conn, "SELECT COALESCE(SUM(paid_amount), 0) AS paid FROM " . APP_SCHEMA . ".finance_payment
-        WHERE company_id = ? AND invoice_number = ? AND payment_date IS NOT NULL
-          AND transaction_status = 'posted' AND deleted_at IS NULL", [$company_id, $invoice_number]);
-    return bcsub((string)$base['due'], (string)$paid['paid'], MONEY_SCALE);
+/**
+ * Sisa tagihan faktur (dalam mata uang faktur): baseline due dikurangi pembayaran posted.
+ * BE-12: dicocokkan per pihak + nomor faktur. BE-72: baris baseline dikunci FOR UPDATE, jadi dua
+ * nota kredit yang disetujui bersamaan tidak sama-sama membaca sisa yang sama. Wajib di dalam txBegin().
+ */
+// BE-86: pelunasan yang memakai diskon juga mengurangi tagihan (paid + diskon), sama dengan FINANCE_INVOICE_OUTSTANDING_SQL.
+function invoiceOutstanding($conn, string $company_id, string $party_column, string $party_id, string $invoice_number): string {
+    assertFinancePartyColumn($party_column);
+    $due  = lockFinanceInvoiceDue($conn, $company_id, $party_column, $party_id, $invoice_number) ?? '0';
+    $settled = dbOne($conn, "SELECT COALESCE(SUM(COALESCE(paid_amount, 0) + COALESCE(discount_amount, 0)), 0) AS settled
+        FROM " . APP_SCHEMA . ".finance_payment
+        WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NOT NULL
+          AND transaction_status = 'posted' AND deleted_at IS NULL", [$company_id, $invoice_number, $party_id]);
+    return bcsub($due, bcadd((string)$settled['settled'], '0', MONEY_SCALE), MONEY_SCALE);
 }
 
-/** Mengurangi baseline due sebesar retur (credit_note). */
-function reduceInvoiceDue($conn, string $company_id, string $invoice_number, string $amount, string $username): void {
+/** Total pembayaran posted (paid_amount) untuk satu faktur dan pihaknya. */
+function invoicePostedPaidTotal($conn, string $company_id, string $party_column, string $party_id, string $invoice_number): string {
+    assertFinancePartyColumn($party_column);
+    $paid = dbOne($conn, "SELECT COALESCE(SUM(paid_amount), 0) AS paid FROM " . APP_SCHEMA . ".finance_payment
+        WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NOT NULL
+          AND transaction_status = 'posted' AND deleted_at IS NULL", [$company_id, $invoice_number, $party_id]);
+    return bcadd((string)$paid['paid'], '0', MONEY_SCALE);
+}
+
+/**
+ * BE-31: cash_refund hanya boleh sebesar pembayaran posted dikurangi pengembalian kas yang sudah
+ * disetujui untuk faktur itu. Dipanggil saat approve (di dalam transaksi, setelah parent dikunci).
+ */
+function assertCashRefundWithinPaid($conn, string $kind, string $company_id, string $parent_id, string $return_id,
+        string $party_column, string $party_id, string $invoice_number, string $amount): void {
+    $cfg      = returnKindConfig($kind);
+    $paid     = invoicePostedPaidTotal($conn, $company_id, $party_column, $party_id, $invoice_number);
+    $refunded = dbOne($conn, "SELECT COALESCE(SUM(r.total_amount), 0) AS refunded
+        FROM " . APP_SCHEMA . ".{$cfg['table']} r
+        LEFT JOIN " . APP_SCHEMA . ".{$cfg['status_table']} st ON st.id = r.status_id
+        WHERE r.{$cfg['parent_fk']} = ? AND r.company_id = ? AND r.refund_method = 'cash_refund'
+          AND r.id <> ? AND r.deleted_at IS NULL AND st.status_code = ?",
+        [$parent_id, $company_id, $return_id, documentStatusCode('Approved')]);
+    $capacity = bcsub($paid, bcadd((string)$refunded['refunded'], '0', MONEY_SCALE), MONEY_SCALE);
+    if (bccomp($amount, $capacity, MONEY_SCALE) > 0) {
+        throw new BusinessRuleException("Pengembalian kas ($amount) melebihi pembayaran yang sudah diterima dan belum dikembalikan ($capacity). Pilih credit_note untuk sisa tagihan", 409);
+    }
+}
+
+/** Mengurangi baseline due sebesar retur (credit_note). Wajib dipanggil setelah invoiceOutstanding() di transaksi yang sama. */
+function reduceInvoiceDue($conn, string $company_id, string $party_column, string $party_id, string $invoice_number, string $amount, string $username): void {
+    assertFinancePartyColumn($party_column);
     $now = date('Y-m-d H:i:s');
     dbExec($conn, "UPDATE " . APP_SCHEMA . ".finance_payment
         SET due_amount = due_amount - ?, updated_by = ?, updated_at = ?
-        WHERE company_id = ? AND invoice_number = ? AND payment_date IS NULL AND deleted_at IS NULL",
-        [$amount, $username, $now, $company_id, $invoice_number]);
+        WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NULL AND deleted_at IS NULL",
+        [$amount, $username, $now, $company_id, $invoice_number, $party_id]);
 }
 
 /**
@@ -457,8 +516,10 @@ function approveReturnInTransaction($conn, string $kind, string $return_id, stri
         }
         // Model persediaan: barang kembali masuk Persediaan dan HPP dibalik sebesar harga asalnya.
         if ($inventory) {
+            // BE-15: jurnal HPP memakai source_module sendiri. Jurnal nilai retur memakai 'sales_return',
+            // jadi keduanya tidak bentrok di uq_gj_source_active.
             postInventoryMovementJournal($conn, $company_id, $return_date, "HPP dibalik - Retur penjualan $number",
-                'sales_return', $return_id, roundMoneyHalfUp($return_cost, MONEY_SCALE), 'inventory', 'cogs', $username);
+                'sales_return_cogs', $return_id, roundMoneyHalfUp($return_cost, MONEY_SCALE), 'inventory', 'cogs', $username);
         }
     }
 
@@ -486,12 +547,18 @@ function approveReturnInTransaction($conn, string $kind, string $return_id, stri
     }
 
     // ── Tagihan ──
+    $party_column = $cfg['party'];
+    $party_id     = (string)$parent[$party_column];
     if ($ret['refund_method'] === 'credit_note') {
-        $outstanding = invoiceOutstanding($conn, $company_id, $parent['invoice_display_number']);
+        $outstanding = invoiceOutstanding($conn, $company_id, $party_column, $party_id, $parent['invoice_display_number']);
         if (bccomp($total, $outstanding, MONEY_SCALE) > 0) {
             return ['code' => 409, 'message' => "Nilai retur ($total) melebihi sisa tagihan ($outstanding). Pilih cash_refund"];
         }
-        reduceInvoiceDue($conn, $company_id, $parent['invoice_display_number'], $total, $username);
+        reduceInvoiceDue($conn, $company_id, $party_column, $party_id, $parent['invoice_display_number'], $total, $username);
+    } else {
+        // BE-31: pengembalian kas dibatasi pada pembayaran yang sudah diterima.
+        assertCashRefundWithinPaid($conn, $kind, $company_id, $parent_id, $return_id,
+            $party_column, $party_id, $parent['invoice_display_number'], $total);
     }
 
     $memo = "{$cfg['label']} $number - {$cfg['parent_label']} {$parent['invoice_display_number']}";

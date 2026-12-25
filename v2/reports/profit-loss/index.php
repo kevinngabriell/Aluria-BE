@@ -6,6 +6,7 @@ require_once __DIR__ . '/../../helpers/posted_ledger.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
+require_once __DIR__ . '/../../helpers/landed_cost.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
@@ -63,12 +64,9 @@ function fetchAccountBreakdown($conn, $company_id, $account_type, $date_from, $d
 }
 
 // Metode HPP perusahaan (sales_company_setting.landed_cost_method). Default 'manual' kalau belum diatur.
+// D1: dibaca lewat helper yang sama dengan transaksi lain (getLandedCostMethod).
 function fetchLandedCostMethod($conn, $company_id): string {
-    $result = mysqli_query($conn, "SELECT landed_cost_method FROM " . APP_SCHEMA . ".sales_company_setting
-        WHERE company_id = '$company_id' LIMIT 1");
-    $row    = $result ? mysqli_fetch_assoc($result) : null;
-    $method = (string)($row['landed_cost_method'] ?? 'manual');
-    return in_array($method, ['manual', 'average', 'fifo'], true) ? $method : 'manual';
+    return getLandedCostMethod($conn, (string)$company_id);
 }
 
 // Menyusun laporan per kelompok dan ringkasan laba kotor → laba bersih.

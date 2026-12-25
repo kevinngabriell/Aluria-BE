@@ -17,7 +17,9 @@ function beginIdempotentRequest($conn, string $user_id): void {
     }
 
     $table     = APP_SCHEMA . '.idempotency_key';
-    $body_hash = hash('sha256', file_get_contents('php://input') ?: '');
+    // The hash covers method and path too, so one key cannot replay a response across different endpoints (R2-BE-48).
+    $route     = ($_SERVER['REQUEST_METHOD'] ?? '') . ' ' . (parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/');
+    $body_hash = hash('sha256', $route . "\n" . (file_get_contents('php://input') ?: ''));
     $ttl       = IDEMPOTENCY_TTL_SECONDS;
 
     try {

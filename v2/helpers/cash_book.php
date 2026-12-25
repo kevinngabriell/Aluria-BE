@@ -31,7 +31,7 @@ function buildCashBookUnion($company_id) {
     return "
         SELECT ft.bank_account_id, ft.transaction_date, ft.created_at, ft.voucher_number AS reference_number,
                ft.cheque_number, ft.payee AS party_name, ft.memo,
-               ft.id AS source_id,
+               ft.id AS source_id, ft.id AS row_id,
                CASE WHEN fc.category_type = 'debit' THEN ROUND(ft.amount * " . VOUCHER_RATE_SQL . ", 2)
                     ELSE -ROUND(ft.amount * " . VOUCHER_RATE_SQL . ", 2) END AS signed_amount
         FROM " . APP_SCHEMA . ".finance_transaction ft
@@ -43,7 +43,7 @@ function buildCashBookUnion($company_id) {
         UNION ALL
 
         SELECT fp.bank_account_id, fp.payment_date AS transaction_date, fp.created_at, fp.invoice_number AS reference_number,
-               fp.cheque_number, COALESCE(s.supplier_name, c.customer_name) AS party_name, fp.memo, NULL AS source_id,
+               fp.cheque_number, COALESCE(s.supplier_name, c.customer_name) AS party_name, fp.memo, NULL AS source_id, fp.id AS row_id,
                CASE WHEN fp.customer_id IS NOT NULL THEN ROUND(fp.paid_amount * " . SQL_KURS_FINANCE_PAYMENT . ", 2) ELSE -ROUND(fp.paid_amount * " . SQL_KURS_FINANCE_PAYMENT . ", 2) END AS signed_amount
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id

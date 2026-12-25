@@ -96,6 +96,9 @@ function reviseSalesSppbWithItems($conn, $sales_sppb_id, $input, $username, $com
                 }
             }
 
+            // BE-68: qty SPPB yang direvisi tetap dibatasi qty SO (sama dengan create dan approve).
+            assertDocumentLinks($conn, $company_id, 'sales_sppb', $sales_sppb_id);
+
             insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'revised', $username, $notes);
             return ['code' => 200, 'message' => 'Sales SPPB revised successfully'];
         });

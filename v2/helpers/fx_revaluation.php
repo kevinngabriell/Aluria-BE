@@ -84,6 +84,18 @@ function computeBankRevaluation($conn, string $company_id, string $bank_account_
         return $base + ['status' => 'error', 'message' => 'Ada ' . (int)$unposted['n'] . ' voucher posted tanpa jurnal GL; jalankan scripts/backfill_voucher_journals.php dulu'];
     }
 
+    // BE-91: saldo valas hanya dihitung dari voucher dan pelunasan. Jurnal lain di akun yang sama (mis. jurnal
+    // manual saldo awal) masuk saldo GL dalam IDR tanpa jumlah valasnya. Kalau dibiarkan, selisihnya
+    // salah besar. Sumber yang valasnya terlacak: voucher, pelunasan, pembalikannya, dan revaluasi sebelumnya.
+    $untracked = dbOne($conn, "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".general_journal_detail gjd
+        JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
+        WHERE gjd.account_code_id = ? AND gjd.deleted_at IS NULL AND gj.company_id = ? AND gj.transaction_date <= ?
+          AND gj.source_module NOT IN ('finance_transaction', 'finance_transaction_void', 'finance_payment', 'finance_payment_void', 'fx_revaluation')",
+        [$bank['account_code_id'], $company_id, $period_end]);
+    if ((int)$untracked['n'] > 0) {
+        return $base + ['status' => 'error', 'message' => 'Ada ' . (int)$untracked['n'] . ' baris jurnal di akun rekening ini yang tidak punya jumlah valas (mis. jurnal manual). Revaluasi ditolak sampai saldo itu dipindah ke voucher atau diberi saldo valas'];
+    }
+
     $already = dbOne($conn, "SELECT id FROM " . APP_SCHEMA . ".fx_revaluation
         WHERE company_id = ? AND bank_account_id = ? AND period_end = ? LIMIT 1", [$company_id, $bank_account_id, $period_end]);
     if ($already) return $base + ['status' => 'skip', 'message' => 'Sudah direvaluasi untuk periode ini'];

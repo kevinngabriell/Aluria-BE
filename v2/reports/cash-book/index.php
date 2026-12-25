@@ -93,7 +93,7 @@ function getDetailCashBook($conn, $bank_account_id, $company_id, $params) {
         FROM ($union) cb
         LEFT JOIN (" . buildCashBookDescriptionSql($company_id) . ") d ON d.finance_transaction_id = cb.source_id
         WHERE $where
-        ORDER BY cb.transaction_date ASC, cb.created_at ASC LIMIT $limit OFFSET $offset");
+        ORDER BY cb.transaction_date ASC, cb.created_at ASC, cb.row_id ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM ($union) cb WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
@@ -104,7 +104,7 @@ function getDetailCashBook($conn, $bank_account_id, $company_id, $params) {
                 SELECT cb.signed_amount
                 FROM ($union) cb
                 WHERE $where
-                ORDER BY cb.transaction_date ASC, cb.created_at ASC LIMIT $offset
+                ORDER BY cb.transaction_date ASC, cb.created_at ASC, cb.row_id ASC LIMIT $offset
             ) t");
         $preceding_balance = bcadd(mysqli_fetch_assoc($preceding_result)['preceding_balance'], '0', 2);
     }
@@ -235,7 +235,7 @@ function exportCashBookDetail($conn, $bank_account_id, $company_id, $params) {
         FROM ($union) cb
         LEFT JOIN (" . buildCashBookDescriptionSql($company_id) . ") d ON d.finance_transaction_id = cb.source_id
         WHERE cb.bank_account_id = '$bank_account_id' AND cb.transaction_date BETWEEN '$date_from' AND '$date_to'
-        ORDER BY cb.transaction_date ASC, cb.created_at ASC");
+        ORDER BY cb.transaction_date ASC, cb.created_at ASC, cb.row_id ASC");
     $transactions = mysqli_fetch_all($result, MYSQLI_ASSOC);
 
     $spreadsheet = new Spreadsheet();

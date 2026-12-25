@@ -2,7 +2,15 @@
 
 require_once __DIR__ . '/audit_log.php';
 
-const SUBSCRIPTION_PAYMENT_EXPIRES_IN_HOURS = 24;
+// R2-BE-37 / D5: a bank transfer stays confirmable for 7 days. After that the payment becomes
+// 'expired', and staff may still confirm it with a written note (subscription/manual_reconcile.php).
+const SUBSCRIPTION_PAYMENT_EXPIRES_IN_DAYS = 7;
+
+// R2-BE-38 / D3: after the subscription ends (app_company.expired_at), the company keeps full access for
+// this many days (grace). Then it is read-only: GET works, writes return 403 SUB_READ_ONLY, except the
+// subscription and auth endpoints (paying must stay possible). See subscriptionAccessMode().
+const SUBSCRIPTION_GRACE_DAYS = 7;
+const SUBSCRIPTION_READ_ONLY_ERROR_CODE = 'SUB_READ_ONLY';
 
 // Clamps the day-of-month so Jan 31 + 1 month = Feb 28/29, not Mar 3.
 function addBillingCycle(string $date, string $billing_cycle): string {
@@ -137,6 +145,34 @@ function activateTrialSubscription($conn, string $company_id, array $package, in
         WHERE company_id = '$company_id' AND app_id = '" . APP_ID . "' AND account_status = 'waiting_payment'");
 
     return $subscription_id;
+}
+
+// R2-BE-38 / D3: access mode of a company from app_company.expired_at (trial end or paid period end).
+//   'full'      until the end date (inclusive), and also when expired_at is NULL (no end date set)
+//   'grace'     for SUBSCRIPTION_GRACE_DAYS after the end date: full access, UI should warn
+//   'read_only' after that: reads only (requireAuth blocks writes)
+// Returns the mode plus the dates, so login and the subscription screens can show them.
+function subscriptionAccessMode($conn, string $company_id, ?int $now = null): array {
+    $company_id = mysqli_real_escape_string($conn, $company_id);
+    $app_id     = mysqli_real_escape_string($conn, APP_ID);
+    $result     = mysqli_query($conn, "SELECT expired_at FROM " . CORE_SCHEMA . ".app_company
+        WHERE company_id = '$company_id' AND app_id = '$app_id' LIMIT 1");
+    $row        = $result ? mysqli_fetch_assoc($result) : null;
+    if ($row === null) {
+        throw new Exception('Company not found for subscription access check');
+    }
+    $now = $now ?? time();
+    if ($row['expired_at'] === null) {
+        return ['mode' => 'full', 'expired_at' => null, 'read_only_at' => null];
+    }
+    $end       = strtotime((string)$row['expired_at']);
+    $read_only = $end + SUBSCRIPTION_GRACE_DAYS * 86400;
+    $mode      = $now <= $end ? 'full' : ($now <= $read_only ? 'grace' : 'read_only');
+    return [
+        'mode'         => $mode,
+        'expired_at'   => (string)$row['expired_at'],
+        'read_only_at' => date('Y-m-d H:i:s', $read_only),
+    ];
 }
 
 // True when the company's latest subscription is an unpaid trial whose last day has passed.
@@ -353,7 +389,7 @@ function startSubscriptionPayment($conn, string $company_id, array $package, ?st
     }
 
     $now        = date('Y-m-d H:i:s');
-    $expires_at = date('Y-m-d H:i:s', time() + SUBSCRIPTION_PAYMENT_EXPIRES_IN_HOURS * 3600);
+    $expires_at = date('Y-m-d H:i:s', time() + SUBSCRIPTION_PAYMENT_EXPIRES_IN_DAYS * 86400);
     // random_bytes, not uniqid(): uniqid() collides across parallel PHP-FPM workers and is guessable.
     // The ALU-SUB- prefix is kept so existing order lookups and Movira-side reports still match it.
     $payment_id = 'spy_' . bin2hex(random_bytes(10));

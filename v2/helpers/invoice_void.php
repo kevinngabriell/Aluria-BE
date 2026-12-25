@@ -14,22 +14,54 @@
 
 require_once __DIR__ . '/general_journal.php';
 require_once __DIR__ . '/business_rule.php';
+require_once __DIR__ . '/document_common.php';
+require_once __DIR__ . '/finance_payment.php';
 
-function assertNoPaymentsForInvoice($conn, string $company_id, string $invoice_number, string $label): void {
+/**
+ * BE-12: pembayaran dan baseline dicocokkan per pihak (customer_id / supplier_id) + nomor faktur.
+ * Dua pihak dengan nomor faktur yang sama tidak boleh saling memengaruhi.
+ */
+function assertNoPaymentsForInvoice($conn, string $company_id, string $party_column, string $party_id, string $invoice_number, string $label): void {
+    assertFinancePartyColumn($party_column);
     $row = dbOne($conn, "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".finance_payment
-        WHERE company_id = ? AND invoice_number = ? AND payment_date IS NOT NULL AND deleted_at IS NULL",
-        [$company_id, $invoice_number]);
+        WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NOT NULL AND deleted_at IS NULL",
+        [$company_id, $invoice_number, $party_id]);
     if ((int)($row['n'] ?? 0) > 0) {
         throw new BusinessRuleException("$label $invoice_number sudah punya pembayaran. Batalkan pembayarannya dulu", 409);
     }
 }
 
-function removeBaselinePayment($conn, string $company_id, string $invoice_number, string $username): void {
+function removeBaselinePayment($conn, string $company_id, string $party_column, string $party_id, string $invoice_number, string $username): void {
+    assertFinancePartyColumn($party_column);
     $now = date('Y-m-d H:i:s');
     dbExec($conn, "UPDATE " . APP_SCHEMA . ".finance_payment
         SET deleted_at = ?, updated_by = ?, updated_at = ?
-        WHERE company_id = ? AND invoice_number = ? AND payment_date IS NULL AND deleted_at IS NULL",
-        [$now, $username, $now, $company_id, $invoice_number]);
+        WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NULL AND deleted_at IS NULL",
+        [$now, $username, $now, $company_id, $invoice_number, $party_id]);
+}
+
+/**
+ * BE-13: faktur yang masih punya retur berstatus Draft atau Approved tidak boleh di-void, karena
+ * nilai retur sudah mengurangi tagihan dan jurnal faktur akan dibalik dua kali. Pesan menyebut nomor retur.
+ * $kind: 'sales' | 'purchase'. Retur terhubung ke faktur lewat sales_invoice_id / purchase_invoice_id.
+ */
+function assertNoOpenReturnsForInvoice($conn, string $kind, string $company_id, string $invoice_id): void {
+    $cfg = $kind === 'purchase'
+        ? ['table' => 'purchase_return', 'status_table' => 'purchase_status', 'fk' => 'purchase_invoice_id',
+           'number' => 'return_display_number', 'label' => 'Retur pembelian']
+        : ['table' => 'sales_return', 'status_table' => 'sales_status', 'fk' => 'sales_invoice_id',
+           'number' => 'return_display_number', 'label' => 'Retur penjualan'];
+    $codes = "'" . documentStatusCode('Draft') . "', '" . documentStatusCode('Approved') . "'";
+    $rows = dbAll($conn, "SELECT r.{$cfg['number']} AS number
+        FROM " . APP_SCHEMA . ".{$cfg['table']} r
+        LEFT JOIN " . APP_SCHEMA . ".{$cfg['status_table']} st ON st.id = r.status_id
+        WHERE r.{$cfg['fk']} = ? AND r.company_id = ? AND r.deleted_at IS NULL
+          AND COALESCE(st.status_code, '') IN ($codes)
+        ORDER BY r.created_at ASC", [$invoice_id, $company_id]);
+    if (!empty($rows)) {
+        $numbers = implode(', ', array_map(fn($r) => (string)$r['number'], $rows));
+        throw new BusinessRuleException("Faktur masih punya {$cfg['label']} aktif ($numbers). Batalkan atau tolak retur itu dulu sebelum faktur di-void", 409);
+    }
 }
 
 /**

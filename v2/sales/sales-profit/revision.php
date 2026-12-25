@@ -104,6 +104,9 @@ function reviseSalesProfitWithItems($conn, $sales_profit_id, $input, $username, 
                 }
             }
 
+            // BE-68: revisi Profit dibatasi qty SO dan pihak yang sama (sama dengan create).
+            assertDocumentLinks($conn, $company_id, 'sales_profit', $sales_profit_id);
+
             insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'revised', $username, $notes);
             return ['code' => 200, 'message' => 'Sales profit revised successfully'];
         });

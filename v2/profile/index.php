@@ -49,16 +49,17 @@ function updateMyProfile($conn, $app_user_id, $input, $username, $company_id) {
 
     if (isset($input['first_name'])) {
         $val = trim((string)$input['first_name']);
-        if (!preg_match('/^[a-zA-Z\s\-]{2,100}$/', $val)) {
-            jsonResponse(400, 'first_name must be 2-100 characters and contain letters, spaces, or hyphens only');
+        if (!validatePersonName($val)) {
+            jsonResponse(400, 'first_name must be 1-100 characters of letters, spaces, dots, apostrophes, commas, or hyphens');
             return;
         }
         $app_user_updates['first_name'] = $val;
     }
     if (isset($input['last_name'])) {
+        // Last name is optional (D14). An empty value clears it.
         $val = trim((string)$input['last_name']);
-        if (!preg_match('/^[a-zA-Z\s\-]{2,100}$/', $val)) {
-            jsonResponse(400, 'last_name must be 2-100 characters and contain letters, spaces, or hyphens only');
+        if (!validateOptionalPersonName($val)) {
+            jsonResponse(400, 'last_name must be 1-100 characters of letters, spaces, dots, apostrophes, commas, or hyphens');
             return;
         }
         $app_user_updates['last_name'] = $val;
@@ -160,12 +161,16 @@ function updateMyProfile($conn, $app_user_id, $input, $username, $company_id) {
             jsonResponse(400, 'phone_otp_code is required to change phone_number (request it via POST /profile/phone-otp)');
             return;
         }
-        $phone_otp_id = verifyOtp($conn, $phone_change['normalized'], 'change_phone', $phone_otp_code);
-        if ($phone_otp_id === null) {
+        // Bound to the new number (channel_target) and counted atomically (R2-BE-49).
+        $phone_otp = verifyAndConsumeOtp($conn, $phone_change['normalized'], 'change_phone', $phone_otp_code, $phone_change['normalized']);
+        if ($phone_otp->status !== OtpResult::OK) {
             writeAuthLog($conn, 'profile_phone_change_failed', $app_user_id, $email);
-            jsonResponse(400, 'Invalid or expired verification code.');
+            jsonResponse(400, $phone_otp->status === OtpResult::RATE_LIMITED
+                ? 'Too many attempts. Request a new code.'
+                : 'Invalid or expired verification code.');
             return;
         }
+        $phone_otp_id = $phone_otp->otp_id;
     }
 
     $now = date('Y-m-d H:i:s');
@@ -278,7 +283,8 @@ function requestPhoneChangeOtp($conn, $app_user_id, $input, $company_id) {
     }
 
     $normalized = normalizeIndonesianPhone($raw_phone);
-    $otp_code   = issueOtp($conn, $normalized, 'change_phone', getUserIP());
+    // channel_target = the new number, so the code only works for that number (checked at phone change).
+    $otp_code   = issueOtpRecord($conn, $normalized, 'change_phone', getUserIP(), $normalized)['code'];
 
     // Dev default OTP (see helpers/otp.php): nothing to deliver.
     if (devDefaultOtp() === null) {

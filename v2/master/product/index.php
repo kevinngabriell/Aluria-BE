@@ -4,7 +4,9 @@ require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/master_import.php'; // BE-GAP-03
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/audit_log.php'; // R2-BE-106: product changes are audited
 require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
+require_once __DIR__ . '/../../helpers/master_usage.php'; // R2-BE-104: guard pemakaian
 
 function getAllProducts($conn, $company_id, $params) {
     $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
@@ -47,8 +49,31 @@ function getAllProducts($conn, $company_id, $params) {
     ]);
 }
 
+// R2-BE-113: satuan dasar produk (unit_of_measure, master global). NULL bila tidak diisi.
+// Mengembalikan SQL literal yang sudah di-escape, atau 'NULL'. Id yang tidak ada ditolak 400.
+function productBaseUomSql($conn, $value): string {
+    if ($value === null || trim((string)$value) === '') {
+        return 'NULL';
+    }
+    $id  = trim((string)$value);
+    $row = dbOne($conn, "SELECT id FROM " . APP_SCHEMA . ".unit_of_measure WHERE id = ? AND deleted_at IS NULL LIMIT 1", [$id]);
+    if (!$row) {
+        jsonResponse(400, 'base_uom_id not found');
+    }
+    return "'" . mysqli_real_escape_string($conn, $id) . "'";
+}
+
+// R2-BE-113: harga acuan produk (kolom reference_price, 2 desimal). NULL bila tidak diisi.
+function productReferencePriceSql($value): string {
+    if ($value === null || $value === '') {
+        return 'NULL';
+    }
+    return bcadd(masterDecimal($value, 'reference_price'), '0', 2);
+}
+
 function createProduct($conn, $input, $username, $company_id) {
     $input    = requireMasterInputObject($input);
+    masterTextLimits($conn, 'product', $input); // R2-BE-105
     $required = ['product_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -68,6 +93,11 @@ function createProduct($conn, $input, $username, $company_id) {
     $hs_code_sql = isset($input['hs_code']) && trim($input['hs_code']) !== ''
         ? "'" . mysqli_real_escape_string($conn, trim($input['hs_code'])) . "'"
         : 'NULL';
+    $category_sql        = isset($input['product_category']) && trim((string)$input['product_category']) !== ''
+        ? "'" . mysqli_real_escape_string($conn, trim((string)$input['product_category'])) . "'"
+        : 'NULL';
+    $base_uom_sql        = productBaseUomSql($conn, $input['base_uom_id'] ?? null);
+    $reference_price_sql = productReferencePriceSql($input['reference_price'] ?? null);
 
     $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE company_id = '$company_id' AND product_name = '$product_name' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($dup) > 0) {
@@ -86,10 +116,13 @@ function createProduct($conn, $input, $username, $company_id) {
     $product_id = generateUUID();
     $now        = date('Y-m-d H:i:s');
 
-    $sql = "INSERT INTO " . APP_SCHEMA . ".product (id, company_id, product_name, product_code, product_desc, hs_code, created_by, created_at)
-            VALUES ('$product_id', '$company_id', '$product_name', $product_code_sql, $product_desc_sql, $hs_code_sql, '$username', '$now')";
+    $sql = "INSERT INTO " . APP_SCHEMA . ".product (id, company_id, product_name, product_code, product_desc, hs_code, product_category, base_uom_id, reference_price, created_by, created_at)
+            VALUES ('$product_id', '$company_id', '$product_name', $product_code_sql, $product_desc_sql, $hs_code_sql, $category_sql, $base_uom_sql, $reference_price_sql, '$username', '$now')";
 
     mysqli_query($conn, $sql);
+    // Product changes are audited (R2-BE-106). Stock policy depends on products, so every change must be traceable.
+    insertAuditLog($conn, $company_id, 'product', $product_id, 'create', $username, null,
+        json_encode($input, JSON_UNESCAPED_UNICODE));
     jsonResponse(201, 'Product created successfully', ['product_id' => $product_id]);
 }
 
@@ -113,6 +146,7 @@ function getDetailProduct($conn, $product_id, $company_id) {
 
 function updateProduct($conn, $product_id, $input, $username, $company_id) {
     $input      = requireMasterInputObject($input);
+    masterTextLimits($conn, 'product', $input); // R2-BE-105
     $product_id = mysqli_real_escape_string($conn, $product_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
@@ -162,6 +196,20 @@ function updateProduct($conn, $product_id, $input, $username, $company_id) {
         $updates[] = "hs_code = $val";
     }
 
+    // R2-BE-113: kategori, satuan dasar, dan harga acuan.
+    if (array_key_exists('product_category', $input)) {
+        $val = isset($input['product_category']) && trim((string)$input['product_category']) !== ''
+            ? "'" . mysqli_real_escape_string($conn, trim((string)$input['product_category'])) . "'"
+            : 'NULL';
+        $updates[] = "product_category = $val";
+    }
+    if (array_key_exists('base_uom_id', $input)) {
+        $updates[] = 'base_uom_id = ' . productBaseUomSql($conn, $input['base_uom_id']);
+    }
+    if (array_key_exists('reference_price', $input)) {
+        $updates[] = 'reference_price = ' . productReferencePriceSql($input['reference_price']);
+    }
+
     if (empty($updates)) {
         jsonResponse(400, 'No fields provided for update');
         return;
@@ -172,10 +220,13 @@ function updateProduct($conn, $product_id, $input, $username, $company_id) {
     $updates[] = "updated_at = '$now'";
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".product SET " . implode(', ', $updates) . " WHERE id = '$product_id' AND company_id = '$company_id'");
+    // New values only: the old values are not read back in this change (R2-BE-106 remains partial).
+    insertAuditLog($conn, $company_id, 'product', $product_id, 'update', $username, null, json_encode($input, JSON_UNESCAPED_UNICODE));
     jsonResponse(200, 'Product updated successfully');
 }
 
 function deleteProduct($conn, $product_id, $username, $company_id) {
+    $raw_product_id = (string)$product_id; // R2-BE-104: rujukan dicek dengan nilai mentah
     $product_id = mysqli_real_escape_string($conn, $product_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
@@ -184,9 +235,13 @@ function deleteProduct($conn, $product_id, $username, $company_id) {
         return;
     }
 
+    // R2-BE-104: produk yang sudah punya dokumen atau saldo stok tidak boleh dihapus.
+    assertMasterNotInUse($conn, 'product', 'product_id', $raw_product_id, 'Produk');
+
     $now = date('Y-m-d H:i:s');
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".product SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$product_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'product', $product_id, 'delete', $username);
     jsonResponse(200, 'Product deleted successfully');
 }
 

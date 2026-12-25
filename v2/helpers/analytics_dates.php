@@ -29,8 +29,9 @@ function resolveAnalyticsRange($params, $default_from, $default_to) {
 }
 
 // monthly series → trailing 12 months ending this month, unless from/to override
+// BE-20: dihitung dari tanggal 1. strtotime('-11 months') dari 31 Maret menghasilkan 1 Mei, bukan 1 April.
 function resolveAnalyticsMonthlyRange($params) {
-    return resolveAnalyticsRange($params, date('Y-m-01', strtotime('-11 months')), date('Y-m-d'));
+    return resolveAnalyticsRange($params, date('Y-m-01', strtotime(date('Y-m-01') . ' -11 months')), date('Y-m-d'));
 }
 
 // *_ytd summary fields → calendar year to date, unless from/to override

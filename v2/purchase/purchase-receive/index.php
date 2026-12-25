@@ -474,11 +474,15 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
             // BE-TRX-16: cek ulang saat approve (PO masih Approved, qty masih dalam sisa PO).
             assertDocumentLinks($conn, $company_id, 'purchase_receive', $purchase_receive_id);
 
-            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT pr.created_by, pr.location_id, pr.qc_hold, pr.receiving_date, po.po_display_number
+            $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT pr.created_by, pr.purchase_order_id, pr.location_id, pr.qc_hold, pr.receiving_date, po.po_display_number
                 FROM " . APP_SCHEMA . ".purchase_receive pr
                 LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pr.purchase_order_id AND po.company_id = pr.company_id
                 WHERE pr.id = '{$ctx['id_sql']}' AND pr.company_id = '{$ctx['cid_sql']}' LIMIT 1"));
             $ctx['doc'] = $ctx['doc'] ?: [];
+            // R2-BE-74: penerimaan tanpa lokasi gudang tidak bisa disetujui, karena lot-nya tidak bisa dikeluarkan.
+            if (empty($ctx['doc']['location_id'])) {
+                throw new BusinessRuleException('Penerimaan belum punya lokasi gudang. Isi lokasi sebelum disetujui', 409);
+            }
             return null;
         },
         'post'         => function (array $ctx) use ($conn, $purchase_receive_id, $company_id, $username, $notes) {
@@ -492,7 +496,14 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
             // company can turn this off and post the stock_in itself afterward
             // through the manual Stock In page instead.
             // Semua langkah ini berjalan di dalam transaksi withDocumentLock().
-            if (getWarehouseCompanySetting($conn, $company_id)['auto_stock_in_enabled']) {
+            $costing       = isInventoryCostingEnabled($conn, $company_id);
+            $auto_stock_in = getWarehouseCompanySetting($conn, $company_id)['auto_stock_in_enabled'];
+            // R2-BE-59: di metode average/fifo, persediaan dijurnal hanya kalau stoknya benar-benar masuk.
+            if ($costing && !$auto_stock_in) {
+                throw new BusinessRuleException('Metode persediaan (average/fifo) butuh stok masuk otomatis di pengaturan gudang, karena nilai persediaan dijurnal dari penerimaan ini', 409);
+            }
+            $receipt_value = bcadd('0', '0', 6);
+            if ($auto_stock_in) {
                 if (!assertWarehouseSyncNotAlreadyApplied($conn, $company_id, 'purchase_receive', $purchase_receive_id)) {
                     throw new BusinessRuleException('Warehouse stock for this receive was already posted', 409); // BE-TRX-28: konflik state = 409
                 }
@@ -520,18 +531,26 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
                         continue;
                     }
 
+                    // R2-BE-58 / D7: harga lot dan nilai persediaan memakai harga PO. Selisih dengan harga kiriman
+                    // klien diakui di faktur pembelian, bukan di sini.
+                    $po_unit_price = purchaseOrderUnitPriceByName($conn, (string)$doc['purchase_order_id'], (string)$item['product_name']);
+                    if ($po_unit_price === null) {
+                        throw new BusinessRuleException("Produk {$item['product_name']} tidak ada di PO; penerimaan tidak bisa disetujui", 409);
+                    }
+
                     $lots = $lots_by_item[(string)$item['id']] ?? [];
                     foreach ($lots as $lot) {
-                        $qc_status        = !empty($lot['qc_hold']) ? 'hold' : 'passed';
+                        // R2-BE-63: penahanan QC di header berlaku untuk semua lot, bukan hanya penanda per lot.
+                        $qc_status        = (!empty($lot['qc_hold']) || !empty($doc['qc_hold'])) ? 'hold' : 'passed';
                         $warehouse_lot_id = createWarehouseLotRecord(
                             $conn, $company_id, $username, $product_id, $doc['location_id'],
                             $doc['receiving_date'], $qc_status, 'purchase_receive', $purchase_receive_id,
                             $lot['lot_number']
                         );
-                        // BE-TRX-21 (landed cost): harga lot = unit_price item PR (mata uang PO).
-                        setWarehouseLotUnitCost($conn, $warehouse_lot_id, $company_id, $item['unit_price']);
+                        setWarehouseLotUnitCost($conn, $warehouse_lot_id, $company_id, $po_unit_price);
                         if ((float)$lot['quantity'] > 0) {
                             $stock_in_items[] = ['warehouse_lot_id' => $warehouse_lot_id, 'product_id' => $product_id, 'quantity' => $lot['quantity']];
+                            $receipt_value    = bcadd($receipt_value, bcmul((string)$lot['quantity'], $po_unit_price, 6), 6);
                         }
                     }
                 }
@@ -553,9 +572,12 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
             }
 
             // Model persediaan: barang yang diterima masuk Persediaan sekarang, lawannya GRNI sampai faktur datang.
-            if (isInventoryCostingEnabled($conn, $company_id)) {
+            if ($costing) {
+                if (!empty($unmatched)) {
+                    throw new BusinessRuleException('Produk tanpa master tidak bisa masuk persediaan (metode average/fifo): ' . implode(', ', $unmatched), 409);
+                }
                 postGoodsReceiptJournal($conn, $company_id, $purchase_receive_id, $doc['receiving_date'],
-                    (string)($doc['po_display_number'] ?? '-'), $username);
+                    (string)($doc['po_display_number'] ?? '-'), $receipt_value, $username);
             }
 
             insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'approved', $username, $notes);

@@ -23,6 +23,8 @@ function sendEmail(string $to, string $subject, string $body, string $altBody = 
         $mail->SMTPSecure = PHPMailer::ENCRYPTION_SMTPS; // SSL, port 465
         $mail->Port       = SMTP_PORT;
         $mail->CharSet    = 'UTF-8';
+        // A slow SMTP server must not hold a PHP-FPM worker for minutes (PHPMailer default is 300 s, R2-BE-43).
+        $mail->Timeout    = 10;
 
         $mail->setFrom(SMTP_FROM_EMAIL, SMTP_FROM_NAME);
         $mail->addAddress($to);

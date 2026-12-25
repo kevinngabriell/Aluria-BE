@@ -243,14 +243,14 @@ function createPurchaseInvoice($conn, $input, $username, $company_id) {
     }
 
     $tax_invoice_number_sql = isset($input['tax_invoice_number']) && trim($input['tax_invoice_number']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['tax_invoice_number']) . "'" : 'NULL';
-    $kurs_sql               = isset($input['kurs']) && $input['kurs'] !== '' ? sqlPositiveDecimal($input['kurs'], 'kurs') : 'NULL';
-    $term_id_sql            = isset($input['term_id']) && trim($input['term_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['term_id']) . "'" : 'NULL';
+    $term_id_sql            =isset($input['term_id']) && trim($input['term_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['term_id']) . "'" : 'NULL';
 
     // BE-TRX-14: invoice valas wajib punya kurs, supaya jurnal IDR dan saldo hutang bisa dihitung.
     $po_currency = dbOne($conn, "SELECT cur.currency_name AS currency_code FROM " . APP_SCHEMA . ".purchase_order po
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
             WHERE po.id = ? AND po.company_id = ? LIMIT 1", [$input['purchase_order_id'], $company_id]);
     $po_currency_code = $po_currency && $po_currency['currency_code'] !== null ? strtoupper((string)$po_currency['currency_code']) : null;
+    $kurs_sql         = fxKursSqlForCurrency($po_currency_code, $input['kurs'] ?? null); // BE-28: IDR selalu 1
     if (isForeignCurrencyCode($po_currency_code) && $kurs_sql === 'NULL') {
         jsonResponse(400, "kurs is required for a purchase invoice in $po_currency_code");
         return;
@@ -396,7 +396,8 @@ function updatePurchaseInvoice($conn, $purchase_invoice_id, $input, $username, $
     }
 
     if (isset($input['kurs']) && $input['kurs'] !== '') {
-        $updates[] = "kurs = " . sqlPositiveDecimal($input['kurs'], 'kurs');
+        // BE-28: kurs dipaksa 1 untuk IDR lewat satu helper (fxKursSqlForCurrency).
+        $updates[] = "kurs = " . fxKursSqlForCurrency(getPurchaseInvoiceCurrencyCode($conn, $company_id, $purchase_invoice_id), $input['kurs']);
     }
 
     if (empty($updates)) {
@@ -582,13 +583,14 @@ function voidPurchaseInvoice($conn, $purchase_invoice_id, $input, $username, $co
                 return ['code' => 500, 'message' => 'Purchase status "Voided" is not configured'];
             }
 
-            $pi = dbOne($conn, "SELECT invoice_display_number FROM " . APP_SCHEMA . ".purchase_invoice
+            $pi = dbOne($conn, "SELECT invoice_display_number, supplier_id FROM " . APP_SCHEMA . ".purchase_invoice
                 WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$purchase_invoice_id, $company_id]);
             if (!$pi) {
                 return ['code' => 404, 'message' => 'Purchase invoice not found'];
             }
 
-            assertNoPaymentsForInvoice($conn, $company_id, $pi['invoice_display_number'], 'Faktur pembelian');
+            assertNoOpenReturnsForInvoice($conn, 'purchase', $company_id, $purchase_invoice_id);
+            assertNoPaymentsForInvoice($conn, $company_id, 'supplier_id', $pi['supplier_id'], $pi['invoice_display_number'], 'Faktur pembelian');
 
             $now = date('Y-m-d H:i:s');
             dbExec($conn, "UPDATE " . APP_SCHEMA . ".purchase_invoice
@@ -596,7 +598,7 @@ function voidPurchaseInvoice($conn, $purchase_invoice_id, $input, $username, $co
                 WHERE id = ? AND company_id = ?",
                 [$status_id, $now, $username, $reason, $username, $now, $purchase_invoice_id, $company_id]);
 
-            removeBaselinePayment($conn, $company_id, $pi['invoice_display_number'], $username);
+            removeBaselinePayment($conn, $company_id, 'supplier_id', $pi['supplier_id'], $pi['invoice_display_number'], $username);
             reverseJournalForDocument($conn, $company_id, 'purchase_invoice', $purchase_invoice_id, $username);
 
             return [

@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/audit_log.php';
 
 function getAllSalaryTransactions($conn, $company_id, $params) {
     $paging = resolveListPaging($params);
@@ -89,6 +90,9 @@ function createSalaryTransaction($conn, $input, $username, $company_id) {
             VALUES ('$salary_transaction_id', '$company_id', '$app_user_id', '$salary_category_id', $salary_amount, '$username', '$now')";
 
     mysqli_query($conn, $sql);
+    // Salary changes are audited (R2-BE-106): who, which employee, which amount.
+    insertAuditLog($conn, $company_id, 'salary_transaction', $salary_transaction_id, 'create', $username, null,
+        json_encode(['app_user_id' => $app_user_id, 'salary_category_id' => $salary_category_id, 'salary_amount' => $salary_amount], JSON_UNESCAPED_UNICODE));
     jsonResponse(201, 'Salary transaction created successfully', ['salary_transaction_id' => $salary_transaction_id]);
 }
 
@@ -147,6 +151,9 @@ function updateSalaryTransaction($conn, $salary_transaction_id, $input, $usernam
     $updates[] = "updated_at = '$now'";
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".salary_transaction SET " . implode(', ', $updates) . " WHERE id = '$salary_transaction_id' AND company_id = '$company_id'");
+    // New values are recorded here. The old values are not read back in this change (R2-BE-106 remains partial).
+    insertAuditLog($conn, $company_id, 'salary_transaction', $salary_transaction_id, 'update', $username, null,
+        json_encode($input, JSON_UNESCAPED_UNICODE));
     jsonResponse(200, 'Salary transaction updated successfully');
 }
 
@@ -162,6 +169,7 @@ function deleteSalaryTransaction($conn, $salary_transaction_id, $username, $comp
     $now = date('Y-m-d H:i:s');
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".salary_transaction SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$salary_transaction_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'salary_transaction', $salary_transaction_id, 'delete', $username);
     jsonResponse(200, 'Salary transaction deleted successfully');
 }
 

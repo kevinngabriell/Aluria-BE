@@ -94,7 +94,7 @@ CREATE TABLE movira_core_test.app_role_permission (
 CREATE TABLE movira_core_test.otp_codes (
     otp_id        VARCHAR(64)  NOT NULL PRIMARY KEY,
     identifier    VARCHAR(128) NOT NULL,
-    channel_target VARCHAR(20) NULL,           -- migration v62: normalized phone for register OTPs
+    channel_target VARCHAR(100) NULL,          -- normalized phone or email bound at issue (2026-12-25 migration)
     otp_hash      VARCHAR(128) NOT NULL,
     purpose       VARCHAR(64)  NOT NULL,
     expire_at     DATETIME     NOT NULL,
@@ -159,6 +159,7 @@ CREATE TABLE aluria_test.finance_transaction (
     approved_by_owner_at    DATETIME    NULL,
     approved_by_treasury_id VARCHAR(64) NULL,
     approved_by_treasury_at DATETIME    NULL,
+    created_by              VARCHAR(64) NULL,
     updated_by              VARCHAR(64) NULL,
     updated_at              DATETIME    NULL,
     deleted_at              DATETIME    NULL

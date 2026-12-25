@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/audit_log.php';
 
 function getAllReorderPoints($conn, $company_id, $params) {
     $paging = resolveListPaging($params);
@@ -65,8 +66,13 @@ function createReorderPoint($conn, $input, $username, $company_id) {
     $product_id  = mysqli_real_escape_string($conn, $input['product_id']);
     $location_id = mysqli_real_escape_string($conn, $input['location_id']);
     $min_stock   = sqlDecimal($input['min_stock'], 'min_stock');
+    // R2-BE-102: batas minimum tidak boleh negatif.
+    if (bccomp($min_stock, '0', 3) < 0) {
+        jsonResponse(400, 'min_stock tidak boleh negatif');
+        return;
+    }
 
-    $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+    $product_check =mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($product_check) === 0) {
         jsonResponse(404, 'Product not found');
         return;
@@ -92,6 +98,7 @@ function createReorderPoint($conn, $input, $username, $company_id) {
             VALUES ('$reorder_point_id', '$company_id', '$product_id', '$location_id', $min_stock, '$username', '$now')";
 
     mysqli_query($conn, $sql);
+    insertAuditLog($conn, $company_id, 'reorder_point', $reorder_point_id, 'created', $username, null, json_encode(['min_stock' => $min_stock]));
     jsonResponse(201, 'Reorder point created successfully', ['reorder_point_id' => $reorder_point_id]);
 }
 
@@ -126,6 +133,10 @@ function updateReorderPoint($conn, $reorder_point_id, $input, $username, $compan
 
     if (isset($input['min_stock']) && $input['min_stock'] !== '') {
         $val = sqlDecimal($input['min_stock'], 'min_stock');
+        if (bccomp($val, '0', 3) < 0) {
+            jsonResponse(400, 'min_stock tidak boleh negatif');
+            return;
+        }
         $updates[] = "min_stock = $val";
     }
 
@@ -139,6 +150,7 @@ function updateReorderPoint($conn, $reorder_point_id, $input, $username, $compan
     $updates[] = "updated_at = '$now'";
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".reorder_point SET " . implode(', ', $updates) . " WHERE id = '$reorder_point_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'reorder_point', $reorder_point_id, 'updated', $username, null, json_encode(['min_stock' => $input['min_stock'] ?? null]));
     jsonResponse(200, 'Reorder point updated successfully');
 }
 
@@ -164,6 +176,7 @@ $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
 $username   = currentActorId($authUser);
 requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'reorder_point', $method);
+requireModuleView($conn, $authUser['app_role_id'] ?? null, 'reorder_point', $method); // R2-BE-24
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');

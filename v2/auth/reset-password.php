@@ -2,7 +2,9 @@
 require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../helpers/auth_response.php';
 require_once __DIR__ . '/../helpers/rate_limit.php';
+require_once __DIR__ . '/../helpers/otp.php';
 require_once __DIR__ . '/../helpers/otp_guard.php';
+require_once __DIR__ . '/../helpers/login_session.php';
 require_once __DIR__ . '/../helpers/password_policy.php';
 require_once __DIR__ . '/../helpers/auth_log.php';
 require_once __DIR__ . '/../helpers/whatsapp.php';
@@ -40,9 +42,16 @@ function resetPassword($conn, $input): void {
         return;
     }
 
+    // Channel the code was sent on (D16). Must match the request made in auth/forgot-password.php.
+    $channel = strtolower(trim((string)($input['channel'] ?? 'whatsapp')));
+    if (!in_array($channel, ['whatsapp', 'email'], true)) {
+        authResponse(400, 'The channel field must be whatsapp or email.');
+        return;
+    }
+
     // 3. Look up user
     $stmt = $conn->prepare(
-        "SELECT user_id, first_name, last_name, phone_number
+        "SELECT user_id, first_name, last_name, phone_number, email_verified_at
          FROM " . CORE_SCHEMA . ".app_user
          WHERE email = ? AND app_id = '" . APP_ID . "'
          LIMIT 1"
@@ -52,14 +61,25 @@ function resetPassword($conn, $input): void {
     $user_row = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    if (!$user_row) {
+    // The code is accepted only for the destination it was sent to (R2-BE-22): the phone on file now,
+    // or the verified email. A phone changed after the request makes the old code invalid.
+    $destination = null;
+    if ($user_row) {
+        if ($channel === 'email' && !empty($user_row['email_verified_at'])) {
+            $destination = $email;
+        } elseif ($channel === 'whatsapp' && !empty($user_row['phone_number'])) {
+            $destination = normalizeIndonesianPhone((string)$user_row['phone_number']);
+        }
+    }
+
+    if (!$user_row || $destination === null) {
         writeAuthLog($conn, 'reset_password_failed', null, $email);
         authResponse(400, 'Invalid or expired OTP code.', 'PWD_002');
         return;
     }
 
-    // Shared OTP check (helpers/otp.php, BE-CORE-28).
-    $otp = verifyAndConsumeOtp($conn, $email, 'forgot_password', $otp_code);
+    // Shared OTP check (helpers/otp.php, BE-CORE-28), bound to this app and destination (R2-BE-22).
+    $otp = verifyAndConsumeOtp($conn, $email, 'forgot_password', $otp_code, otpChannelBinding($destination));
     if ($otp->status === OtpResult::INVALID) {
         writeAuthLog($conn, 'reset_password_failed', $user_row['user_id'], $email);
         authResponse(400, 'Invalid or expired OTP code.', 'PWD_002');
@@ -120,6 +140,9 @@ function resetPassword($conn, $input): void {
         authResponse(500, 'An unexpected error occurred. Please try again.');
         return;
     }
+
+    // The owner proved control of the account: drop the failed-sign-in counts from every IP (R2-BE-42).
+    clearLoginLockout($conn, $email);
 
     // 8. Audit log
     writeAuthLog($conn, 'reset_password_success', $user_row['user_id'], $email);

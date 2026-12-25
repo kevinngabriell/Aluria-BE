@@ -71,18 +71,24 @@ function createPurchaseOrderItem($conn, $purchase_order_id, $input, $username, $
     $line_amounts = purchaseLineAmounts($conn, purchaseOrderPpnTypeIdForDoc($conn, 'purchase_order', $purchase_order_id, $company_id), $quantity, $unit_price);
     $vat          = $line_amounts['vat'];
     $total        = $line_amounts['total'];
+    // BE-66: product_id divalidasi ke master produk company dan disimpan. Nama item mengikuti master.
+    $product      = documentItemProduct($conn, $company_id, $input['product_id'] ?? null);
+    $product_id_sql = $product['product_id'] !== null ? "'" . mysqli_real_escape_string($conn, $product['product_id']) . "'" : 'NULL';
+    if ($product['product_name'] !== null) {
+        $product_name = mysqli_real_escape_string($conn, $product['product_name']);
+    }
 
     $item_id = generateUUID();
     $now     = date('Y-m-d H:i:s');
 
     // Item hanya boleh ditambah saat PO masih Draft (dikunci lewat dokumen induk).
     withDocumentLock($conn, APP_SCHEMA . '.purchase_order', APP_SCHEMA . '.purchase_status', $purchase_order_id, $company_id, ['Draft'], 'Purchase order', 'add items to',
-        function () use ($conn, $purchase_order_id, $product_name, $quantity, $packaging_size, $unit_price, $vat, $total, $item_id, $now, $username) {
+        function () use ($conn, $purchase_order_id, $product_id_sql, $product_name, $quantity, $packaging_size, $unit_price, $vat, $total, $item_id, $now, $username) {
             $po_sql   = mysqli_real_escape_string($conn, $purchase_order_id);
             $user_sql = mysqli_real_escape_string($conn, $username);
             $sql = "INSERT INTO " . APP_SCHEMA . ".purchase_order_item
-                    (id, purchase_order_id, product_name, quantity, packaging_size, unit_price, vat, total, created_by, created_at)
-                    VALUES ('$item_id', '$po_sql', '$product_name', $quantity, $packaging_size, $unit_price, $vat, $total, '$user_sql', '$now')";
+                    (id, purchase_order_id, product_name, product_id, quantity, packaging_size, unit_price, vat, total, created_by, created_at)
+                    VALUES ('$item_id', '$po_sql', '$product_name', $product_id_sql, $quantity, $packaging_size, $unit_price, $vat, $total, '$user_sql', '$now')";
             if (!mysqli_query($conn, $sql)) {
                 throw new Exception(mysqli_error($conn));
             }
@@ -119,12 +125,24 @@ function updatePurchaseOrderItem($conn, $purchase_order_id, $purchase_order_item
         $updates[] = "product_name = '$val'";
     }
 
+    // BE-66: product_id diganti lewat master produk company ini; nama item ikut master.
+    if (array_key_exists('product_id', $input)) {
+        $product = documentItemProduct($conn, $company_id, $input['product_id']);
+        $updates[] = $product['product_id'] !== null
+            ? "product_id = '" . mysqli_real_escape_string($conn, $product['product_id']) . "', product_name = '" . mysqli_real_escape_string($conn, $product['product_name']) . "'"
+            : "product_id = NULL";
+    }
+
     // FE-PAGE-02: vat dan total tidak lagi diterima dari client; dihitung ulang setelah UPDATE.
-    $numeric_fields = ['quantity', 'packaging_size', 'unit_price'];
-    foreach ($numeric_fields as $field) {
-        if (isset($input[$field]) && $input[$field] !== '') {
-            $updates[] = "$field = " . sqlDecimal($input[$field], $field);
-        }
+    // BE-65: qty > 0 dan harga tidak negatif, sama dengan POST.
+    if (isset($input['quantity']) && $input['quantity'] !== '') {
+        $updates[] = "quantity = " . sqlPositiveDecimal($input['quantity'], 'quantity');
+    }
+    if (isset($input['unit_price']) && $input['unit_price'] !== '') {
+        $updates[] = "unit_price = " . sqlDecimal($input['unit_price'], 'unit_price', false);
+    }
+    if (isset($input['packaging_size']) && $input['packaging_size'] !== '') {
+        $updates[] = "packaging_size = " . sqlDecimal($input['packaging_size'], 'packaging_size');
     }
 
     if (empty($updates)) {

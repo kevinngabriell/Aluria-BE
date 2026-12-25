@@ -9,6 +9,7 @@ require_once __DIR__ . '/../../helpers/dual_approval.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/approval_step_up.php';
 require_once __DIR__ . '/../../helpers/finance_transaction_journal.php';
+require_once __DIR__ . '/../../helpers/finance_void.php';
 
 function getAllFinanceTransactions($conn, $company_id, $params) {
     // BE-TRX-28: paging seragam lewat resolveListPaging (maks 15 per halaman; limit=all dibatasi LIST_ALL_MAX_ROWS).
@@ -175,7 +176,7 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
     $finance_transaction_id = generateUUID();
     $now                    = date('Y-m-d H:i:s');
 
-    $conn->begin_transaction();
+    txBegin($conn);
     try {
         $sql = "INSERT INTO " . APP_SCHEMA . ".finance_transaction
                 (id, company_id, voucher_number, bank_account_id, transaction_date, memo, amount, exchange_rate, finance_category_id,
@@ -203,7 +204,7 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
         }
 
         insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, 'created', $username);
-        $conn->commit();
+        txCommit($conn);
 
         $voucher_display = isset($input['voucher_number']) && trim($input['voucher_number']) !== '' ? trim($input['voucher_number']) : $finance_transaction_id;
         notify($conn, [
@@ -219,7 +220,7 @@ function createFinanceTransaction($conn, $input, $username, $company_id) {
 
         jsonResponse(201, 'Finance transaction created successfully', ['finance_transaction_id' => $finance_transaction_id]);
     } catch (Exception $e) {
-        $conn->rollback();
+        txRollback($conn);
         jsonResponse(500, 'Failed to create finance transaction', safeErrorResponse($e));
     }
 }
@@ -397,12 +398,14 @@ function approveFinanceTransaction($conn, $finance_transaction_id, $input, $user
         return;
     }
 
-    $conn->begin_transaction();
+    // BE-05: txBegin/txCommit/txRollback, bukan begin_transaction() mentah. Jurnal di dalam memakai
+    // savepoint, jadi kegagalan posting ikut membatalkan tanda tangan (tidak ada commit implisit).
+    txBegin($conn);
     try {
         $result = applyDualApproval($conn, APP_SCHEMA . '.finance_transaction', $finance_transaction_id, $company_id, $username, $app_role_id);
 
         if ($result['code'] !== 200) {
-            $conn->rollback();
+            txRollback($conn);
             jsonResponse($result['code'], $result['message'], isset($result['error']) ? ['error' => $result['error']] : []);
             return;
         }
@@ -416,7 +419,7 @@ function approveFinanceTransaction($conn, $finance_transaction_id, $input, $user
                 FROM " . APP_SCHEMA . ".finance_transaction ft
                 WHERE ft.id = '$finance_transaction_id' LIMIT 1"));
         if (!$sum_row || bccomp((string)$sum_row['detail_total'], (string)$sum_row['amount'], 2) !== 0) {
-            $conn->rollback();
+            txRollback($conn);
             jsonResponse(400, 'Sum of details.amount must equal amount before approval');
             return;
         }
@@ -428,7 +431,7 @@ function approveFinanceTransaction($conn, $finance_transaction_id, $input, $user
                 postFinanceTransactionJournal($conn, $company_id, $finance_transaction_id, $username);
             } catch (Exception $e) {
                 // Pesan dari helper jurnal (periode tertutup, akun tidak ada, tidak seimbang, kurs kosong).
-                $conn->rollback();
+                txRollback($conn);
                 jsonResponse(422, 'Voucher tidak bisa diposting: ' . $e->getMessage());
                 return;
             }
@@ -441,9 +444,9 @@ function approveFinanceTransaction($conn, $finance_transaction_id, $input, $user
             invalidateApprovalTokens($conn, 'finance_transaction', $finance_transaction_id);
         }
 
-        $conn->commit();
+        txCommit($conn);
     } catch (Exception $e) {
-        $conn->rollback();
+        txRollback($conn);
         error_log('Finance transaction approval failed: ' . $e->getMessage());
         jsonResponse(500, 'Failed to process approval');
         return;
@@ -529,6 +532,122 @@ function rejectFinanceTransaction($conn, $finance_transaction_id, $input, $usern
     jsonResponse(200, 'Finance transaction rejected successfully');
 }
 
+// ── Pembatalan voucher posted (D16 / BE-33) ───────────────────────────────────
+// Alasan wajib, dua tanda tangan, jurnal pembalik. Helper bersama: helpers/finance_void.php.
+
+function requestVoidFinanceTransaction($conn, $finance_transaction_id, $input, $username, $company_id) {
+    try {
+        $reason = financeVoidReason(is_array($input) ? $input : []);
+    } catch (BusinessRuleException $e) {
+        jsonResponse($e->getCode(), $e->getMessage());
+        return;
+    }
+
+    txBegin($conn);
+    try {
+        $result = requestFinanceVoid($conn, APP_SCHEMA . '.finance_transaction', $finance_transaction_id, $company_id, $username, $reason);
+        if ($result !== null) {
+            txRollback($conn);
+            jsonResponse($result['code'], $result['message']);
+            return;
+        }
+        insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, 'void_requested', $username, $reason);
+        txCommit($conn);
+    } catch (Exception $e) {
+        txRollback($conn);
+        error_log('Finance transaction void request failed: ' . $e->getMessage());
+        jsonResponse(500, 'Failed to request void', safeErrorResponse($e));
+        return;
+    }
+
+    $doc_check       = mysqli_query($conn, "SELECT voucher_number, created_by FROM " . APP_SCHEMA . ".finance_transaction WHERE id = '" . mysqli_real_escape_string($conn, $finance_transaction_id) . "' LIMIT 1");
+    $doc             = $doc_check ? mysqli_fetch_assoc($doc_check) : null;
+    $voucher_display = ($doc && $doc['voucher_number']) ? $doc['voucher_number'] : $finance_transaction_id;
+    notify($conn, [
+        'company_id'         => $company_id,
+        'type'               => 'approval_pending',
+        'source_module'      => 'finance_transaction',
+        'source_document_id' => $finance_transaction_id,
+        'title'              => 'Finance Transaction — Permintaan Pembatalan',
+        'body'               => "Dokumen Finance Transaction *$voucher_display* diajukan untuk dibatalkan. Alasan: $reason. Diperlukan persetujuan Bapak/Ibu.",
+        'created_by'         => $username,
+        'recipients'         => resolveApprovalRecipients($conn, $company_id, 'finance_transaction'),
+    ]);
+
+    jsonResponse(200, 'Void request submitted; waiting for approval', ['void_status' => 'requested']);
+}
+
+function approveVoidFinanceTransaction($conn, $finance_transaction_id, $input, $username, $app_role_id, $company_id) {
+    // MFA step-up dengan identifier terpisah dari approval biasa, supaya kode untuk satu aksi tidak dipakai untuk yang lain.
+    $gate = requireApprovalStepUp($conn, $username, $app_role_id, APP_SCHEMA . '.finance_transaction:void', $finance_transaction_id, $input, getUserIP());
+    if ($gate !== null) {
+        jsonResponse($gate['code'], $gate['message'], ['error' => $gate['error'], 'channel' => $gate['channel'] ?? null]);
+        return;
+    }
+
+    txBegin($conn);
+    try {
+        $result = approveFinanceVoid($conn, APP_SCHEMA . '.finance_transaction', 'finance_transaction', $finance_transaction_id, $company_id, $username, $app_role_id);
+        if ($result['code'] !== 200) {
+            txRollback($conn);
+            jsonResponse($result['code'], $result['message']);
+            return;
+        }
+        $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+        insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id,
+            $result['void_status'] === 'voided' ? 'voided' : "void_approved_{$result['slot']}", $username, $notes);
+        txCommit($conn);
+    } catch (BusinessRuleException $e) {
+        txRollback($conn);
+        jsonResponse($e->getCode(), $e->getMessage());
+        return;
+    } catch (Exception $e) {
+        txRollback($conn);
+        error_log('Finance transaction void approval failed: ' . $e->getMessage());
+        jsonResponse(500, 'Failed to process void approval');
+        return;
+    }
+
+    if ($result['void_status'] === 'voided') {
+        $doc_check       = mysqli_query($conn, "SELECT voucher_number, created_by FROM " . APP_SCHEMA . ".finance_transaction WHERE id = '" . mysqli_real_escape_string($conn, $finance_transaction_id) . "' LIMIT 1");
+        $doc             = $doc_check ? mysqli_fetch_assoc($doc_check) : null;
+        $voucher_display = ($doc && $doc['voucher_number']) ? $doc['voucher_number'] : $finance_transaction_id;
+        notify($conn, [
+            'company_id'         => $company_id,
+            'type'               => 'approval_approved',
+            'source_module'      => 'finance_transaction',
+            'source_document_id' => $finance_transaction_id,
+            'title'              => 'Finance Transaction Dibatalkan',
+            'body'               => "Dokumen Finance Transaction *$voucher_display* telah *dibatalkan* dan jurnal pembaliknya sudah dibuat.",
+            'created_by'         => $username,
+            'recipients'         => $doc ? [$doc['created_by']] : [],
+        ]);
+    }
+
+    jsonResponse(200, $result['message'], ['void_status' => $result['void_status'], 'approved_slot' => $result['slot'] ?? null]);
+}
+
+function rejectVoidFinanceTransaction($conn, $finance_transaction_id, $input, $username, $app_role_id, $company_id) {
+    txBegin($conn);
+    try {
+        $result = rejectFinanceVoid($conn, APP_SCHEMA . '.finance_transaction', $finance_transaction_id, $company_id, $username, $app_role_id);
+        if ($result['code'] !== 200) {
+            txRollback($conn);
+            jsonResponse($result['code'], $result['message']);
+            return;
+        }
+        $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+        insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, 'void_rejected', $username, $notes);
+        txCommit($conn);
+    } catch (Exception $e) {
+        txRollback($conn);
+        error_log('Finance transaction void reject failed: ' . $e->getMessage());
+        jsonResponse(500, 'Failed to reject void');
+        return;
+    }
+    jsonResponse(200, $result['message'], ['void_status' => null]);
+}
+
 // BE-NTF-03: notification/approvals.php memuat file ini hanya untuk fungsi approve/reject.
 // Router di bawah tidak boleh jalan dalam mode itu.
 if (aluriaInternalCallActive()) {
@@ -542,6 +661,7 @@ $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
 $username    = currentActorId($authUser);
 requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'finance_transaction', $method);
+requireModuleView($conn, $authUser['app_role_id'] ?? null, 'finance_transaction', $method); // R2-BE-24
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -573,6 +693,18 @@ try {
             case 'reject':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
                 rejectFinanceTransaction($conn, $finance_transaction_id, $input, $username, $app_role_id, $company_id);
+                break;
+            case 'void-request':
+                if ($method !== 'POST') { methodNotAllowed(['POST']); }
+                requestVoidFinanceTransaction($conn, $finance_transaction_id, $input, $username, $company_id);
+                break;
+            case 'void-approve':
+                if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                approveVoidFinanceTransaction($conn, $finance_transaction_id, $input, $username, $app_role_id, $company_id);
+                break;
+            case 'void-reject':
+                if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                rejectVoidFinanceTransaction($conn, $finance_transaction_id, $input, $username, $app_role_id, $company_id);
                 break;
             default:
                 jsonResponse(404, 'Route not found');

@@ -13,18 +13,31 @@ require_once __DIR__ . '/../../helpers/tax_accounts.php';
 //                    otomatis mengurangi angka karena masuk ke jurnal yang sama.
 //  - PPN masukan   = saldo akun PPN MASUKAN (aset) dari jurnal posted, per bulan.
 //  - Selisih       = keluaran - masukan. Positif berarti kurang bayar, negatif berarti lebih bayar (kredit).
-// Angka ini bersumber dari buku besar, jadi cocok dengan neraca saldo. Rincian per faktur pajak
+// BE-32: rekap hanya dari jurnal faktur, retur, dan pembalikannya (VAT_INVOICE_SOURCE_MODULES).
+// Setoran dan kliring PPN tampil di 'setoran', terpisah, sehingga rekap tidak menjadi nol setelah disetor.
+// Angka ini bersumber dari buku besar (postedLedgerSubquery). Rincian per faktur pajak
 // (nomor seri, NPWP lawan) belum ada di Aluria dan tidak dihasilkan di sini.
 // Permission memakai reports.general_ledger.view (tidak ada key baru).
 
-function fetchVatMonthlyNet($conn, string $company_id, array $account_ids, string $date_from, string $date_to): array {
+// BE-32: modul yang membentuk PPN dari faktur dan retur, beserta pembalikannya (<modul>_void).
+// Hanya jurnal dari modul ini yang masuk rekap PPN. Jurnal lain di akun PPN (setoran, kliring) tidak.
+const VAT_INVOICE_SOURCE_MODULES = [
+    'sales_invoice', 'sales_invoice_void', 'sales_return', 'sales_return_void',
+    'purchase_invoice', 'purchase_invoice_void', 'purchase_return', 'purchase_return_void',
+];
+
+// Mutasi PPN per bulan dan akun. $invoice_only = true: jurnal faktur dan retur saja. false: sisanya (setoran).
+function fetchVatMonthlyNet($conn, string $company_id, array $account_ids, string $date_from, string $date_to, bool $invoice_only): array {
     if (!$account_ids) {
         return [];
     }
     $placeholders = implode(',', array_fill(0, count($account_ids), '?'));
+    $ledger = $invoice_only
+        ? postedLedgerSubquery($company_id, $date_from, $date_to, VAT_INVOICE_SOURCE_MODULES)
+        : postedLedgerSubquery($company_id, $date_from, $date_to, null, VAT_INVOICE_SOURCE_MODULES);
     return dbAll($conn, "SELECT DATE_FORMAT(l.transaction_date, '%Y-%m') AS ym, l.account_code_id,
             SUM(l.amount) AS net
-        FROM " . postedLedgerSubquery($company_id, $date_from, $date_to) . " l
+        FROM $ledger l
         WHERE l.account_code_id IN ($placeholders)
         GROUP BY ym, l.account_code_id
         ORDER BY ym ASC", $account_ids);
@@ -49,7 +62,7 @@ function buildVatReportData($conn, string $company_id, $params): array {
 
     $ids = array_values(array_filter([$output_id, $input_id]));
     $by_month = [];
-    foreach (fetchVatMonthlyNet($conn, $company_id, $ids, $date_from, $date_to) as $row) {
+    foreach (fetchVatMonthlyNet($conn, $company_id, $ids, $date_from, $date_to, true) as $row) {
         $ym = $row['ym'];
         $by_month[$ym] ??= ['month' => $ym, 'ppn_keluaran' => '0.00', 'ppn_masukan' => '0.00'];
         $net = bcadd((string)$row['net'], '0', 2);
@@ -57,6 +70,19 @@ function buildVatReportData($conn, string $company_id, $params): array {
             $by_month[$ym]['ppn_keluaran'] = bcadd($by_month[$ym]['ppn_keluaran'], $net, 2); // liabilitas: normal kredit
         } elseif ($row['account_code_id'] === $input_id) {
             $by_month[$ym]['ppn_masukan'] = bcadd($by_month[$ym]['ppn_masukan'], $net, 2);   // aset: normal debit
+        }
+    }
+
+    // BE-32: setoran dan kliring PPN ditampilkan sebagai baris terpisah, tidak mengurangi rekap faktur.
+    $settlements = [];
+    foreach (fetchVatMonthlyNet($conn, $company_id, $ids, $date_from, $date_to, false) as $row) {
+        $ym = $row['ym'];
+        $settlements[$ym] ??= ['month' => $ym, 'setoran_keluaran' => '0.00', 'setoran_masukan' => '0.00'];
+        $net = bcadd((string)$row['net'], '0', 2);
+        if ($row['account_code_id'] === $output_id) {
+            $settlements[$ym]['setoran_keluaran'] = bcadd($settlements[$ym]['setoran_keluaran'], $net, 2);
+        } elseif ($row['account_code_id'] === $input_id) {
+            $settlements[$ym]['setoran_masukan'] = bcadd($settlements[$ym]['setoran_masukan'], $net, 2);
         }
     }
 
@@ -75,6 +101,7 @@ function buildVatReportData($conn, string $company_id, $params): array {
         'date_to'          => $date_to,
         'accounts_found'   => ['ppn_keluaran' => $output_id !== null, 'ppn_masukan' => $input_id !== null],
         'data'             => $months,
+        'setoran'          => array_values($settlements),
         'totals'           => [
             'ppn_keluaran' => $total_output,
             'ppn_masukan'  => $total_input,

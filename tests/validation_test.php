@@ -23,11 +23,24 @@ $expect = function (bool $actual, bool $expected, string $label) use (&$failures
 };
 
 // Names
+// D14: Unicode letters, dots, apostrophes (straight or curly), commas and hyphens, 1-100 characters.
 $expect(validatePersonName('Ani'), true, 'name: plain');
 $expect(validatePersonName('Ani-Maria Putri'), true, 'name: hyphen and space');
-$expect(validatePersonName('A'), false, 'name: too short');
+$expect(validatePersonName('A'), true, 'name: one character is allowed (D14 = 1-100)');
+$expect(validatePersonName("Ma'ruf"), true, 'name: straight apostrophe (R2-BE-53)');
+$expect(validatePersonName("Ma\u{2019}ruf"), true, 'name: curly apostrophe (D14)');
+$expect(validatePersonName('Muh. Rizki'), true, 'name: dot (R2-BE-53)');
+$expect(validatePersonName('Yohanes, Jr'), true, 'name: comma (D14)');
+$expect(validatePersonName('José Núñez'), true, 'name: Unicode letters (D14)');
 $expect(validatePersonName('Ani1'), false, 'name: digit rejected');
+$expect(validatePersonName('Ani@'), false, 'name: symbol rejected');
+$expect(validatePersonName(''), false, 'name: empty rejected');
 $expect(validatePersonName(str_repeat('a', 101)), false, 'name: too long');
+$expect(validatePersonName(str_repeat('a', 100)), true, 'name: 100 characters allowed');
+$expect(validateOptionalPersonName(''), true, 'last name: empty is allowed (D14)');
+$expect(validateOptionalPersonName('   '), true, 'last name: blank is allowed (D14)');
+$expect(validateOptionalPersonName('Putri'), true, 'last name: filled and valid');
+$expect(validateOptionalPersonName('Putri 9'), false, 'last name: filled and invalid');
 
 // Email
 $expect(validateEmailAddress('user@example.com'), true, 'email: valid');

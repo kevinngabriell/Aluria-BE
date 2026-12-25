@@ -50,15 +50,12 @@ function requestRegisterOtp($conn, $input): void {
         return;
     }
 
-    // 2. IP rate limit — 10 per hour
-    $ip = getUserIP();
-    if (checkRateLimitByIP($conn, $ip, 'send_otp', 10, 60)) {
-        authResponse(429, 'Too many requests. Please try again later.', 'RATE_003');
-        return;
-    }
-
-    // 3. Email rate limit — 3 per hour
-    if (checkRateLimitByEmail($conn, $email, 'send_otp', 3, 60)) {
+    // 2–3. IP limit 10 per hour and email limit 3 per hour. Both counted before any work (R2-BE-26).
+    // Keyed on the request, not on whether the account exists, so the limit reveals nothing.
+    $ip            = getUserIP();
+    $ip_limited    = consumeRateLimit($conn, 'send_otp:ip:' . $ip, 10, 60);
+    $email_limited = consumeRateLimit($conn, 'send_otp:email:' . $email, 3, 60);
+    if ($ip_limited || $email_limited) {
         authResponse(429, 'Too many requests. Please try again later.', 'RATE_003');
         return;
     }
@@ -85,7 +82,7 @@ function requestRegisterOtp($conn, $input): void {
     // the endpoint cannot be used to list registered emails (BE-CORE-22). The owner of the account
     // is told by email instead.
     $stmt = $conn->prepare(
-        "SELECT user_id, language FROM " . CORE_SCHEMA . ".app_user
+        "SELECT user_id, language, email_verified_at, created_at FROM " . CORE_SCHEMA . ".app_user
          WHERE email = ? AND app_id = '" . APP_ID . "'
          LIMIT 1"
     );
@@ -94,10 +91,20 @@ function requestRegisterOtp($conn, $input): void {
     $dup = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
+    // An account that never verified its email and is older than the TTL no longer holds the email
+    // (R2-BE-45). The registration that follows releases it.
+    if ($dup && isStaleUnverifiedAccount($dup)) {
+        $dup = null;
+    }
+
     if ($dup) {
         writeAuthLog($conn, 'send_otp_failed', null, $email);
         if (devDefaultOtp() === null) {
-            sendExistingAccountNotice($email, $dup['language'] ?? 'id');
+            // Sent after the response, so the reply takes the same time as a real send (R2-BE-44).
+            $language = $dup['language'] ?? 'id';
+            runAfterResponse(static function () use ($email, $language): void {
+                sendExistingAccountNotice($email, $language);
+            });
         }
         authResponse(200, GENERIC_OTP_SENT_MESSAGE);
         return;
@@ -130,15 +137,19 @@ function requestRegisterOtp($conn, $input): void {
 
     // 7. Send the OTP via WhatsApp — delivery failure never fails the request
     // Dev default OTP (see helpers/otp.php): nothing to deliver.
+    // Sent after the response (R2-BE-43, R2-BE-44): the reply does not wait for WAHA, and takes the same time
+    // as the "email already registered" branch above.
     if (devDefaultOtp() === null) {
-        $chat_id   = buildWhatsAppChatId($phone_normalized);
-        $wa_result = sendWhatsAppText(
-            $chat_id,
-            "Your Aluria registration code is: {$otp_code}\n\nThis code expires in 10 minutes. If you didn't request this, you can ignore this message."
-        );
-        if (!($wa_result['success'] ?? false)) {
-            error_log('Send-otp WhatsApp send failed for ' . $email . ': ' . json_encode($wa_result));
-        }
+        $chat_id = buildWhatsAppChatId($phone_normalized);
+        runAfterResponse(static function () use ($chat_id, $otp_code, $email): void {
+            $wa_result = sendWhatsAppText(
+                $chat_id,
+                "Your Aluria registration code is: {$otp_code}\n\nThis code expires in 10 minutes. If you didn't request this, you can ignore this message."
+            );
+            if (!($wa_result['success'] ?? false)) {
+                error_log('Send-otp WhatsApp send failed for ' . $email . ': ' . json_encode($wa_result));
+            }
+        });
     }
 
     // 8. Audit log

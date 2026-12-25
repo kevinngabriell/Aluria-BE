@@ -96,6 +96,27 @@ $lines = buildVoucherJournalLines('BANK', '50', '15500', 'debit', [
 ]);
 check_eq('aset lawan: sum = 0', sum_debit_equiv($lines, $types), '0.00', $failures, $total);
 
+// ── Campuran akun per baris (R2-BE-04) ──────────────────────────────────────
+// Kas keluar 10 jt: beban gaji 6 jt + setoran hutang PPh 21 4 jt. Hutang didebit (-4 jt), bukan dikredit.
+$types['HUTANG'] = 'liability';
+$lines = buildVoucherJournalLines('BANK', '10000000', '1', 'credit', [
+    ['account_code_id' => 'BIAYA', 'amount' => '6000000', 'account_type' => 'expense'],
+    ['account_code_id' => 'HUTANG', 'amount' => '4000000', 'account_type' => 'liability'],
+]);
+check_eq('campuran: bank = -10.000.000', $lines[0]['amount'], '-10000000.00', $failures, $total);
+check_eq('campuran: beban = +6.000.000', $lines[1]['amount'], '6000000.00', $failures, $total);
+check_eq('campuran: hutang = -4.000.000 (debit)', $lines[2]['amount'], '-4000000.00', $failures, $total);
+check_eq('campuran: sum debit-equiv = 0', sum_debit_equiv($lines, $types), '0.00', $failures, $total);
+
+// Kas masuk 1 jt dari pendapatan dan penerimaan hutang 0,5 jt: pendapatan dikredit (-), hutang dikredit (+).
+$lines = buildVoucherJournalLines('BANK', '1500000', '1', 'debit', [
+    ['account_code_id' => 'PENDAPATAN', 'amount' => '1000000', 'account_type' => 'revenue'],
+    ['account_code_id' => 'HUTANG', 'amount' => '500000', 'account_type' => 'liability'],
+]);
+check_eq('campuran masuk: pendapatan = +1.000.000 (kredit, tanda sama dengan kas masuk)', $lines[1]['amount'], '1000000.00', $failures, $total);
+check_eq('campuran masuk: hutang = +500.000 (kredit)', $lines[2]['amount'], '500000.00', $failures, $total);
+check_eq('campuran masuk: sum debit-equiv = 0', sum_debit_equiv($lines, $types), '0.00', $failures, $total);
+
 // ── Validasi input ──────────────────────────────────────────────────────────
 check_throws('kurs nol ditolak', fn() => buildVoucherJournalLines('BANK', '1', '0', 'debit', [
     ['account_code_id' => 'PENDAPATAN', 'amount' => '1', 'account_type' => 'revenue'],

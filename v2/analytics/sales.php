@@ -1,6 +1,7 @@
 <?php
 
-require_once __DIR__ . '/../helpers/fx_rate.php'; // v77: omset dalam IDR
+require_once __DIR__ . '/../helpers/fx_rate.php';
+require_once __DIR__ . '/../helpers/report_summary.php'; // BE-11: faktur Approved saja (sumber bersama) // v77: omset dalam IDR
 
 function buildSalesSummary($conn, $company_id, $ytd_from, $ytd_to) {
     $result = mysqli_query($conn, "SELECT
@@ -8,7 +9,7 @@ function buildSalesSummary($conn, $company_id, $ytd_from, $ytd_to) {
             COUNT(DISTINCT si.sales_order_id) AS order_count
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
+        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL AND " . salesInvoiceApprovedSql('si') . "
           AND si.invoice_date BETWEEN '$ytd_from' AND '$ytd_to'");
     $row               = mysqli_fetch_assoc($result);
     $total_sales_ytd   = bcadd($row['revenue'], '0', 2);
@@ -38,7 +39,7 @@ function buildSalesMonthly($conn, $company_id, $monthly_from, $monthly_to) {
             SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . ") AS total
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
+        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL AND " . salesInvoiceApprovedSql('si') . "
           AND si.invoice_date BETWEEN '$monthly_from' AND '$monthly_to'
         GROUP BY ym LIMIT 100");
     while ($row = mysqli_fetch_assoc($result)) {
@@ -53,7 +54,7 @@ function buildSalesTopProducts($conn, $company_id, $default_from, $default_to) {
             SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . ") AS total_sales
         FROM " . APP_SCHEMA . ".sales_invoice si
         JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
+        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL AND " . salesInvoiceApprovedSql('si') . "
           AND si.invoice_date BETWEEN '$default_from' AND '$default_to'
         GROUP BY sii.product_name ORDER BY total_sales DESC LIMIT 10");
 
@@ -72,7 +73,7 @@ function buildSalesFunnel($conn, $company_id, $default_from, $default_to) {
         FROM " . APP_SCHEMA . ".sales_order so
         LEFT JOIN " . APP_SCHEMA . ".sales_sppb ssp ON ssp.sales_order_id = so.id AND ssp.deleted_at IS NULL
         LEFT JOIN " . APP_SCHEMA . ".sales_delivery sd ON sd.sales_order_id = so.id AND sd.deleted_at IS NULL
-        LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON si.sales_order_id = so.id AND si.deleted_at IS NULL
+        LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON si.sales_order_id = so.id AND si.deleted_at IS NULL AND " . salesInvoiceApprovedSql('si') . "
         WHERE so.company_id = '$company_id' AND so.deleted_at IS NULL
           AND so.so_date BETWEEN '$default_from' AND '$default_to'");
 

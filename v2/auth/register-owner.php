@@ -34,7 +34,8 @@ function generateCompanyCode($conn, string $business_name): string {
 }
 
 function registerOwner($conn, $input): void {
-    $required = ['business_name', 'first_name', 'last_name', 'email', 'phone_number', 'password', 'password_confirmation', 'otp_code', 'service_id'];
+    // last_name is optional (D14).
+    $required = ['business_name', 'first_name', 'email', 'phone_number', 'password', 'password_confirmation', 'otp_code', 'service_id'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || trim((string)$input[$field]) === '') {
             authResponse(400, "The {$field} field is required.");
@@ -44,7 +45,7 @@ function registerOwner($conn, $input): void {
 
     $business_name = trim(strip_tags($input['business_name']));
     $first_name    = strip_tags(trim($input['first_name']));
-    $last_name     = strip_tags(trim($input['last_name']));
+    $last_name     = strip_tags(trim((string)($input['last_name'] ?? '')));
     $email         = strtolower(strip_tags(trim($input['email'])));
     $phone_number  = strip_tags(trim($input['phone_number']));
     $password      = $input['password'];
@@ -57,11 +58,11 @@ function registerOwner($conn, $input): void {
         return;
     }
     if (!validatePersonName($first_name)) {
-        authResponse(400, 'The first_name field must be 2-100 characters and contain letters, spaces, or hyphens only.');
+        authResponse(400, 'The first_name field must be 1-100 characters of letters, spaces, dots, apostrophes, commas, or hyphens.');
         return;
     }
-    if (!validatePersonName($last_name)) {
-        authResponse(400, 'The last_name field must be 2-100 characters and contain letters, spaces, or hyphens only.');
+    if (!validateOptionalPersonName($last_name)) {
+        authResponse(400, 'The last_name field must be 1-100 characters of letters, spaces, dots, apostrophes, commas, or hyphens.');
         return;
     }
     if (!validateEmailAddress($email)) {
@@ -106,11 +107,17 @@ function registerOwner($conn, $input): void {
     }
     $package = $packages[0];
 
-    $stmt = $conn->prepare("SELECT user_id FROM " . CORE_SCHEMA . ".app_user WHERE email = ? AND app_id = '" . APP_ID . "' LIMIT 1");
+    $stmt = $conn->prepare("SELECT user_id, email_verified_at, created_at FROM " . CORE_SCHEMA . ".app_user WHERE email = ? AND app_id = '" . APP_ID . "' LIMIT 1");
     $stmt->bind_param('s', $email);
     $stmt->execute();
     $dup = $stmt->get_result()->fetch_assoc();
     $stmt->close();
+    // A stale unverified account releases the email (R2-BE-45), freed inside the transaction below.
+    $stale_user_id = null;
+    if ($dup && isStaleUnverifiedAccount($dup)) {
+        $stale_user_id = (string)$dup['user_id'];
+        $dup           = null;
+    }
     // Answer exactly like a wrong OTP, so this endpoint cannot list registered emails (BE-CORE-22).
     if ($dup) {
         writeAuthLog($conn, 'register_failed', null, $email);
@@ -150,6 +157,14 @@ function registerOwner($conn, $input): void {
 
     $conn->begin_transaction();
     try {
+        // Free the email of a stale unverified account first (R2-BE-45). If it verified in the meantime, stop.
+        if ($stale_user_id !== null && !releaseStaleUnverifiedAccount($conn, $stale_user_id)) {
+            $conn->rollback();
+            writeAuthLog($conn, 'register_failed', null, $email);
+            authResponse(409, 'An account with this email already exists.', 'REG_003');
+            return;
+        }
+
         $company_code = generateCompanyCode($conn, $business_name);
 
         $stmt = $conn->prepare(

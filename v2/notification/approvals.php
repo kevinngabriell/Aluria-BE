@@ -57,6 +57,44 @@ function getApprovalToken($conn, $token, $company_id, $username) {
     return $row;
 }
 
+// R2-BE-112: nama pihak, total baris, jumlah item, dan 5 item pertama untuk halaman approval (dan WhatsApp).
+// Total SO = qty x harga satuan (sebelum pajak, SO tidak menyimpan total per baris). Total PO = kolom total per baris.
+function approvalPartyAndItems($conn, string $module, string $document_id, string $company_id): array {
+    $doc_sql = mysqli_real_escape_string($conn, $document_id);
+    $cid_sql = mysqli_real_escape_string($conn, $company_id);
+    if ($module === 'sales_order') {
+        $party_result = mysqli_query($conn, "SELECT c.customer_name AS party_name FROM " . APP_SCHEMA . ".sales_order so
+            LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = so.customer_id
+            WHERE so.id = '$doc_sql' AND so.company_id = '$cid_sql' LIMIT 1");
+        $items_table = 'sales_order_item';
+        $fk          = 'sales_order_id';
+        $total_sql   = 'SUM(i.quantity * i.unit_price)';
+    } else {
+        $party_result = mysqli_query($conn, "SELECT s.supplier_name AS party_name FROM " . APP_SCHEMA . ".purchase_order po
+            LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id
+            WHERE po.id = '$doc_sql' AND po.company_id = '$cid_sql' LIMIT 1");
+        $items_table = 'purchase_order_item';
+        $fk          = 'purchase_order_id';
+        $total_sql   = 'SUM(i.total)';
+    }
+    $party_row = $party_result ? mysqli_fetch_assoc($party_result) : null;
+
+    $totals_result = mysqli_query($conn, "SELECT COUNT(*) AS item_count, COALESCE($total_sql, 0) AS items_total
+        FROM " . APP_SCHEMA . ".$items_table i WHERE i.$fk = '$doc_sql' AND i.deleted_at IS NULL");
+    $totals = $totals_result ? mysqli_fetch_assoc($totals_result) : ['item_count' => 0, 'items_total' => 0];
+
+    $items_result = mysqli_query($conn, "SELECT i.product_name, i.quantity, i.unit_price
+        FROM " . APP_SCHEMA . ".$items_table i WHERE i.$fk = '$doc_sql' AND i.deleted_at IS NULL
+        ORDER BY i.created_at ASC LIMIT 5");
+
+    return [
+        'party_name'  => $party_row['party_name'] ?? null,
+        'item_count'  => (int)$totals['item_count'],
+        'items_total' => bcadd((string)$totals['items_total'], '0', 2),
+        'items'       => $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [],
+    ];
+}
+
 function getApprovalDocumentSummary($conn, $source_module, $source_document_id, $company_id) {
     $source_document_id = mysqli_real_escape_string($conn, $source_document_id);
 
@@ -112,6 +150,11 @@ function getApprovalDocumentSummary($conn, $source_module, $source_document_id, 
 
     $document = mysqli_fetch_assoc($result);
     $document['created_by_name'] = resolveDisplayName($conn, $document['created_by']);
+
+    // R2-BE-112: penyetuju perlu tahu pihak, total, dan isi dokumen tanpa membuka aplikasi.
+    if (in_array($source_module, ['sales_order', 'purchase_order'], true)) {
+        $document = array_merge($document, approvalPartyAndItems($conn, $source_module, $source_document_id, $company_id));
+    }
 
     if (in_array($source_module, ['finance_transaction', 'finance_payment'], true)) {
         $owner_signed    = $document['approved_by_owner_id'] !== null;

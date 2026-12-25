@@ -48,7 +48,7 @@ function sumFinanceInvoiceReserved($conn, string $company_id, string $party_colu
     $sql    = "SELECT COALESCE(SUM(COALESCE(paid_amount, 0) + COALESCE(discount_amount, 0)), 0) AS reserved
         FROM " . APP_SCHEMA . ".finance_payment
         WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NOT NULL
-          AND transaction_status <> 'rejected' AND deleted_at IS NULL";
+          AND transaction_status NOT IN ('rejected', 'voided') AND deleted_at IS NULL";
     $params = [$company_id, $invoice_number, $party_id];
     if ($exclude_id !== null) {
         $sql      .= " AND id <> ?";
@@ -75,6 +75,28 @@ function assertFinancePaymentWithinDue($conn, string $company_id, string $party_
     }
 }
 
+// BE-85: validasi rekening bank untuk pembayaran. Dipakai create (prepare) dan update, supaya aturannya sama.
+//  - Rekening harus aktif (tidak diarsipkan) dan milik perusahaan ini.
+//  - Rekening valas hanya boleh dipakai untuk invoice dengan mata uang yang sama. Rekening IDR boleh dipakai
+//    untuk invoice valas, dengan kurs bayar yang dicatat di pembayaran (lihat postFinancePaymentSettlement).
+// $invoice_currency = kode ISO mata uang invoice, atau null untuk IDR.
+function assertFinancePaymentBankAccount($conn, string $company_id, string $bank_account_id, ?string $invoice_currency): void {
+    $bank = dbOne($conn, "SELECT ba.is_active, cur.currency_name FROM " . APP_SCHEMA . ".bank_account ba
+            LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
+            WHERE ba.id = ? AND ba.company_id = ? AND ba.deleted_at IS NULL LIMIT 1", [$bank_account_id, $company_id]);
+    if (!$bank) {
+        throw new FinanceRuleException('Bank account not found', 404);
+    }
+    if ((int)$bank['is_active'] !== 1) {
+        throw new FinanceRuleException('Rekening bank nonaktif (diarsipkan) tidak bisa dipakai untuk pelunasan', 409);
+    }
+    $bank_currency = strtoupper((string)($bank['currency_name'] ?? '')) ?: 'IDR';
+    $invoice_code  = strtoupper((string)($invoice_currency ?? '')) ?: 'IDR';
+    if ($bank_currency !== 'IDR' && $bank_currency !== $invoice_code) {
+        throw new FinanceRuleException("Rekening $bank_currency tidak bisa dipakai untuk pelunasan invoice $invoice_code. Pilih rekening dengan mata uang $invoice_code.", 400);
+    }
+}
+
 // Akun default diskon pelunasan, atau null kalau belum diatur / bukan tipe expense.
 function getFinancePaymentDiscountAccount($conn, string $company_id): ?array {
     return dbOne($conn, "SELECT id, account_code, account_code_name FROM " . APP_SCHEMA . ".account_code
@@ -87,11 +109,18 @@ function getFinancePaymentDiscountAccount($conn, string $company_id): ?array {
 // Dipakai sebagai subquery oleh daftar outstanding, master, dan lookup.
 // Pemanggil wajib sudah meng-escape $company_id dan $party_id (atau memakai null untuk semua pihak).
 // $party_column hanya boleh 'customer_id' atau 'supplier_id' (whitelist di sini).
-function financeInvoiceBalanceSql(string $party_column, string $company_id, ?string $party_id = null): string {
+// $party_ids (R2-BE-109): hanya pihak-pihak itu, mis. baris satu halaman lookup. Id yang tidak aman
+// (di luar huruf, angka, _ dan -) dibuang, jadi tidak ada SQL dari input.
+function financeInvoiceBalanceSql(string $party_column, string $company_id, ?string $party_id = null, ?array $party_ids = null): string {
     if (!in_array($party_column, ['customer_id', 'supplier_id'], true)) {
         throw new InvalidArgumentException("Unknown party column: $party_column");
     }
-    $party_filter = $party_id !== null ? "AND fp.$party_column = '$party_id'" : "AND fp.$party_column IS NOT NULL";
+    if ($party_ids !== null) {
+        $safe_ids     = array_values(array_filter(array_map('strval', $party_ids), fn($id) => preg_match('/^[A-Za-z0-9_-]{1,64}$/', $id) === 1));
+        $party_filter = $safe_ids ? "AND fp.$party_column IN ('" . implode("','", $safe_ids) . "')" : "AND 1 = 0";
+    } else {
+        $party_filter = $party_id !== null ? "AND fp.$party_column = '$party_id'" : "AND fp.$party_column IS NOT NULL";
+    }
     return "SELECT fp.$party_column AS party_id, fp.invoice_number,
             " . FINANCE_INVOICE_DUE_SQL . " AS due_amount,
             " . FINANCE_INVOICE_PAID_SQL . " AS paid_amount,

@@ -30,6 +30,7 @@ require_once __DIR__ . '/../config.php';
 require_once __DIR__ . '/../connection/db.php';
 require_once __DIR__ . '/../helpers/jwt.php';
 require_once __DIR__ . '/../helpers/auth_state.php';
+require_once __DIR__ . '/../helpers/session.php';
 
 use Workerman\Connection\TcpConnection;
 use Workerman\Timer;
@@ -98,6 +99,16 @@ function wsAuthState(string $userId): ?array {
     }
 }
 
+// The device session behind the socket's token (app_session), with the same rules as requireAuth().
+// Without it, a logged-out or single-device-revoked user kept receiving notifications until the socket closed (R2-BE-54).
+function wsSessionAllowed(array $claims, int $token_version): bool {
+    try {
+        return sessionAllowsRequest(getConn(), $claims, $token_version);
+    } catch (Exception $e) {
+        return sessionAllowsRequest(getConn(true), $claims, $token_version);
+    }
+}
+
 // pid/log files must live outside the repo — the repo dir's owner flips
 // between deploys (`chown -R www-data`) and `git clean -fd` on every deploy
 // would delete them anyway.
@@ -155,7 +166,7 @@ $wsWorker->onMessage = function (TcpConnection $connection, $data) {
             $connection->close();
             return;
         }
-        if (!isAuthStateValid($state, $claims)) {
+        if (!isAuthStateValid($state, $claims) || !wsSessionAllowed($claims, (int)$state['token_version'])) {
             $connection->send(json_encode(['event' => 'auth:error', 'payload' => ['message' => 'Session is no longer valid. Please log in again.']]));
             $connection->close();
             return;
@@ -164,6 +175,7 @@ $wsWorker->onMessage = function (TcpConnection $connection, $data) {
         $connection->authUserId = $userId;
         $connection->tokenExp   = $claims['exp'] ?? null;
         $connection->tokenTv    = (int)($claims['tv'] ?? 0);
+        $connection->tokenSid   = isset($claims['sid']) ? (string)$claims['sid'] : null;
         $connection->lastPing   = time();
         ConnectionRegistry::add($userId, $connection);
         $connection->send(json_encode(['event' => 'auth:ok', 'payload' => ['user_id' => $userId]]));
@@ -204,7 +216,13 @@ $wsWorker->onWorkerStart = function () {
 
             foreach ($connections as $conn) {
                 // Suspended user, inactive company or revoked token: drop the socket (BE-NTF-04).
-                if ($dbOk && !isAuthStateValid($state, ['tv' => $conn->tokenTv ?? 0])) {
+                try {
+                    $session_ok = $dbOk && isAuthStateValid($state, ['tv' => $conn->tokenTv ?? 0])
+                        && wsSessionAllowed(['sid' => $conn->tokenSid ?? null, 'user_id' => (string)$user_id], (int)$state['token_version']);
+                } catch (Exception $e) {
+                    $session_ok = true; // DB error: keep the socket, the next tick checks again (same rule as above)
+                }
+                if ($dbOk && !$session_ok) {
                     $conn->send(json_encode(['event' => 'auth:error', 'payload' => ['message' => 'Session is no longer valid. Please log in again.']]));
                     $conn->close();
                     continue;

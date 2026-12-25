@@ -50,7 +50,11 @@ function parseEnvValue(string $raw): string {
     return trim($raw);
 }
 
-loadEnv(__DIR__ . '/.env');
+// Tests set their own values (tests/security/bootstrap.php). They must not pick up a developer's
+// v2/.env, which can carry OTP_DEFAULT_CODE and turn every generated OTP into the same code (R2-BE-21).
+if ((getenv('APP_ENV') ?: ($_ENV['APP_ENV'] ?? '')) !== 'test') {
+    loadEnv(__DIR__ . '/.env');
+}
 
 date_default_timezone_set('Asia/Jakarta');
 
@@ -160,3 +164,25 @@ if (!defined('PAYMENT_CONFIRMATION_WHATSAPP')) define('PAYMENT_CONFIRMATION_WHAT
 
 // Legacy: only verifies SumoPod webhooks for payments created before the switch to bank transfer.
 if (!defined('SUMOPOD_WEBHOOK_SECRET')) define('SUMOPOD_WEBHOOK_SECRET', $_ENV['SUMOPOD_WEBHOOK_SECRET'] ?? '');
+
+// Access token cookie (D12, helpers/auth_cookie.php). The FE never reads it; the browser sends it with
+// credentials: 'include'. SAMESITE must match the domain setup: Lax when the FE and the API share a
+// site (same registrable domain), None only when they are cross-site (then Secure is required).
+if (!defined('AUTH_COOKIE_NAME')) define('AUTH_COOKIE_NAME', 'aluria_token');
+if (!defined('AUTH_COOKIE_SAMESITE')) {
+    $samesite = trim((string)($_ENV['AUTH_COOKIE_SAMESITE'] ?? 'Lax'));
+    define('AUTH_COOKIE_SAMESITE', in_array($samesite, ['Lax', 'Strict', 'None'], true) ? $samesite : 'Lax');
+}
+// Empty = host-only cookie for the API host, which is the safe default.
+if (!defined('AUTH_COOKIE_DOMAIN')) define('AUTH_COOKIE_DOMAIN', trim((string)($_ENV['AUTH_COOKIE_DOMAIN'] ?? '')));
+
+// MFA by OTP for the Business Owner at password login (D16, auth/login.php and auth/verify-login-otp.php).
+// Set OWNER_MFA_ENABLED=false in .env only as an emergency switch. Needs migration 2026-12-25_otp_codes_purpose_channel.sql.
+if (!defined('OWNER_MFA_ENABLED')) define('OWNER_MFA_ENABLED', filter_var($_ENV['OWNER_MFA_ENABLED'] ?? 'true', FILTER_VALIDATE_BOOLEAN));
+
+// Lockout for password login (R2-BE-42): failed attempts per account + IP pair in a window.
+if (!defined('LOGIN_PAIR_MAX_FAILURES')) define('LOGIN_PAIR_MAX_FAILURES', 5);
+if (!defined('LOGIN_PAIR_WINDOW_MINUTES')) define('LOGIN_PAIR_WINDOW_MINUTES', 15);
+
+// Unverified self-registrations older than this are released so the email can register again (R2-BE-45).
+if (!defined('UNVERIFIED_ACCOUNT_TTL_HOURS')) define('UNVERIFIED_ACCOUNT_TTL_HOURS', 24);

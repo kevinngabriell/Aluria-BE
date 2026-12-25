@@ -71,7 +71,7 @@ function purchaseInvoiceItemSplits($conn, string $company_id, string $pi_id): ar
  * Memakai metode pajak SI per perusahaan, sama dengan calculateSalesInvoiceTotal.
  */
 function salesInvoiceItemSplits($conn, string $company_id, string $si_id): array {
-    $method = getSalesInvoiceTaxMethod($conn, $company_id);
+    $method = getSalesInvoiceDocTaxMethod($conn, $company_id, $si_id);
     $so_ppn = getSalesInvoiceSoPpn($conn, $si_id);
 
     $splits = [];

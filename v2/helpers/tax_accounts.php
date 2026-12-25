@@ -30,13 +30,18 @@ function taxAccountSpec(string $role): array {
     return TAX_ACCOUNT_ROLES[$role];
 }
 
-/** Mencari akun pajak tanpa membuat. Mengembalikan null bila belum ada. */
+/**
+ * Mencari akun pajak tanpa membuat. Mengembalikan null bila belum ada.
+ * R2-BE-75: akun dicari lewat account_role. Nama hanya dipakai untuk akun lama yang belum punya role,
+ * jadi mengganti nama akun tidak membuat akun baru.
+ */
 function findAccountByRole($conn, string $company_id, string $role): ?array {
     $spec = taxAccountSpec($role);
     return dbOne($conn, "SELECT id, account_code, account_code_name, account_type
         FROM " . APP_SCHEMA . ".account_code
-        WHERE company_id = ? AND UPPER(TRIM(account_code_name)) = ? AND is_active = 1 AND deleted_at IS NULL
-        ORDER BY account_code ASC LIMIT 1", [$company_id, $spec['name']]);
+        WHERE company_id = ? AND is_active = 1 AND deleted_at IS NULL
+          AND (account_role = ? OR (account_role IS NULL AND UPPER(TRIM(account_code_name)) = ?))
+        ORDER BY (account_role IS NULL) ASC, account_code ASC LIMIT 1", [$company_id, $role, $spec['name']]);
 }
 
 /** Mengembalikan akun pajak; membuatnya kalau belum ada. Harus dipanggil di dalam transaksi. */
@@ -64,9 +69,9 @@ function ensureAccountByRole($conn, string $company_id, string $role, string $us
     $id  = generateUUID();
     $now = date('Y-m-d H:i:s');
     dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".account_code
-            (id, company_id, account_code, account_code_name, account_code_name_alias, account_type, is_active, created_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
-            [$id, $company_id, $code, $spec['name'], $spec['name'], $spec['type'], $username, $now]);
+            (id, company_id, account_code, account_code_name, account_code_name_alias, account_type, account_role, is_active, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+            [$id, $company_id, $code, $spec['name'], $spec['name'], $spec['type'], $role, $username, $now]);
     insertAuditLog($conn, $company_id, 'account_code', $id, 'created', $username);
 
     return ['id' => $id, 'account_code' => $code, 'account_code_name' => $spec['name'], 'account_type' => $spec['type']];

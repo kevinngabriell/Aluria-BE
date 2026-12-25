@@ -78,11 +78,21 @@ function createDocumentCenter($conn, $input, $username, $company_id) {
 
     $document_name      = trim(mysqli_real_escape_string($conn, $input['document_name']));
 
+    // R2-BE-113: satu file upload hanya dipakai satu dokumen aktif, dan file_object_id disimpan supaya
+    // file bisa ditelusuri dan dihapus dari penyimpanan.
+    $file_object_sql = "'" . mysqli_real_escape_string($conn, $file_object_id) . "'";
+    $in_use = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".document_center
+        WHERE file_object_id = $file_object_sql AND deleted_at IS NULL LIMIT 1");
+    if ($in_use && mysqli_num_rows($in_use) > 0) {
+        jsonResponse(409, 'This uploaded file is already used by another document');
+        return;
+    }
+
     $document_center_id = generateUUID();
     $now                = date('Y-m-d H:i:s');
 
-    $sql = "INSERT INTO " . APP_SCHEMA . ".document_center (id, company_id, document_name, document_file_size, created_by, created_at)
-            VALUES ('$document_center_id', '$company_id', '$document_name', $document_file_size, '$username', '$now')";
+    $sql = "INSERT INTO " . APP_SCHEMA . ".document_center (id, company_id, document_name, document_file_size, file_object_id, created_by, created_at)
+            VALUES ('$document_center_id', '$company_id', '$document_name', $document_file_size, $file_object_sql, '$username', '$now')";
 
     mysqli_query($conn, $sql);
     jsonResponse(201, 'Document created successfully', ['document_center_id' => $document_center_id]);

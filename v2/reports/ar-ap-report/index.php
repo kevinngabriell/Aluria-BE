@@ -9,6 +9,7 @@ require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/finance_payment.php';
 require_once __DIR__ . '/../../helpers/fx_rate.php';
 require_once __DIR__ . '/../../helpers/invoice_due_date.php'; // BE-RPT-09: aging memakai jatuh tempo tersimpan
+require_once __DIR__ . '/../../helpers/finance_invoice_match.php'; // BE-08: pembayaran dicocokkan ke faktur per pihak
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
@@ -40,35 +41,35 @@ function agingBucket($days) {
 //  - AP: sisa tagihan valas × kurs invoice, sama dengan nilai hutang yang diakui di jurnal.
 //  - AR: sisa tagihan valas × kurs sales invoice (v77), sama dengan piutang yang diakui di jurnal.
 // Umur (days_overdue) dihitung di sini, bukan di PHP, supaya bucket bisa dipakai di WHERE.
-function arApSourceSql(string $as_of): string {
+function arApSourceSql($conn, string $company_id_sql, string $as_of): string {
     $ar = "SELECT 'ar' AS type, fp.invoice_number, c.customer_name AS partner_name, c.id AS partner_id, si.invoice_date, si.id AS document_id,
-            " . fxSqlReceivableOutstandingIdr() . " AS outstanding,
-            " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, " . fxSqlSalesKursForInvoice() . " AS kurs,
+            " . fxSqlArOutstandingIdrJoined() . " AS outstanding,
+            " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, COALESCE(NULLIF(MAX(si.kurs), 0), 1) AS kurs,
             COALESCE(cur_ar.currency_name, 'IDR') AS currency_code,
             COALESCE(DATEDIFF('$as_of', " . sqlArDueDate() . "), 0) AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
-        LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON si.invoice_display_number = fp.invoice_number AND si.company_id = fp.company_id
+        " . financeSalesInvoiceJoinSql($conn, $company_id_sql) . "
         LEFT JOIN " . APP_SCHEMA . ".currency cur_ar ON cur_ar.id = si.currency_id
         WHERE fp.company_id = ? AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
           AND (si.invoice_date IS NULL OR si.invoice_date <= '$as_of') AND (fp.payment_date IS NULL OR fp.payment_date <= '$as_of')
-        GROUP BY fp.company_id, fp.invoice_number, c.customer_name, c.id, si.id, si.invoice_date, c.customer_top_days, si.due_date, cur_ar.currency_name
+        GROUP BY fp.company_id, fp.customer_id, fp.invoice_number, c.customer_name, c.id, si.id, si.invoice_date, c.customer_top_days, si.due_date, cur_ar.currency_name
         HAVING outstanding > 0";
 
     $ap = "SELECT 'ap' AS type, fp.invoice_number, s.supplier_name AS partner_name, s.id AS partner_id, pi.invoice_date, pi.id AS document_id,
-            " . fxSqlPayableOutstandingIdr() . " AS outstanding,
-            " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, " . fxSqlPurchaseKursForInvoice() . " AS kurs,
+            " . fxSqlApOutstandingIdrJoined() . " AS outstanding,
+            " . FINANCE_INVOICE_OUTSTANDING_SQL . " AS outstanding_valas, COALESCE(NULLIF(MAX(pi.kurs), 0), 1) AS kurs,
             COALESCE(cur_ap.currency_name, 'IDR') AS currency_code,
             COALESCE(DATEDIFF('$as_of', " . sqlApDueDate() . "), 0) AS days_overdue
         FROM " . APP_SCHEMA . ".finance_payment fp
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
         LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = s.supplier_term_id
-        LEFT JOIN " . APP_SCHEMA . ".purchase_invoice pi ON pi.invoice_display_number = fp.invoice_number AND pi.company_id = fp.company_id
+        " . financePurchaseInvoiceJoinSql($conn, $company_id_sql) . "
         LEFT JOIN " . APP_SCHEMA . ".purchase_order po_ap ON po_ap.id = pi.purchase_order_id
         LEFT JOIN " . APP_SCHEMA . ".currency cur_ap ON cur_ap.id = po_ap.currency_id
         WHERE fp.company_id = ? AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
           AND (pi.invoice_date IS NULL OR pi.invoice_date <= '$as_of') AND (fp.payment_date IS NULL OR fp.payment_date <= '$as_of')
-        GROUP BY fp.company_id, fp.invoice_number, s.supplier_name, s.id, pi.id, pi.invoice_date, pt.days, pi.due_date, cur_ap.currency_name
+        GROUP BY fp.company_id, fp.supplier_id, fp.invoice_number, s.supplier_name, s.id, pi.id, pi.invoice_date, pt.days, pi.due_date, cur_ap.currency_name
         HAVING outstanding > 0";
 
     // Derived table `t` dibungkus lagi supaya kolom bucket bisa dipakai di WHERE luar.
@@ -130,7 +131,7 @@ function arApSummary($conn, $company_id, ?string $as_of = null): array {
     $payables    = $receivables;
 
     $rows = dbAll($conn, "SELECT f.type, f.bucket, SUM(f.outstanding) AS total
-        FROM (" . arApSourceSql($as_of) . ") f
+        FROM (" . arApSourceSql($conn, $company_id, $as_of) . ") f
         GROUP BY f.type, f.bucket", [$company_id, $company_id]);
     foreach ($rows as $row) {
         if (!isset($receivables[$row['bucket']])) continue;
@@ -146,7 +147,7 @@ function arApSummary($conn, $company_id, ?string $as_of = null): array {
 
 function arApRows($conn, $company_id, string $where_sql, array $filter_params, string $limit_sql = '', ?string $as_of = null): array {
     $as_of = $as_of ?? date('Y-m-d');
-    $rows = dbAll($conn, "SELECT f.* FROM (" . arApSourceSql($as_of) . ") f $where_sql
+    $rows = dbAll($conn, "SELECT f.* FROM (" . arApSourceSql($conn, $company_id, $as_of) . ") f $where_sql
         ORDER BY f.days_overdue DESC, f.invoice_number ASC $limit_sql",
         [$company_id, $company_id, ...$filter_params]);
     foreach ($rows as &$row) {
@@ -158,7 +159,7 @@ function arApRows($conn, $company_id, string $where_sql, array $filter_params, s
 
 function arApCount($conn, $company_id, string $where_sql, array $filter_params, ?string $as_of = null): int {
     $as_of = $as_of ?? date('Y-m-d');
-    $row = dbOne($conn, "SELECT COUNT(*) AS total FROM (" . arApSourceSql($as_of) . ") f $where_sql",
+    $row = dbOne($conn, "SELECT COUNT(*) AS total FROM (" . arApSourceSql($conn, $company_id, $as_of) . ") f $where_sql",
         [$company_id, $company_id, ...$filter_params]);
     return (int)($row['total'] ?? 0);
 }

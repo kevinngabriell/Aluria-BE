@@ -37,7 +37,7 @@ function generateSalesInvoiceNumber($conn, $company_id) {
 
 // BE-TRX-29: metode pajak per perusahaan (sales_company_setting). Default 'item_tax' = perilaku lama.
 function calculateSalesInvoiceTotal($conn, $sales_invoice_id, $company_id) {
-    $method = getSalesInvoiceTaxMethod($conn, $company_id);
+    $method = getSalesInvoiceDocTaxMethod($conn, $company_id, $sales_invoice_id);
     $so_ppn = getSalesInvoiceSoPpn($conn, $sales_invoice_id);
     $sid    = mysqli_real_escape_string($conn, $sales_invoice_id);
     $result = mysqli_query($conn, "SELECT quantity, unit_price, tax FROM " . APP_SCHEMA . ".sales_invoice_item
@@ -186,6 +186,21 @@ function getAllSalesInvoices($conn, $company_id, $params) {
     }
 }
 
+// D4: baris item SO sebagai sumber harga faktur. Kunci: product_id dan nama yang dinormalisasi.
+function salesInvoiceOrderLines($conn, string $sales_order_id): array {
+    return dbAll($conn, "SELECT soi.product_id, LOWER(TRIM(soi.product_name)) AS name_key, soi.unit_price
+        FROM " . APP_SCHEMA . ".sales_order_item soi
+        WHERE soi.sales_order_id = ? AND soi.deleted_at IS NULL", [$sales_order_id]);
+}
+
+// D4: tarif PPN SO (dari ppn_type header SO). Item faktur wajib memakai tarif yang sama.
+function salesInvoiceOrderTaxPercentage($conn, string $company_id, string $sales_order_id): string {
+    $row = dbOne($conn, "SELECT pt.ppn_percentage FROM " . APP_SCHEMA . ".sales_order so
+        LEFT JOIN " . APP_SCHEMA . ".ppn_type pt ON pt.id = so.ppn_type_id
+        WHERE so.id = ? AND so.company_id = ? AND so.deleted_at IS NULL LIMIT 1", [$sales_order_id, $company_id]);
+    return bcadd((string)($row['ppn_percentage'] ?? '0'), '0', 4);
+}
+
 function createSalesInvoice($conn, $input, $username, $company_id) {
     // BE-TRX-10: nomor invoice tidak lagi dikirim client; server mengalokasikannya saat create.
     $required = ['customer_id', 'sales_order_id', 'invoice_date', 'ship_to_address', 'bill_to_address', 'items'];
@@ -261,6 +276,12 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
     $currency_id_sql = $currency['currency_id'] !== null ? "'" . mysqli_real_escape_string($conn, $currency['currency_id']) . "'" : 'NULL';
     $kurs_sql        = $currency['kurs'] !== null ? $currency['kurs'] : 'NULL';
 
+    // D4: baris SO dan tarif PPN SO dibaca sekali untuk membandingkan harga dan pajak tiap item faktur.
+    // BE-61: metode pajak disimpan di faktur saat dibuat (lihat getSalesInvoiceDocTaxMethod).
+    $tax_method           = getSalesInvoiceTaxMethod($conn, $company_id);
+    $order_lines          = salesInvoiceOrderLines($conn, (string)$input['sales_order_id']);
+    $order_tax_percentage = salesInvoiceOrderTaxPercentage($conn, $company_id, (string)$input['sales_order_id']);
+
     $sales_invoice_id = generateUUID();
     $now              = date('Y-m-d H:i:s');
 
@@ -277,10 +298,10 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
 
         $sql = "INSERT INTO " . APP_SCHEMA . ".sales_invoice
                 (id, company_id, invoice_display_number, customer_id, sales_order_id, sales_delivery_id, invoice_date, tax_invoice_number,
-                 ship_to_address, bill_to_address, currency_id, kurs, status_id, created_by, created_at)
+                 ship_to_address, bill_to_address, currency_id, kurs, tax_method, status_id, created_by, created_at)
                 VALUES
                 ('$sales_invoice_id', '$company_id', '$invoice_display_number', '$customer_id', '$sales_order_id', $sales_delivery_id_sql, '$invoice_date', $tax_invoice_number_sql,
-                 '$ship_to_address', '$bill_to_address', $currency_id_sql, $kurs_sql, '$status_id', '$username', '$now')";
+                 '$ship_to_address', '$bill_to_address', $currency_id_sql, $kurs_sql, '$tax_method', '$status_id', '$username', '$now')";
 
         if (!mysqli_query($conn, $sql)) {
             throw new Exception(mysqli_error($conn));
@@ -300,14 +321,22 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
             // overwritten with the master's current name so the stored snapshot
             // always matches the resolved product (P0-6).
             $product_id_sql = 'NULL';
+            $match_product_id = null;
             if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
                 $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
                 $master_key = strtolower(trim((string)$item['product_id']));
                 if (isset($product_names[$master_key])) {
                     $product_name   = mysqli_real_escape_string($conn, $product_names[$master_key]);
                     $product_id_sql  = "'$product_id_val'";
+                    $match_product_id = $master_key;
                 }
             }
+
+            // D4: harga dan pajak faktur diambil dari SO. Harga atau pajak yang berbeda ditolak.
+            $match_name  = $match_product_id !== null ? ($product_names[$match_product_id] ?? $item['product_name']) : $item['product_name'];
+            $order_match = salesInvoiceMatchOrderItem($order_lines, $match_product_id, (string)$match_name, $unit_price, $tax, $order_tax_percentage);
+            $unit_price  = $order_match['unit_price'];
+            $tax         = $order_match['tax'];
 
             $item_sql = "INSERT INTO " . APP_SCHEMA . ".sales_invoice_item
                          (id, sales_invoice_id, product_name, product_id, quantity, unit_price, tax, created_by, created_at)
@@ -567,13 +596,14 @@ function voidSalesInvoice($conn, $sales_invoice_id, $input, $username, $company_
                 return ['code' => 500, 'message' => 'Sales status "Voided" is not configured'];
             }
 
-            $si = dbOne($conn, "SELECT invoice_display_number FROM " . APP_SCHEMA . ".sales_invoice
+            $si = dbOne($conn, "SELECT invoice_display_number, customer_id FROM " . APP_SCHEMA . ".sales_invoice
                 WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$sales_invoice_id, $company_id]);
             if (!$si) {
                 return ['code' => 404, 'message' => 'Sales invoice not found'];
             }
 
-            assertNoPaymentsForInvoice($conn, $company_id, $si['invoice_display_number'], 'Faktur penjualan');
+            assertNoOpenReturnsForInvoice($conn, 'sales', $company_id, $sales_invoice_id);
+            assertNoPaymentsForInvoice($conn, $company_id, 'customer_id', $si['customer_id'], $si['invoice_display_number'], 'Faktur penjualan');
 
             $now = date('Y-m-d H:i:s');
             dbExec($conn, "UPDATE " . APP_SCHEMA . ".sales_invoice
@@ -581,7 +611,7 @@ function voidSalesInvoice($conn, $sales_invoice_id, $input, $username, $company_
                 WHERE id = ? AND company_id = ?",
                 [$status_id, $now, $username, $reason, $username, $now, $sales_invoice_id, $company_id]);
 
-            removeBaselinePayment($conn, $company_id, $si['invoice_display_number'], $username);
+            removeBaselinePayment($conn, $company_id, 'customer_id', $si['customer_id'], $si['invoice_display_number'], $username);
             reverseJournalForDocument($conn, $company_id, 'sales_invoice', $sales_invoice_id, $username);
 
             return [
@@ -662,7 +692,7 @@ function exportSalesInvoice($conn, $sales_invoice_id, $company_id) {
     $no           = 1;
     $total_amount = '0';
     // BE-TRX-29: ekspor memakai metode yang sama dengan total approval.
-    $export_method = getSalesInvoiceTaxMethod($conn, $company_id);
+    $export_method = getSalesInvoiceDocTaxMethod($conn, $company_id, $sales_invoice_id);
     $export_so_ppn = getSalesInvoiceSoPpn($conn, $sales_invoice_id);
 
     foreach ($items as $item) {

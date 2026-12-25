@@ -60,6 +60,18 @@ class DualApprovalTest extends DbTestCase {
             'One person must never be able to post a record alone');
     }
 
+    public function testMakerCannotApproveOwnRecordEvenWithPermission(): void {
+        self::$db->query("UPDATE aluria_test.finance_transaction SET created_by = 'alice' WHERE id = '" . self::RECORD . "'");
+
+        $own = $this->approve('alice', 'role_owner');
+        $this->assertSame(403, $own['code']);
+        $this->assertSame('Maker cannot approve their own record', $own['message']);
+        $this->assertSame('pending', $this->recordStatus());
+
+        // Another approver can still sign the record the maker created.
+        $this->assertSame(200, $this->approve('bob', 'role_owner')['code']);
+    }
+
     public function testUserWithoutApprovalPermissionIsDenied(): void {
         $result = $this->approve('dave', 'role_staff');
 

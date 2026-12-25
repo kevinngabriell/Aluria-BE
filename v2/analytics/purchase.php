@@ -1,13 +1,14 @@
 <?php
 
 require_once __DIR__ . '/../helpers/fx_rate.php';
+require_once __DIR__ . '/../helpers/report_summary.php'; // BE-11: faktur Approved saja (sumber bersama)
 
 // BE-RPT-04: unit_price pembelian dalam mata uang invoice. Dikali kurs supaya total lintas invoice dalam IDR.
 function buildPurchaseSummary($conn, $company_id, $ytd_from, $ytd_to, $default_from, $default_to) {
     $ytd_result = mysqli_query($conn, "SELECT COALESCE(SUM(pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . "), 0) AS total
         FROM " . APP_SCHEMA . ".purchase_invoice pi
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
+        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL AND " . purchaseInvoiceApprovedSql('pi') . "
           AND pi.invoice_date BETWEEN '$ytd_from' AND '$ytd_to'");
     $total_purchase_ytd = bcadd(mysqli_fetch_assoc($ytd_result)['total'], '0', 2);
 
@@ -31,7 +32,7 @@ function buildPurchaseSummary($conn, $company_id, $ytd_from, $ytd_to, $default_f
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id
         LEFT JOIN " . APP_SCHEMA . ".purchase_type pty ON pty.id = po.type_id
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
+        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL AND " . purchaseInvoiceApprovedSql('pi') . "
           AND pi.invoice_date BETWEEN '$default_from' AND '$default_to'");
     $import_row           = mysqli_fetch_assoc($import_result);
     $import_total          = bcadd($import_row['import_total'], '0', 2);
@@ -58,7 +59,7 @@ function buildPurchaseMonthly($conn, $company_id, $monthly_from, $monthly_to) {
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id
         LEFT JOIN " . APP_SCHEMA . ".purchase_type pty ON pty.id = po.type_id
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
+        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL AND " . purchaseInvoiceApprovedSql('pi') . "
           AND pi.invoice_date BETWEEN '$monthly_from' AND '$monthly_to'
         GROUP BY ym LIMIT 100");
     while ($row = mysqli_fetch_assoc($result)) {
@@ -78,7 +79,7 @@ function buildPurchaseSupplierOrigin($conn, $company_id, $default_from, $default
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pi.supplier_id
         LEFT JOIN " . APP_SCHEMA . ".origin o ON o.id = s.supplier_origin_id
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
+        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL AND " . purchaseInvoiceApprovedSql('pi') . "
           AND pi.invoice_date BETWEEN '$default_from' AND '$default_to'
         GROUP BY o.id, o.origin_name ORDER BY total DESC LIMIT 100");
 
@@ -93,7 +94,7 @@ function buildPurchaseTopProducts($conn, $company_id, $default_from, $default_to
             SUM(pii.quantity * pii.unit_price * " . SQL_KURS_PURCHASE_INVOICE . ") AS total_purchase
         FROM " . APP_SCHEMA . ".purchase_invoice pi
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
+        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL AND " . purchaseInvoiceApprovedSql('pi') . "
           AND pi.invoice_date BETWEEN '$default_from' AND '$default_to'
         GROUP BY pii.product_name ORDER BY total_purchase DESC LIMIT 10");
 
@@ -109,7 +110,7 @@ function buildPurchaseTopSuppliers($conn, $company_id, $default_from, $default_t
         FROM " . APP_SCHEMA . ".purchase_invoice pi
         JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pi.supplier_id
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
+        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL AND " . purchaseInvoiceApprovedSql('pi') . "
           AND pi.invoice_date BETWEEN '$default_from' AND '$default_to'
         GROUP BY s.id, s.supplier_name ORDER BY total DESC LIMIT 10");
 

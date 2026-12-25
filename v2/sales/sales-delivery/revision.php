@@ -32,15 +32,21 @@ function reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $userna
         if (isset($seen[$item_id])) { jsonResponse(400, "items[$i].id is duplicated"); return; }
         $seen[$item_id] = true;
 
+        // R2-BE-17: product_id dan product_name ditulis bersama dari master, tidak boleh berbeda.
         $product_name = null;
-        if (array_key_exists('product_name', $item)) {
-            $product_name = trim((string)$item['product_name']);
-            if ($product_name === '') { jsonResponse(400, "items[$i].product_name cannot be empty"); return; }
+        $product_id   = null;
+        if (array_key_exists('product_name', $item) || array_key_exists('product_id', $item)) {
+            $product = resolveDocumentItemProduct($conn, $company_id, $item['product_id'] ?? null, $item['product_name'] ?? null);
+            if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+            if ($product['product_name'] === '') { jsonResponse(400, "items[$i].product_name cannot be empty"); return; }
+            $product_name = $product['product_name'];
+            $product_id   = $product['product_id'];
         }
-        $notes = isset($item['notes']) && trim((string)$item['notes']) !== '' ? trim((string)$item['notes']) : null;
+        $notes =isset($item['notes']) && trim((string)$item['notes']) !== '' ? trim((string)$item['notes']) : null;
         $rows[] = [
             'id'           => $item_id,
             'product_name' => $product_name,
+            'product_id'   => $product_id,
             'quantity'     => sqlPositiveDecimal((string)($item['quantity'] ?? ''), "items[$i].quantity"),
             'notes'        => $notes,
         ];
@@ -92,6 +98,7 @@ function reviseSalesDeliveryWithItems($conn, $sales_delivery_id, $input, $userna
                 $set = ["quantity = {$row['quantity']}", "notes = " . ($row['notes'] === null ? 'NULL' : "'" . mysqli_real_escape_string($conn, $row['notes']) . "'")];
                 if ($row['product_name'] !== null) {
                     $set[] = "product_name = '" . mysqli_real_escape_string($conn, $row['product_name']) . "'";
+                    $set[] = "product_id = " . ($row['product_id'] !== null ? "'" . mysqli_real_escape_string($conn, $row['product_id']) . "'" : 'NULL');
                 }
                 $set[] = "updated_by = '$user_sql'";
                 $set[] = "updated_at = '$now'";

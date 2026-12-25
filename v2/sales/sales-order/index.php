@@ -9,6 +9,7 @@ require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
 require_once __DIR__ . '/../../helpers/ppn.php';
+require_once __DIR__ . '/../../helpers/document_item_input.php'; // BE-29, BE-65, BE-66: validasi item bersama
 require_once __DIR__ . '/../../helpers/finance_payment.php'; // BE-GAP-03: credit limit memakai outstanding AR
 require_once __DIR__ . '/../../helpers/permission.php';
 
@@ -175,11 +176,13 @@ function createSalesOrder($conn, $input, $username, $company_id) {
         foreach ($input['items'] as $item) {
             $item_id            = generateUUID();
             $product_name        = mysqli_real_escape_string($conn, $item['product_name']);
-            $quantity            = sqlPositiveDecimal($item['quantity'], 'quantity');
             $uom_id              = mysqli_real_escape_string($conn, $item['uom_id']);
             $currency_id         = mysqli_real_escape_string($conn, $item['currency_id']);
-            $unit_price          = sqlDecimal($item['unit_price'], 'unit_price', false);
-            $kurs                = sqlDecimal($item['kurs'], 'kurs');
+            // BE-29 / BE-65: qty, harga, dan kurs (IDR = 1, valas > 0) lewat validasi bersama.
+            $nums                = documentItemNumbers($conn, $item, (string)$item['currency_id']);
+            $quantity            = $nums['quantity'];
+            $unit_price          = $nums['unit_price'];
+            $kurs                = $nums['kurs'];
             // BE-TRX-15: PO sumber item harus milik company ini.
             if (isset($item['purchase_order_id']) && !isTenantRefValid($conn, 'purchase_order', $item['purchase_order_id'], $company_id)) {
                 $conn->rollback();
@@ -276,6 +279,12 @@ function getDetailSalesOrder($conn, $sales_order_id, $company_id) {
 function updateSalesOrder($conn, $sales_order_id, $input, $username, $company_id) {
     $updates = [];
 
+    // BE-67: pelanggan baru harus milik company ini (sama seperti saat create).
+    if (isset($input['customer_id']) && !isTenantRefValid($conn, 'customer', $input['customer_id'], $company_id)) {
+        jsonResponse(404, 'Customer not found');
+        return;
+    }
+
     $string_fields = ['so_display_number', 'ppn_type_id', 'customer_id', 'send_to_address'];
     foreach ($string_fields as $field) {
         if (isset($input[$field])) {
@@ -359,8 +368,13 @@ function salesOrderCreditLimitError($conn, string $company_id, ?string $customer
 
     $cid = mysqli_real_escape_string($conn, $company_id);
     $pid = mysqli_real_escape_string($conn, $customer_id);
-    $row = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COALESCE(SUM(GREATEST(b.outstanding, 0)), 0) AS ar
-        FROM (" . financeInvoiceBalanceSql('customer_id', $cid, $pid) . ") b"));
+    // BE-29: sisa tagihan dalam valas dikalikan kurs faktur lebih dulu, lalu dijumlah dalam rupiah.
+    // Kurs NULL atau 0 (faktur IDR) dibaca sebagai 1.
+    $row = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COALESCE(SUM(GREATEST(b.outstanding, 0) * COALESCE(NULLIF(x.kurs, 0), 1)), 0) AS ar
+        FROM (" . financeInvoiceBalanceSql('customer_id', $cid, $pid) . ") b
+        LEFT JOIN (SELECT si.invoice_display_number, MAX(si.kurs) AS kurs FROM " . APP_SCHEMA . ".sales_invoice si
+            WHERE si.company_id = '$cid' AND si.customer_id = '$pid' AND si.deleted_at IS NULL
+            GROUP BY si.invoice_display_number) x ON x.invoice_display_number = b.invoice_number"));
     $ar       = bcadd((string)($row['ar'] ?? '0'), '0', 2);
     $exposure = bcadd($ar, $so_total, 2);
     if (bccomp($exposure, (string)$limit, 2) > 0) {

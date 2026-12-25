@@ -86,7 +86,7 @@ function validateWarehouseMovementItems($conn, $company_id, string $transaction_
     $lot_ids = array_values(array_unique(array_map(fn($item) => (string)$item['warehouse_lot_id'], $items)));
     $lot_ids_sql = implode(',', array_map(fn($id) => "'" . mysqli_real_escape_string($conn, $id) . "'", $lot_ids));
     $company_sql = mysqli_real_escape_string($conn, $company_id);
-    $lot_result  = mysqli_query($conn, "SELECT id, product_id, location_id, qc_status FROM " . APP_SCHEMA . ".warehouse_lot
+    $lot_result  = mysqli_query($conn, "SELECT id, product_id, location_id, qc_status, end_balance, unit_cost FROM " . APP_SCHEMA . ".warehouse_lot
         WHERE company_id = '$company_sql' AND id IN ($lot_ids_sql) AND deleted_at IS NULL FOR UPDATE");
     $lots = [];
     foreach ($lot_result ? mysqli_fetch_all($lot_result, MYSQLI_ASSOC) : [] as $row) {
@@ -120,9 +120,19 @@ function validateWarehouseMovementItems($conn, $company_id, string $transaction_
         if ((string)$lot['product_id'] !== (string)$item['product_id']) {
             throw new WarehouseStockException('Product on the item does not match the product of its lot', 400);
         }
+        // R2-BE-99: faktor konversi belum dipakai di mutasi stok. Selain 1 ditolak supaya qty tidak salah dicatat.
+        if (isset($item['conversion_factor']) && trim((string)$item['conversion_factor']) !== '' && (float)$item['conversion_factor'] !== 1.0) {
+            throw new WarehouseStockException('Faktor konversi belum didukung. Isi 1 atau kosongkan, dan catat qty dalam satuan dasar', 400);
+        }
     }
 
     if ($transaction_type === 'transfer') {
+        // R2-BE-18: lot yang ditahan QC (hold/pending) tidak boleh dipindahkan. Lot tujuan harus berstatus sama (passed).
+        foreach ($lot_ids as $lot_id) {
+            if ($lots[$lot_id]['qc_status'] !== 'passed') {
+                throw new WarehouseStockException("Lot $lot_id berstatus QC '{$lots[$lot_id]['qc_status']}' dan belum bisa dipindahkan", 409);
+            }
+        }
         if (count($items) < 2) {
             throw new WarehouseStockException('A transfer needs at least two items', 400);
         }
@@ -172,7 +182,7 @@ function createWarehouseStockMovement($conn, $company_id, $username, $transactio
     if (empty($items)) return null;
 
     // BE-TRX-09: semua aturan item dicek sebelum header atau saldo apa pun ditulis.
-    validateWarehouseMovementItems($conn, $company_id, $transaction_type, $items);
+    $lots = validateWarehouseMovementItems($conn, $company_id, $transaction_type, $items);
 
     $transaction_date_sql   = mysqli_real_escape_string($conn, $transaction_date);
     $transaction_type_sql   = mysqli_real_escape_string($conn, $transaction_type);
@@ -191,9 +201,16 @@ function createWarehouseStockMovement($conn, $company_id, $username, $transactio
         throw new Exception(mysqli_error($conn));
     }
 
+    // Nilai tiap item (HPP FIFO dan rata-rata bergerak) dihitung dulu, sebelum saldo lot berubah (R2-BE-16, R2-BE-19).
+    // Metode 'manual' tidak memakai nilai, tetapi nilainya tetap disimpan supaya saldo siap saat metode diganti.
+    $method   = getLandedCostMethod($conn, (string)$company_id);
+    $strict   = $method !== 'manual';
+    $plan     = planWarehouseValuation($conn, (string)$company_id, $username, $transaction_type, $items, $lots,
+        $method, $source_module === null);
+
     $touched_lot_pairs = [];
 
-    foreach ($items as $item) {
+    foreach ($items as $index => $item) {
         $item_id          = generateUUID();
         $warehouse_lot_id = mysqli_real_escape_string($conn, $item['warehouse_lot_id']);
         $product_id       = mysqli_real_escape_string($conn, $item['product_id']);
@@ -204,10 +221,13 @@ function createWarehouseStockMovement($conn, $company_id, $username, $transactio
         $conversion_factor_sql = isset($item['conversion_factor']) && $item['conversion_factor'] !== '' ? sqlDecimal($item['conversion_factor'], 'conversion_factor') : 'NULL';
         $expired_at_sql        = isset($item['expired_at']) && trim((string)$item['expired_at']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['expired_at']) . "'" : 'NULL';
         $item_notes_sql        = isset($item['notes']) && trim((string)$item['notes']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['notes']) . "'" : 'NULL';
+        $leg                   = $plan['items'][$index];
+        $unit_fifo_sql         = $leg['unit_fifo'] !== null ? "'" . bcadd($leg['unit_fifo'], '0', 4) . "'" : 'NULL';
+        $unit_average_sql      = $leg['unit_average'] !== null ? "'" . bcadd($leg['unit_average'], '0', 4) . "'" : 'NULL';
 
         $item_sql = "INSERT INTO " . APP_SCHEMA . ".warehouse_transaction_item
-                     (id, warehouse_transaction_id, warehouse_lot_id, product_id, quantity, uom_id, conversion_factor, expired_at, notes, created_by, created_at)
-                     VALUES ('$item_id', '$warehouse_transaction_id', '$warehouse_lot_id', '$product_id', $quantity, $uom_id_sql, $conversion_factor_sql, $expired_at_sql, $item_notes_sql, '$username', '$now')";
+                     (id, warehouse_transaction_id, warehouse_lot_id, product_id, quantity, uom_id, conversion_factor, expired_at, notes, unit_cost_fifo, unit_cost_average, created_by, created_at)
+                     VALUES ('$item_id', '$warehouse_transaction_id', '$warehouse_lot_id', '$product_id', $quantity, $uom_id_sql, $conversion_factor_sql, $expired_at_sql, $item_notes_sql, $unit_fifo_sql, $unit_average_sql, '$username', '$now')";
         if (!mysqli_query($conn, $item_sql)) {
             throw new Exception(mysqli_error($conn));
         }
@@ -217,20 +237,251 @@ function createWarehouseStockMovement($conn, $company_id, $username, $transactio
         if ($lot) {
             $touched_lot_pairs[$lot['product_id'] . '|' . $lot['location_id']] = $lot;
         }
+
+        // BE-19: lot tujuan transfer membawa harga beli (digabung rata-rata tertimbang bila sudah punya saldo).
+        if (isset($plan['lot_units'][(string)$item['warehouse_lot_id']])) {
+            dbExec($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot SET unit_cost = ?, updated_by = ?, updated_at = ?
+                WHERE id = ? AND company_id = ?",
+                [bcadd($plan['lot_units'][(string)$item['warehouse_lot_id']], '0', 4), $username, $now, (string)$item['warehouse_lot_id'], (string)$company_id]);
+        }
     }
 
     foreach ($touched_lot_pairs as $lot) {
         checkReorderPointAndNotify($conn, $company_id, $lot['product_id'], $lot['location_id'], $username);
     }
 
-    // Model persediaan: input stok manual (stock in, stock out, adjustment) dijurnal dari harga lot.
+    foreach ($plan['valuation'] as $state) {
+        saveStockValuation($conn, (string)$company_id, $state['product_id'], $state['location_key'], $state, $username);
+    }
+
+    // Model persediaan: input stok manual (stock in, stock out, adjustment) dijurnal dari nilai per item.
     // Pembalikan dijurnal lewat deleteWarehouseTransaction (reverseJournalForDocument).
-    if ($source_module === null && isInventoryCostingEnabled($conn, (string)$company_id)) {
+    if ($source_module === null && $strict) {
         postManualStockMovementJournal($conn, (string)$company_id, (string)$transaction_date, $transaction_type,
-            $items, (string)$warehouse_transaction_id, $username);
+            $plan['journal_value'], (string)$warehouse_transaction_id, $username);
     }
 
     return $warehouse_transaction_id;
+}
+
+// Arah satu item terhadap saldo: +1 menambah saldo lot, -1 mengurangi (stock_in/stock_out tetap, adjustment/transfer dari tanda qty).
+function warehouseMovementDirection(string $transaction_type, string $quantity): int {
+    if ($transaction_type === 'stock_in') return 1;
+    if ($transaction_type === 'stock_out') return -1;
+    return str_starts_with(trim($quantity), '-') ? -1 : 1;
+}
+
+// Saldo nilai per produk dan lokasi (warehouse_stock_valuation). Baris dikunci FOR UPDATE sampai commit.
+// is_complete = 0 bila ada qty yang lot-nya belum punya harga beli.
+function lockStockValuation($conn, string $company_id, string $product_id, string $location_key, string $username): array {
+    dbExec($conn, "INSERT IGNORE INTO " . APP_SCHEMA . ".warehouse_stock_valuation
+        (company_id, product_id, location_key, qty, value, is_complete, created_by, created_at)
+        VALUES (?, ?, ?, 0, 0, 1, ?, NOW())", [$company_id, $product_id, $location_key, $username]);
+    $row = dbOne($conn, "SELECT qty, value, is_complete FROM " . APP_SCHEMA . ".warehouse_stock_valuation
+        WHERE company_id = ? AND product_id = ? AND location_key = ? FOR UPDATE", [$company_id, $product_id, $location_key]);
+    return ['qty' => (string)$row['qty'], 'value' => (string)$row['value'], 'complete' => (int)$row['is_complete'] === 1];
+}
+
+// Menyimpan saldo nilai. Saldo qty nol selalu lengkap dan bernilai nol (membuang sisa pembulatan).
+function saveStockValuation($conn, string $company_id, string $product_id, string $location_key, array $state, string $username): void {
+    $qty      = bcadd($state['qty'], '0', 3);
+    $zero     = bccomp($qty, '0', 3) === 0;
+    dbExec($conn, "UPDATE " . APP_SCHEMA . ".warehouse_stock_valuation
+        SET qty = ?, value = ?, is_complete = ?, updated_by = ?, updated_at = NOW()
+        WHERE company_id = ? AND product_id = ? AND location_key = ?",
+        [$qty, $zero ? '0' : bcadd($state['value'], '0', 6), ($zero || $state['complete']) ? 1 : 0, $username, $company_id, $product_id, $location_key]);
+}
+
+// Muat saldo nilai satu produk dan lokasi ke $valuation (dikunci sekali per movement). Mengembalikan kuncinya.
+function valuationLoad(array &$valuation, $conn, string $company_id, string $username, string $product_id, ?string $location_id): string {
+    $location_key = (string)($location_id ?? '');
+    $key = $product_id . '|' . $location_key;
+    if (!isset($valuation[$key])) {
+        $valuation[$key] = lockStockValuation($conn, $company_id, $product_id, $location_key, $username)
+            + ['product_id' => $product_id, 'location_key' => $location_key];
+    }
+    return $key;
+}
+
+/**
+ * Menghitung nilai tiap item satu movement, lalu memperbarui saldo nilai di memori. Dipanggil sebelum saldo lot berubah.
+ *   Keluar  : rata-rata bergerak (average) dan harga lot (fifo). Rata-rata keluar tidak mengubah rata-rata.
+ *   Masuk   : harga lot (lot.unit_cost). Lot tujuan transfer memakai harga sumber dan digabung rata-rata tertimbang.
+ *   Transfer: nilai keluar dari sumber dipindahkan ke tujuan (nilai total tidak berubah).
+ * Metode fifo/average menolak keluar yang harganya belum lengkap (409). Input manual juga menolak barang masuk tanpa harga.
+ * Mengembalikan:
+ *   items      => index item => ['unit_fifo', 'unit_average', 'cost_fifo', 'cost_average'] (cost null = belum lengkap)
+ *   lot_units  => lot_id => harga lot baru (lot tujuan transfer)
+ *   valuation  => "produk|lokasi" => saldo nilai untuk disimpan
+ *   journal_value => perubahan nilai persediaan dengan tanda (masuk +, keluar -) menurut metode perusahaan
+ */
+function planWarehouseValuation($conn, string $company_id, string $username, string $transaction_type, array $items, array $lots,
+        string $method, bool $manual_source): array {
+    $strict    = $method !== 'manual';
+    $transfer  = $transaction_type === 'transfer';
+    $valuation = [];
+    $lot_state = [];
+    foreach ($lots as $lot_id => $lot) {
+        $lot_state[$lot_id] = [
+            'end'  => (string)$lot['end_balance'],
+            'unit' => $lot['unit_cost'] !== null ? bcadd((string)$lot['unit_cost'], '0', 4) : null,
+        ];
+    }
+
+    $legs = [];
+    $transfer_out = ['qty' => '0', 'avg' => '0', 'fifo' => '0', 'avg_known' => true, 'fifo_known' => true];
+    $transfer_in_qty = '0';
+
+    // Tahap 1: barang keluar (termasuk sisi sumber transfer).
+    foreach ($items as $i => $item) {
+        $quantity = bcadd(sqlDecimal($item['quantity'], 'quantity'), '0', QTY_SCALE);
+        if (warehouseMovementDirection($transaction_type, $quantity) > 0) {
+            if ($transfer) {
+                $transfer_in_qty = bcadd($transfer_in_qty, ltrim($quantity, '-'), QTY_SCALE);
+            }
+            continue;
+        }
+        $lot_id = (string)$item['warehouse_lot_id'];
+        $lot    = $lots[$lot_id];
+        $mag    = ltrim($quantity, '-');
+        $key    = valuationLoad($valuation, $conn, $company_id, $username, (string)$lot['product_id'], $lot['location_id'] ?? null);
+        $v      = $valuation[$key];
+        if (bccomp($mag, $v['qty'], QTY_SCALE) > 0) {
+            throw new BusinessRuleException("Saldo nilai produk {$lot['product_id']} tidak sinkron dengan lot. Hubungi admin", 409);
+        }
+
+        $avg      = $v['complete'] ? movingAverageUnit($v['qty'], $v['value']) : null;
+        $fifo_unit = $lot_state[$lot_id]['unit'];
+        if ($strict && $method === 'average' && $avg === null) {
+            throw new BusinessRuleException("Harga persediaan belum lengkap untuk produk {$lot['product_id']}: ada lot bersaldo tanpa harga beli. Lengkapi harga lot dulu, atau pakai metode manual", 409);
+        }
+        if ($strict && $method === 'fifo' && $fifo_unit === null) {
+            throw new BusinessRuleException("Harga beli lot $lot_id belum diketahui (lot tanpa harga beli). Isi harga lewat PR, atau pakai metode manual", 409);
+        }
+
+        if ($avg !== null) {
+            $r = movingAverageOutflow($v['qty'], $v['value'], $mag);
+            $valuation[$key]['qty']   = $r['qty'];
+            $valuation[$key]['value'] = $r['value'];
+            $cost_average = $r['cost'];
+        } else {
+            $valuation[$key]['qty']      = bcsub($v['qty'], $mag, QTY_SCALE);
+            $valuation[$key]['complete'] = false;
+            $cost_average = null;
+        }
+        $cost_fifo = $fifo_unit !== null ? bcmul($mag, $fifo_unit, VALUATION_VALUE_SCALE) : null;
+        $legs[$i] = ['sign' => -1, 'qty' => $mag, 'unit_fifo' => $fifo_unit, 'unit_average' => $avg,
+            'cost_fifo' => $cost_fifo, 'cost_average' => $cost_average];
+
+        if ($transfer) {
+            $transfer_out['qty'] = bcadd($transfer_out['qty'], $mag, QTY_SCALE);
+            if ($cost_average === null) { $transfer_out['avg_known'] = false; } else { $transfer_out['avg'] = bcadd($transfer_out['avg'], $cost_average, VALUATION_VALUE_SCALE); }
+            if ($cost_fifo === null) { $transfer_out['fifo_known'] = false; } else { $transfer_out['fifo'] = bcadd($transfer_out['fifo'], $cost_fifo, VALUATION_VALUE_SCALE); }
+        }
+    }
+
+    // Tahap 2: barang masuk (termasuk sisi tujuan transfer).
+    $lot_units = [];
+    foreach ($items as $i => $item) {
+        $quantity = bcadd(sqlDecimal($item['quantity'], 'quantity'), '0', QTY_SCALE);
+        if (warehouseMovementDirection($transaction_type, $quantity) < 0) {
+            continue;
+        }
+        $lot_id = (string)$item['warehouse_lot_id'];
+        $lot    = $lots[$lot_id];
+        $mag    = ltrim($quantity, '-');
+        $key    = valuationLoad($valuation, $conn, $company_id, $username, (string)$lot['product_id'], $lot['location_id'] ?? null);
+
+        if ($transfer) {
+            $can_price = bccomp($transfer_in_qty, '0', QTY_SCALE) > 0;
+            $unit_fifo = ($can_price && $transfer_out['fifo_known']) ? bcdiv($transfer_out['fifo'], $transfer_in_qty, VALUATION_UNIT_SCALE) : null;
+            $unit_avg  = ($can_price && $transfer_out['avg_known']) ? bcdiv($transfer_out['avg'], $transfer_in_qty, VALUATION_UNIT_SCALE) : null;
+            if ($unit_fifo !== null) {
+                $new_unit = weightedLotUnitCost($lot_state[$lot_id]['unit'], $lot_state[$lot_id]['end'], $mag, $unit_fifo);
+                $lot_units[$lot_id]        = $new_unit;
+                $lot_state[$lot_id]['unit'] = $new_unit;
+            }
+        } else {
+            // Pembalikan stok keluar membawa harga yang dulu keluar (unit_cost_*), supaya saldo kembali ke nilai semula.
+            $unit_fifo = isset($item['unit_cost_fifo']) ? (string)$item['unit_cost_fifo'] : $lot_state[$lot_id]['unit'];
+            $unit_avg  = isset($item['unit_cost_average']) ? (string)$item['unit_cost_average'] : $unit_fifo;
+        }
+
+        if ($unit_avg !== null && $valuation[$key]['complete']) {
+            $r = movingAverageInflow($valuation[$key]['qty'], $valuation[$key]['value'], $mag, $unit_avg);
+            $valuation[$key]['qty']   = $r['qty'];
+            $valuation[$key]['value'] = $r['value'];
+        } else {
+            $valuation[$key]['qty']      = bcadd($valuation[$key]['qty'], $mag, QTY_SCALE);
+            $valuation[$key]['complete'] = false;
+        }
+        $legs[$i] = ['sign' => 1, 'qty' => $mag, 'unit_fifo' => $unit_fifo, 'unit_average' => $unit_avg,
+            'cost_fifo' => $unit_fifo !== null ? bcmul($mag, $unit_fifo, VALUATION_VALUE_SCALE) : null,
+            'cost_average' => $unit_avg !== null ? bcmul($mag, $unit_avg, VALUATION_VALUE_SCALE) : null];
+    }
+
+    // Nilai jurnal untuk input manual (bukan transfer): keluar memakai metode perusahaan, masuk memakai harga lot.
+    $journal_value = '0';
+    if ($strict && $manual_source && !$transfer) {
+        foreach ($legs as $leg) {
+            $cost = $leg['sign'] > 0 ? $leg['cost_fifo'] : ($method === 'average' ? $leg['cost_average'] : $leg['cost_fifo']);
+            if ($cost === null) {
+                throw new BusinessRuleException('Harga lot belum diketahui (lot tanpa harga beli). Input stok manual butuh lot yang punya harga, atau pakai metode manual', 409);
+            }
+            $journal_value = $leg['sign'] > 0
+                ? bcadd($journal_value, $cost, VALUATION_VALUE_SCALE)
+                : bcsub($journal_value, $cost, VALUATION_VALUE_SCALE);
+        }
+    }
+
+    return ['items' => $legs, 'lot_units' => $lot_units, 'valuation' => $valuation, 'journal_value' => $journal_value];
+}
+
+/**
+ * Harga keluar per produk dari satu transaksi stok keluar (Surat Jalan). Untuk Sales Profit (unit_cost_fifo /
+ * unit_cost_average di sales_delivery_item) dan jurnal HPP. Null bila ada item tanpa harga.
+ *   ['by_product' => [product_id => ['fifo' => ?string, 'average' => ?string]], 'total' => ['fifo' => ?string, 'average' => ?string]]
+ */
+function warehouseOutflowCostByProduct($conn, string $warehouse_transaction_id): array {
+    $rows  = dbAll($conn, "SELECT product_id, quantity, unit_cost_fifo, unit_cost_average FROM " . APP_SCHEMA . ".warehouse_transaction_item
+        WHERE warehouse_transaction_id = ? AND deleted_at IS NULL", [$warehouse_transaction_id]);
+    $by    = [];
+    $total = ['qty' => '0', 'fifo' => '0', 'average' => '0', 'fifo_ok' => true, 'average_ok' => true];
+    foreach ($rows as $r) {
+        $pid = (string)$r['product_id'];
+        $qty = ltrim((string)$r['quantity'], '-');
+        if (!isset($by[$pid])) {
+            $by[$pid] = ['qty' => '0', 'fifo' => '0', 'average' => '0', 'fifo_ok' => true, 'average_ok' => true];
+        }
+        $by[$pid]['qty'] = bcadd($by[$pid]['qty'], $qty, QTY_SCALE);
+        $total['qty']   = bcadd($total['qty'], $qty, QTY_SCALE);
+        foreach (['fifo', 'average'] as $m) {
+            $unit = $r['unit_cost_' . $m];
+            if ($unit === null) {
+                $by[$pid][$m . '_ok'] = false;
+                $total[$m . '_ok']    = false;
+                continue;
+            }
+            $cost = bcmul($qty, (string)$unit, VALUATION_VALUE_SCALE);
+            $by[$pid][$m] = bcadd($by[$pid][$m], $cost, VALUATION_VALUE_SCALE);
+            $total[$m]    = bcadd($total[$m], $cost, VALUATION_VALUE_SCALE);
+        }
+    }
+
+    $out = ['by_product' => [], 'total' => ['fifo' => null, 'average' => null]];
+    foreach ($by as $pid => $b) {
+        $out['by_product'][$pid] = [
+            'fifo'    => $b['fifo_ok'] && bccomp($b['qty'], '0', QTY_SCALE) > 0 ? bcdiv($b['fifo'], $b['qty'], VALUATION_UNIT_SCALE) : null,
+            'average' => $b['average_ok'] && bccomp($b['qty'], '0', QTY_SCALE) > 0 ? bcdiv($b['average'], $b['qty'], VALUATION_UNIT_SCALE) : null,
+        ];
+    }
+    if ($total['fifo_ok'] && bccomp($total['qty'], '0', QTY_SCALE) > 0) {
+        $out['total']['fifo'] = $total['fifo'];
+    }
+    if ($total['average_ok'] && bccomp($total['qty'], '0', QTY_SCALE) > 0) {
+        $out['total']['average'] = $total['average'];
+    }
+    return $out;
 }
 
 // Membatalkan transaksi stok manual dengan transaksi pembalikan (BE-TRX-09). Transaksi asli tidak
@@ -258,7 +509,7 @@ function reverseWarehouseTransaction($conn, $company_id, $username, string $ware
         throw new WarehouseStockException('Transaksi ini sudah dibatalkan', 409);
     }
 
-    $items = dbAll($conn, "SELECT warehouse_lot_id, product_id, quantity FROM " . APP_SCHEMA . ".warehouse_transaction_item
+    $items = dbAll($conn, "SELECT warehouse_lot_id, product_id, quantity, unit_cost_fifo, unit_cost_average FROM " . APP_SCHEMA . ".warehouse_transaction_item
         WHERE warehouse_transaction_id = ? AND deleted_at IS NULL", [$warehouse_transaction_id]);
     if (!$items) {
         throw new WarehouseStockException('Transaksi ini tidak punya item untuk dibatalkan', 409);
@@ -279,9 +530,12 @@ function reverseWarehouseTransaction($conn, $company_id, $username, string $ware
             ? ltrim($quantity, '-')
             : bcmul($quantity, '-1', QTY_SCALE);
         $reverse_items[] = [
-            'warehouse_lot_id' => $item['warehouse_lot_id'],
-            'product_id'       => $item['product_id'],
-            'quantity'         => $reverse_quantity,
+            'warehouse_lot_id'   => $item['warehouse_lot_id'],
+            'product_id'         => $item['product_id'],
+            'quantity'           => $reverse_quantity,
+            // Harga yang dulu keluar (atau masuk) ikut dibalik, supaya saldo nilai kembali ke posisi semula.
+            'unit_cost_fifo'     => $item['unit_cost_fifo'],
+            'unit_cost_average'  => $item['unit_cost_average'],
         ];
     }
 
@@ -308,6 +562,27 @@ function findProductIdByName($conn, $company_id, $product_name) {
     $row = $result ? mysqli_fetch_assoc($result) : null;
     $cache[$key] = $row ? $row['id'] : null;
     return $cache[$key];
+}
+
+// R2-BE-17: produk satu baris dokumen ditentukan sekali dari product_id (diutamakan) atau dari nama.
+// Nama selalu diambil dari master, sehingga product_id dan product_name tidak bisa berbeda. Dipakai semua
+// endpoint yang menulis item dokumen gudang (penerimaan, surat jalan) saat dibuat atau direvisi.
+// Mengembalikan ['product_id' => ?string, 'product_name' => string]. Null bila product_id bukan milik perusahaan ini.
+// product_id null berarti nama tidak ada di master: stok dokumen itu tidak akan bergerak.
+function resolveDocumentItemProduct($conn, $company_id, ?string $product_id, ?string $product_name): ?array {
+    $product_id = trim((string)$product_id);
+    if ($product_id !== '') {
+        $row = dbOne($conn, "SELECT id, product_name FROM " . APP_SCHEMA . ".product
+            WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$product_id, $company_id]);
+        return $row ? ['product_id' => (string)$row['id'], 'product_name' => (string)$row['product_name']] : null;
+    }
+    $name = trim((string)$product_name);
+    $found_id = $name !== '' ? findProductIdByName($conn, $company_id, $name) : null;
+    if ($found_id === null) {
+        return ['product_id' => null, 'product_name' => $name];
+    }
+    $row = dbOne($conn, "SELECT product_name FROM " . APP_SCHEMA . ".product WHERE id = ? LIMIT 1", [$found_id]);
+    return ['product_id' => (string)$found_id, 'product_name' => (string)($row['product_name'] ?? $name)];
 }
 
 // A document can only be approved once in the happy path, but approve*() has

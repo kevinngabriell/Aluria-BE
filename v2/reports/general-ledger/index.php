@@ -76,6 +76,7 @@ function getAllGeneralLedgerAccounts($conn, $company_id, $params) {
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
+            'truncated'   => $paging['all'] && $total > $limit, // BE-95: limit=all dipotong di LIST_ALL_MAX_ROWS
         ],
     ]);
 }
@@ -96,21 +97,8 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
-    $combined = "(
-            SELECT ftd.id, ftd.account_code_id, ftd.amount, ft.transaction_date, ft.created_at,
-                   ft.voucher_number AS reference_number, NULL AS document_number, ft.memo, 'cash_transaction' AS source, NULL AS source_module, NULL AS source_document_id
-            FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
-            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
-            WHERE ftd.deleted_at IS NULL AND ft.company_id = '$company_id'
-            UNION ALL
-            SELECT gjd.id, gjd.account_code_id, gjd.amount, gj.transaction_date, gj.created_at,
-                   gj.journal_number AS reference_number, COALESCE(si.invoice_display_number, pi.invoice_display_number) AS document_number, gj.memo, 'general_journal' AS source, gj.source_module, gj.source_document_id
-            FROM " . APP_SCHEMA . ".general_journal_detail gjd
-            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
-            LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON gj.source_module = 'sales_invoice' AND si.id = gj.source_document_id
-            LEFT JOIN " . APP_SCHEMA . ".purchase_invoice pi ON gj.source_module = 'purchase_invoice' AND pi.id = gj.source_document_id
-            WHERE gjd.deleted_at IS NULL AND gj.company_id = '$company_id'
-        ) combined";
+    // BE-06: sumber sama dengan ringkasan (postedLedgerSubquery). Voucher sudah berjurnal sendiri (v77).
+    $combined = postedLedgerDetailSubquery($company_id, $date_to) . " combined";
 
     $opening_result = mysqli_query($conn, "SELECT COALESCE(SUM(amount), 0) AS opening_balance
         FROM $combined
@@ -131,7 +119,7 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
     $result = mysqli_query($conn, "SELECT id, transaction_date, reference_number, document_number, memo, source, source_module, source_document_id, amount AS account_amount
         FROM $combined
         WHERE $where
-        ORDER BY transaction_date ASC, created_at ASC LIMIT $limit OFFSET $offset");
+        ORDER BY transaction_date ASC, created_at ASC, id ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $combined WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
@@ -142,7 +130,7 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
                 SELECT amount AS account_amount
                 FROM $combined
                 WHERE $where
-                ORDER BY transaction_date ASC, created_at ASC LIMIT $offset
+                ORDER BY transaction_date ASC, created_at ASC, id ASC LIMIT $offset
             ) t");
         $preceding_balance = bcadd(mysqli_fetch_assoc($preceding_result)['preceding_balance'], '0', 2);
     }
@@ -166,6 +154,7 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
+            'truncated'   => $paging['all'] && $total > $limit, // BE-95
         ],
     ]));
 }
@@ -249,21 +238,8 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
-    $combined = "(
-            SELECT ftd.account_code_id, ftd.amount, ft.transaction_date, ft.created_at,
-                   ft.voucher_number AS reference_number, NULL AS document_number, ft.memo, 'Transaksi Kas/Bank' AS source
-            FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
-            JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.id = ftd.finance_transaction_id AND ft.deleted_at IS NULL AND ft.transaction_status = 'posted'
-            WHERE ftd.deleted_at IS NULL AND ft.company_id = '$company_id'
-            UNION ALL
-            SELECT gjd.account_code_id, gjd.amount, gj.transaction_date, gj.created_at,
-                   gj.journal_number AS reference_number, COALESCE(si.invoice_display_number, pi.invoice_display_number) AS document_number, gj.memo, 'Jurnal Umum' AS source
-            FROM " . APP_SCHEMA . ".general_journal_detail gjd
-            JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
-            LEFT JOIN " . APP_SCHEMA . ".sales_invoice si ON gj.source_module = 'sales_invoice' AND si.id = gj.source_document_id
-            LEFT JOIN " . APP_SCHEMA . ".purchase_invoice pi ON gj.source_module = 'purchase_invoice' AND pi.id = gj.source_document_id
-            WHERE gjd.deleted_at IS NULL AND gj.company_id = '$company_id'
-        ) combined";
+    // BE-06: rincian export memakai sumber yang sama dengan layar (postedLedgerDetailSubquery).
+    $combined = postedLedgerDetailSubquery($company_id, $date_to) . " combined";
 
     $opening_result = mysqli_query($conn, "SELECT COALESCE(SUM(amount), 0) AS opening_balance
         FROM $combined
@@ -273,7 +249,7 @@ function exportGeneralLedgerDetail($conn, $account_code_id, $company_id, $params
     $result = mysqli_query($conn, "SELECT transaction_date, reference_number, document_number, memo, source, amount AS account_amount
         FROM $combined
         WHERE account_code_id = '$account_code_id' AND amount <> 0 AND transaction_date BETWEEN '$date_from' AND '$date_to'
-        ORDER BY transaction_date ASC, created_at ASC");
+        ORDER BY transaction_date ASC, created_at ASC, id ASC");
     $transactions = mysqli_fetch_all($result, MYSQLI_ASSOC);
 
     $spreadsheet = new Spreadsheet();

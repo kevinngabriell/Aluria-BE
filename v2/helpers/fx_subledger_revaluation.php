@@ -48,24 +48,25 @@ function subledgerOpenItems($conn, string $company_id, string $side, string $as_
     $asof  = mysqli_real_escape_string($conn, $as_of);
     $party = $side === 'ar' ? 'customer_id' : 'supplier_id';
 
-    $balances = mysqli_query($conn, "SELECT fp.invoice_number,
+    // BE-09: saldo dikelompokkan per pihak + nomor faktur. Nomor yang kembar antar pihak tidak boleh digabung.
+    $balances = mysqli_query($conn, "SELECT fp.$party AS party_id, fp.invoice_number,
             COALESCE(MAX(CASE WHEN fp.payment_date IS NULL THEN fp.due_amount END), MAX(fp.due_amount)) AS due,
             SUM(CASE WHEN fp.transaction_status = 'posted' AND fp.payment_date IS NOT NULL THEN COALESCE(fp.paid_amount, 0) ELSE 0 END) AS paid,
             SUM(CASE WHEN fp.transaction_status = 'posted' AND fp.payment_date IS NOT NULL THEN COALESCE(fp.discount_amount, 0) ELSE 0 END) AS disc
         FROM " . APP_SCHEMA . ".finance_payment fp
         WHERE fp.company_id = '$cid' AND fp.$party IS NOT NULL AND fp.deleted_at IS NULL
           AND (fp.payment_date IS NULL OR fp.payment_date <= '$asof')
-        GROUP BY fp.invoice_number");
+        GROUP BY fp.$party, fp.invoice_number");
     $balance_rows = $balances ? mysqli_fetch_all($balances, MYSQLI_ASSOC) : [];
 
     if ($side === 'ar') {
-        $info_sql = "SELECT si.invoice_display_number AS invoice_number, si.invoice_date, si.kurs, si.currency_id,
+        $info_sql = "SELECT si.customer_id AS party_id, si.invoice_display_number AS invoice_number, si.invoice_date, si.kurs, si.currency_id,
                 COALESCE(cur.currency_name, 'IDR') AS currency_code
             FROM " . APP_SCHEMA . ".sales_invoice si
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = si.currency_id
             WHERE si.company_id = '$cid' AND si.deleted_at IS NULL ORDER BY si.created_at ASC";
     } else {
-        $info_sql = "SELECT pi.invoice_display_number AS invoice_number, pi.invoice_date, pi.kurs, po.currency_id,
+        $info_sql = "SELECT pi.supplier_id AS party_id, pi.invoice_display_number AS invoice_number, pi.invoice_date, pi.kurs, po.currency_id,
                 COALESCE(cur.currency_name, 'IDR') AS currency_code
             FROM " . APP_SCHEMA . ".purchase_invoice pi
             LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id
@@ -75,7 +76,8 @@ function subledgerOpenItems($conn, string $company_id, string $side, string $as_
     $info = [];
     $info_result = mysqli_query($conn, $info_sql);
     foreach ($info_result ? mysqli_fetch_all($info_result, MYSQLI_ASSOC) : [] as $r) {
-        if (!isset($info[$r['invoice_number']])) $info[$r['invoice_number']] = $r; // invoice tertua untuk nomor itu
+        $key = $r['party_id'] . '|' . $r['invoice_number'];
+        if (!isset($info[$key])) $info[$key] = $r; // invoice tertua untuk pihak dan nomor itu
     }
 
     $items  = [];
@@ -84,7 +86,7 @@ function subledgerOpenItems($conn, string $company_id, string $side, string $as_
         $valas = bcsub(bcsub((string)$b['due'], (string)$b['paid'], 6), (string)$b['disc'], 2);
         if (bccomp($valas, '0', 2) <= 0) continue;
 
-        $inv = $info[$b['invoice_number']] ?? null;
+        $inv = $info[$b['party_id'] . '|' . $b['invoice_number']] ?? null;
         if ($inv === null) {
             $errors[] = "Invoice {$b['invoice_number']} punya sisa tapi tidak ditemukan di master";
             continue;
@@ -99,6 +101,7 @@ function subledgerOpenItems($conn, string $company_id, string $side, string $as_
         }
         $kurs = $is_foreign ? bcadd((string)$inv['kurs'], '0', 6) : '1.000000';
         $items[] = [
+            'party_id'       => $b['party_id'],
             'invoice_number' => $b['invoice_number'],
             'currency_id'    => $inv['currency_id'],
             'currency_code'  => $is_foreign ? $currency : 'IDR',

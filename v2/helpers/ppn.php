@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/sql_numeric.php';
+require_once __DIR__ . '/db.php';
 
 // Satu sumber aturan PPN untuk Sales Order, ekspor SO, dan notifikasi (BE-TRX-29).
 // Tarif dibaca dari master ppn_type (ppn_percentage + ppn_name). Sebelumnya hanya 11% dan 12%
@@ -46,6 +47,16 @@ function getSalesInvoiceTaxMethod($conn, string $company_id): string {
     $row = $result ? mysqli_fetch_assoc($result) : null;
     $method = $row['sales_invoice_tax_method'] ?? 'item_tax';
     return in_array($method, SALES_INVOICE_TAX_METHODS, true) ? $method : 'item_tax';
+}
+
+// BE-61: metode pajak yang dipakai SAAT faktur dibuat, disimpan di sales_invoice.tax_method.
+// Faktur lama yang belum punya nilai (NULL) memakai pengaturan perusahaan saat ini, sama seperti dulu.
+// Mengganti pengaturan tidak lagi mengubah pemisahan PPN faktur yang sudah ada.
+function getSalesInvoiceDocTaxMethod($conn, string $company_id, string $sales_invoice_id): string {
+    $row = dbOne($conn, "SELECT tax_method FROM " . APP_SCHEMA . ".sales_invoice
+        WHERE id = ? AND company_id = ? LIMIT 1", [$sales_invoice_id, $company_id]);
+    $method = $row['tax_method'] ?? null;
+    return in_array($method, SALES_INVOICE_TAX_METHODS, true) ? $method : getSalesInvoiceTaxMethod($conn, $company_id);
 }
 
 // Total satu baris SI. $so_ppn berisi persentase dan nama ppn_type dari SO induk; dipakai untuk

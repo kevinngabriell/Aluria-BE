@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/../helpers/finance_payment.php';
 require_once __DIR__ . '/../helpers/fx_rate.php';
+require_once __DIR__ . '/../helpers/finance_invoice_match.php'; // BE-08: pencocokan pembayaran ke faktur per pihak
 require_once __DIR__ . '/../helpers/sales_profit_report.php'; // BE-RPT-10: tanggal dokumen, hanya APPROVED, rumus margin sama dengan HPP
 // Revenue/cogs/gross_profit here follow the same landed-cost method as the
 // existing cogs-report and the dashboard's profit_summary widget — there is
@@ -66,11 +67,12 @@ function buildFinanceMonthly($conn, $company_id, $monthly_from, $monthly_to) {
 function buildFinanceTopDebtors($conn, $company_id) {
     $result = mysqli_query($conn, "SELECT partner_name, SUM(outstanding) AS outstanding FROM (
             SELECT c.id AS partner_id, c.customer_name AS partner_name,
-                   " . fxSqlReceivableOutstandingIdr() . " AS outstanding
+                   " . fxSqlArOutstandingIdrJoined() . " AS outstanding
             FROM " . APP_SCHEMA . ".finance_payment fp
             LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
+            " . financeSalesInvoiceJoinSql($conn, $company_id) . "
             WHERE fp.company_id = '$company_id' AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
-            GROUP BY fp.invoice_number, fp.company_id, c.id, c.customer_name
+            GROUP BY fp.customer_id, fp.invoice_number, fp.company_id, c.id, c.customer_name
             HAVING outstanding > 0
         ) t
         GROUP BY partner_name ORDER BY outstanding DESC LIMIT 10");
@@ -84,11 +86,12 @@ function buildFinanceTopDebtors($conn, $company_id) {
 function buildFinanceTopCreditors($conn, $company_id) {
     $result = mysqli_query($conn, "SELECT partner_name, SUM(outstanding) AS outstanding FROM (
             SELECT s.id AS partner_id, s.supplier_name AS partner_name,
-                   " . fxSqlPayableOutstandingIdr() . " AS outstanding
+                   " . fxSqlApOutstandingIdrJoined() . " AS outstanding
             FROM " . APP_SCHEMA . ".finance_payment fp
             LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
+            " . financePurchaseInvoiceJoinSql($conn, $company_id) . "
             WHERE fp.company_id = '$company_id' AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
-            GROUP BY fp.invoice_number, s.id, s.supplier_name
+            GROUP BY fp.supplier_id, fp.invoice_number, s.id, s.supplier_name
             HAVING outstanding > 0
         ) t
         GROUP BY partner_name ORDER BY outstanding DESC LIMIT 10");

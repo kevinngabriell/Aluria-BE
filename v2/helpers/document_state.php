@@ -42,16 +42,18 @@ function withDocumentLock($conn, string $table, ?string $status_table, string $i
     // BE-TRX-24: $allowed holds logical labels ('Draft', 'Approved', ...) for status tables. They are
     // compared with the stable status_code, so renaming a label in master data does not break approval.
     if ($status_table !== null) {
-        $select = "SELECT st.status_code AS status, d.created_by AS created_by
+        // R2-BE-57: FOR UPDATE OF d hanya mengunci baris dokumen. Tanpa OF, baris status (global untuk
+        // semua tenant) ikut terkunci dan approval satu perusahaan menunggu perusahaan lain.
+        $select = "SELECT st.status_code AS status, d.created_by AS created_by, d.updated_by AS updated_by
                    FROM $table d
                    LEFT JOIN $status_table st ON st.id = d.status_id
                    WHERE d.id = '$id_sql' AND d.company_id = '$cid_sql' AND d.deleted_at IS NULL
-                   LIMIT 1 FOR UPDATE";
+                   LIMIT 1 FOR UPDATE OF d";
     } else {
-        $select = "SELECT d.transaction_status AS status, d.created_by AS created_by
+        $select = "SELECT d.transaction_status AS status, d.created_by AS created_by, d.updated_by AS updated_by
                    FROM $table d
                    WHERE d.id = '$id_sql' AND d.company_id = '$cid_sql' AND d.deleted_at IS NULL
-                   LIMIT 1 FOR UPDATE";
+                   LIMIT 1 FOR UPDATE OF d";
     }
 
     txBegin($conn);
@@ -79,6 +81,14 @@ function withDocumentLock($conn, string $table, ?string $status_table, string $i
             && ($row['created_by'] ?? null) === $actor) {
             txRollback($conn);
             jsonResponse(403, "Maker cannot approve their own $doc_label");
+            return;
+        }
+        // R2-BE-27: orang yang terakhir mengubah isi dokumen (termasuk lewat revisi) juga tidak boleh menyetujui.
+        // updated_by ditulis setiap perubahan status dan isi, jadi nilainya adalah perevisi terakhir.
+        if ($action === 'approve' && $actor !== null && SOD_MAKER_CHECKER_ENABLED
+            && ($row['updated_by'] ?? null) !== null && $row['updated_by'] === $actor) {
+            txRollback($conn);
+            jsonResponse(403, "Cannot approve a $doc_label that you last edited or revised");
             return;
         }
 

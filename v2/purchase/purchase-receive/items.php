@@ -85,10 +85,13 @@ function updatePurchaseReceiveItem($conn, $purchase_receive_id, $purchase_receiv
     $updates  = [];
     $has_lots = array_key_exists('lots', $input);
 
-    if (isset($input['product_name'])) {
-        $val = trim(mysqli_real_escape_string($conn, $input['product_name']));
-        if ($val === '') { jsonResponse(400, 'product_name cannot be empty'); return; }
-        $updates[] = "product_name = '$val'";
+    // R2-BE-17: nama dan product_id ditulis bersama dari master, supaya stok bergerak sesuai produk yang tampil.
+    if (isset($input['product_name']) || array_key_exists('product_id', $input)) {
+        $product = resolveDocumentItemProduct($conn, $company_id, $input['product_id'] ?? null, $input['product_name'] ?? null);
+        if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+        if ($product['product_name'] === '') { jsonResponse(400, 'product_name cannot be empty'); return; }
+        $updates[] = "product_name = '" . mysqli_real_escape_string($conn, $product['product_name']) . "'";
+        $updates[] = "product_id = " . ($product['product_id'] !== null ? "'" . mysqli_real_escape_string($conn, $product['product_id']) . "'" : 'NULL');
     }
 
     // BE-TRX-17: qty > 0; harga dan kemasan tidak negatif.

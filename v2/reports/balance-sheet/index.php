@@ -23,34 +23,51 @@ function balanceSheetLedgerSql(string $company_id, string $as_of_date): string {
 // BE-RPT-06: satu query untuk semua akun neraca dan akun laba rugi. Sebelumnya ada tiga query akun
 // (aset, liabilitas, ekuitas) dan satu query laba, masing-masing memindai ledger yang sama.
 // Akun dihapus tetap ikut, supaya saldonya tidak hilang diam-diam.
+// total_before_year = mutasi sebelum 1 Januari tahun as_of_date. Dipakai untuk memisahkan laba ditahan
+// dari laba tahun berjalan (BE-88).
 function fetchBalanceSheetTotals($conn, $company_id, $as_of_date): array {
+    $year_start = substr($as_of_date, 0, 4) . '-01-01';
     return dbAll($conn, "SELECT ac.id AS account_code_id, ac.account_code, ac.account_code_name, ac.account_type,
             (ac.deleted_at IS NOT NULL) AS is_deleted,
-            COALESCE(SUM(l.amount), 0) AS total
+            COALESCE(SUM(l.amount), 0) AS total,
+            COALESCE(SUM(CASE WHEN l.transaction_date < ? THEN l.amount ELSE 0 END), 0) AS total_before_year
         FROM " . APP_SCHEMA . ".account_code ac
         LEFT JOIN (" . balanceSheetLedgerSql($company_id, $as_of_date) . ") l ON l.account_code_id = ac.id
         WHERE ac.company_id = ? AND ac.account_type IN ('asset', 'liability', 'equity', 'revenue', 'expense')
         GROUP BY ac.id, ac.account_code, ac.account_code_name, ac.account_type, ac.deleted_at
         ORDER BY ac.account_code ASC",
-        [$company_id]);
+        [$year_start, $company_id]);
 }
+
+// Label baris virtual ekuitas untuk laba (BE-88). Laba ditahan = laba sampai 31 Desember tahun sebelumnya.
+// Laba tahun berjalan = laba sejak 1 Januari tahun as_of_date sampai as_of_date.
+const BALANCE_SHEET_RETAINED_EARNINGS_LABEL = 'Laba Ditahan';
+const BALANCE_SHEET_CURRENT_EARNINGS_LABEL  = 'Laba Tahun Berjalan';
 
 // Memisahkan hasil fetchBalanceSheetTotals() per tipe. Akun aset/liabilitas/ekuitas dengan saldo nol
 // tidak ditampilkan (HAVING total != 0 seperti sebelumnya). Tanpa LIMIT (BE-RPT-02 poin 4).
-// Laba (rugi) berjalan = pendapatan - beban, kumulatif sampai as_of_date. Tidak ada jurnal penutup,
-// jadi ini juga menjadi laba ditahan. Kalau nanti ada jurnal penutup tahunan, rumus ini harus diubah.
+// Laba (rugi) = pendapatan - beban (BE-88). Dipisah dua:
+//  - retained: laba sebelum 1 Januari tahun as_of_date (laba ditahan).
+//  - earnings: laba sejak 1 Januari tahun as_of_date sampai as_of_date (laba tahun berjalan).
+// Tidak ada jurnal penutup tahunan, jadi laba ditahan dihitung langsung dari mutasi pendapatan dan beban.
+// Kalau nanti ada jurnal penutup tahunan, rumus ini harus diubah.
 function splitBalanceSheetTotals(array $rows): array {
     $by_type  = ['asset' => [], 'liability' => [], 'equity' => []];
     $earnings = '0.00';
+    $retained = '0.00';
 
     foreach ($rows as $row) {
-        $total = bcadd((string)$row['total'], '0', 2);
+        $total  = bcadd((string)$row['total'], '0', 2);
+        $before = bcadd((string)($row['total_before_year'] ?? '0'), '0', 2);
+        $current = bcsub($total, $before, 2);
         if ($row['account_type'] === 'revenue') {
-            $earnings = bcadd($earnings, $total, 2);
+            $retained = bcadd($retained, $before, 2);
+            $earnings = bcadd($earnings, $current, 2);
             continue;
         }
         if ($row['account_type'] === 'expense') {
-            $earnings = bcsub($earnings, $total, 2);
+            $retained = bcsub($retained, $before, 2);
+            $earnings = bcsub($earnings, $current, 2);
             continue;
         }
         if (bccomp($total, '0', 2) === 0) continue;
@@ -65,7 +82,7 @@ function splitBalanceSheetTotals(array $rows): array {
         ];
     }
 
-    return ['by_type' => $by_type, 'earnings' => $earnings];
+    return ['by_type' => $by_type, 'retained' => $retained, 'earnings' => $earnings];
 }
 
 // Satu-satunya tempat neraca dihitung. Layar dan export memakai hasil yang sama.
@@ -83,13 +100,20 @@ function buildBalanceSheetData($conn, $company_id, $params): array {
     $liability_by_account = $split['by_type']['liability'];
     $equity_by_account    = $split['by_type']['equity'];
 
-    // Baris virtual di ekuitas (BE-RPT-02 poin 2). Selalu tampil, walau nolnya.
-    $earnings = $split['earnings'];
+    // Baris virtual di ekuitas (BE-RPT-02 poin 2, BE-88). Selalu tampil, walau nolnya.
     $equity_by_account[] = [
         'account_code_id'   => null,
         'account_code'      => '',
-        'account_code_name' => 'Laba (Rugi) Tahun Berjalan',
-        'total'             => $earnings,
+        'account_code_name' => BALANCE_SHEET_RETAINED_EARNINGS_LABEL,
+        'total'             => $split['retained'],
+        'is_deleted'        => false,
+        'is_virtual'        => true,
+    ];
+    $equity_by_account[] = [
+        'account_code_id'   => null,
+        'account_code'      => '',
+        'account_code_name' => BALANCE_SHEET_CURRENT_EARNINGS_LABEL,
+        'total'             => $split['earnings'],
         'is_deleted'        => false,
         'is_virtual'        => true,
     ];

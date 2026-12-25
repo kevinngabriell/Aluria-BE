@@ -533,13 +533,15 @@ function exportSalesProfit($conn, $sales_profit_id, $company_id) {
         $landed_cost = (string)$item['landed_cost'];
         $profit      = bcsub($price, $landed_cost, 2);
         $percentage  = bccomp($landed_cost, '0', 2) !== 0 ? bcmul(bcdiv($profit, $landed_cost, 4), '100', 2) : '0';
+        // BE-36: laba per baris = qty x laba per unit, sama dengan calculateSalesProfitTotal().
+        $line_profit = bcmul($quantity, $profit, 2);
 
         $sheet->setCellValue("A$row", $no);
         $sheet->setCellValue("B$row", $item['product_name']);
         setNumericCell($sheet, "C$row", $quantity, 0);
         $sheet->setCellValue("D$row", formatUnitPrice($price));
         setNumericCell($sheet, "E$row", $landed_cost, 2);
-        setNumericCell($sheet, "F$row", $profit, 2);
+        setNumericCell($sheet, "F$row", $line_profit, 2);
         $sheet->setCellValue("G$row", round((float)$percentage, 2));
 
         $sheet->getStyle("A$row:G$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
@@ -547,7 +549,6 @@ function exportSalesProfit($conn, $sales_profit_id, $company_id) {
         $total_qty        = bcadd($total_qty, $quantity, 4);
         $total_price      = bcadd($total_price, $price, 2);
         $total_landed     = bcadd($total_landed, $landed_cost, 2);
-        $total_profit     = bcadd($total_profit, $profit, 2);
 
         $row++;
         $no++;
@@ -564,6 +565,8 @@ function exportSalesProfit($conn, $sales_profit_id, $company_id) {
     $sheet->setCellValue("B$row", ($sales_profit['customer_top_days'] ?? '-') . ' hari');
     $row++;
 
+    // BE-36: total laba memakai fungsi yang sama dengan API (SUM qty x (harga - landed cost)).
+    $total_profit = bcadd(calculateSalesProfitTotal($conn, $sales_profit_id), '0', 2);
     $sheet->setCellValue("B$row", 'TOTAL');
     setNumericCell($sheet, "C$row", $total_qty, 0);
     setNumericCell($sheet, "D$row", $total_price, 2);

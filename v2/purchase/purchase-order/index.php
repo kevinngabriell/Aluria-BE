@@ -10,6 +10,7 @@ require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/word_export.php';
 require_once __DIR__ . '/../../helpers/document_number.php';
 require_once __DIR__ . '/../../helpers/ppn.php'; // FE-PAGE-02: vat/total pembelian dihitung server
+require_once __DIR__ . '/../../helpers/document_item_input.php'; // BE-66: product_id item PO lewat validasi bersama
 require_once __DIR__ . '/../../helpers/document_links.php'; // FE-PAGE-13: qty sudah diterima per item
 
 use PhpOffice\PhpWord\TemplateProcessor;
@@ -450,8 +451,11 @@ function updatePurchaseOrder($conn, $purchase_order_id, $input, $username, $comp
     $updates[] = "updated_by = '" . mysqli_real_escape_string($conn, $username) . "'";
     $updates[] = "updated_at = '$now'";
 
+    // BE-64: bila jenis PPN berganti, vat dan total setiap item dihitung ulang dengan tarif baru.
+    $ppn_type_change = isset($input['ppn_type_id']) ? trim((string)$input['ppn_type_id']) : null;
+
     withDocumentLock($conn, APP_SCHEMA . '.purchase_order', APP_SCHEMA . '.purchase_status', $purchase_order_id, $company_id, ['Draft'], 'Purchase order', 'update',
-        function () use ($conn, $purchase_order_id, $company_id, $username, $updates) {
+        function () use ($conn, $purchase_order_id, $company_id, $username, $updates, $ppn_type_change) {
             $id_sql  = mysqli_real_escape_string($conn, $purchase_order_id);
             $cid_sql = mysqli_real_escape_string($conn, $company_id);
             // BE-TRX-20: field bernilai dicatat before/after di audit log.
@@ -468,6 +472,13 @@ function updatePurchaseOrder($conn, $purchase_order_id, $input, $username, $comp
                     return ['code' => 409, 'message' => 'Purchase order number already used'];
                 }
                 throw $e;
+            }
+            if ($ppn_type_change !== null && $ppn_type_change !== '') {
+                $item_ids = mysqli_query($conn, "SELECT id FROM " . APP_SCHEMA . ".purchase_order_item
+                    WHERE purchase_order_id = '$id_sql' AND deleted_at IS NULL");
+                foreach ($item_ids ? mysqli_fetch_all($item_ids, MYSQLI_ASSOC) : [] as $row) {
+                    recalcPurchaseItemTax($conn, 'purchase_order_item', (string)$row['id'], $ppn_type_change);
+                }
             }
             $after = readAuditFields($conn, 'purchase_order', $purchase_order_id, $company_id, $audit_fields);
             insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'updated', $username, null, auditFieldDiff($before, $after));
@@ -610,7 +621,7 @@ function exportPurchaseOrder($conn, $purchase_order_id, $company_id) {
             LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
             LEFT JOIN " . CORE_SCHEMA . ".app_company co ON co.company_id COLLATE utf8mb4_general_ci = po.company_id";
     $result = mysqli_query($conn, "SELECT po.*, s.supplier_name, s.supplier_address, s.supplier_pic_name,
-            pt.term_name, pm.method_name, o.origin_name, pty.type_name, ppn.ppn_percentage, cur.currency_name AS currency_code,
+            pt.term_name, pm.method_name, o.origin_name, pty.type_name, ppn.ppn_percentage, ppn.ppn_name, cur.currency_name AS currency_code,
             co.company_name, co.company_address
             FROM $from WHERE po.id = '$purchase_order_id' AND po.company_id = '$company_id' AND po.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
@@ -636,13 +647,33 @@ function exportPurchaseOrder($conn, $purchase_order_id, $company_id) {
     // The bundled .docx templates carry PT Venken's letterhead, signer, invoice-under and
     // delivery address, so only that company may use them; everyone else gets a generic
     // document built from their own company profile.
-    if (stripos($purchase_order['company_name'] ?? '', 'venken') === false) {
+    // BE-34: template .docx hanya punya 5 baris item. PO dengan lebih dari 5 item memakai dokumen
+    // generik yang memuat semua baris, supaya item tidak terpotong dan total tetap sama dengan sistem.
+    $venken_template_fits = count($items) <= PO_TEMPLATE_MAX_ITEMS;
+    if (stripos($purchase_order['company_name'] ?? '', 'venken') === false || !$venken_template_fits) {
         exportPurchaseOrderGeneric($purchase_order, $items, $is_import);
     } elseif ($is_import) {
         exportPurchaseOrderImport($purchase_order, $items);
     } else {
         exportPurchaseOrderLocal($purchase_order, $items);
     }
+}
+
+// BE-34: jumlah baris item yang muat di template .docx Venken (5 baris). Lebih dari ini = dokumen generik.
+const PO_TEMPLATE_MAX_ITEMS = 5;
+
+// BE-35: label tarif efektif, mis. '11' untuk metode 11/12 (tarif efektif 11%), '10' untuk 10%.
+function poEffectivePpnLabel(float $ppn_percentage, ?string $ppn_name): string {
+    $percent = bcmul(ppnEffectiveRate($ppn_percentage, $ppn_name), '100', 2);
+    return rtrim(rtrim($percent, '0'), '.');
+}
+
+// BE-73: qty ditampilkan dengan desimal sebenarnya (bukan dibulatkan ke bilangan bulat).
+function poQtyString($quantity): string {
+    $str = rtrim(rtrim(bcadd((string)$quantity, '0', 3), '0'), '.');
+    [$int, $frac] = array_pad(explode('.', $str, 2), 2, '');
+    $grouped = strrev(implode(',', str_split(strrev($int), 3)));
+    return $grouped . ($frac !== '' ? '.' . $frac : '');
 }
 
 // BE-TRX-12: format nominal dokumen dari string desimal tanpa float (gaya number_format: 1,234,567.89).
@@ -666,7 +697,7 @@ function fillPurchaseOrderItemPlaceholders(TemplateProcessor $template, array $i
         $n = $i + 1;
         $template->setValue("no$n", $item ? (string)$n : '');
         $template->setValue("productname$n", $item['product_name'] ?? '');
-        $template->setValue("quantity$n", $item ? number_format((float)$item['quantity'], 0) : '');
+        $template->setValue("quantity$n", $item ? poQtyString($item['quantity']) : '');
         $template->setValue("packing$n", $item ? (string)$item['packaging_size'] : '');
         $template->setValue("unitprice$n", $item ? formatUnitPrice($item['unit_price']) : '');
         $template->setValue("total$n", $item ? poMoneyString($item_total) : '');
@@ -724,7 +755,7 @@ function exportPurchaseOrderGeneric($purchase_order, $items, bool $is_import) {
         $item_table->addRow();
         $item_table->addCell(1600, $border_style)->addText((string)($i + 1), [], ['alignment' => 'center']);
         $item_table->addCell(1600, $border_style)->addText($item['product_name'] ?? '');
-        $item_table->addCell(1600, $border_style)->addText(number_format((float)$item['quantity'], 0), [], ['alignment' => 'center']);
+        $item_table->addCell(1600, $border_style)->addText(poQtyString($item['quantity']), [], ['alignment' => 'center']);
         $item_table->addCell(1600, $border_style)->addText((string)$item['packaging_size'], [], ['alignment' => 'center']);
         $item_table->addCell(1600, $border_style)->addText(formatUnitPrice($item['unit_price']), [], ['alignment' => 'right']);
         $item_table->addCell(1600, $border_style)->addText(poMoneyString($item_total), [], ['alignment' => 'right']);
@@ -738,9 +769,10 @@ function exportPurchaseOrderGeneric($purchase_order, $items, bool $is_import) {
 
     $ppn_percentage = (float)($purchase_order['ppn_percentage'] ?? 0);
     if (!$is_import && $ppn_percentage != 0) {
-        $tax = bcdiv(bcmul($grand_total, bcadd((string)($purchase_order['ppn_percentage'] ?? '0'), '0', 4), 8), '100', 8);
+        // BE-35: pajak dihitung lewat calculatePpnAmount(), sama dengan yang tersimpan di sistem.
+        $tax = calculatePpnAmount($grand_total, $ppn_percentage, $purchase_order['ppn_name'] ?? '');
         $add_total_row('Subtotal', $grand_total);
-        $add_total_row('VAT ' . rtrim(rtrim(number_format($ppn_percentage, 2), '0'), '.') . ' %', $tax);
+        $add_total_row('VAT ' . poEffectivePpnLabel($ppn_percentage, $purchase_order['ppn_name'] ?? '') . ' %', $tax);
         $add_total_row('TOTAL', bcadd($grand_total, $tax, 8), true);
     } else {
         $add_total_row('TOTAL', $grand_total, true);
@@ -796,8 +828,9 @@ function exportPurchaseOrderLocal($purchase_order, $items) {
 
     $grand_total = fillPurchaseOrderItemPlaceholders($template, $items);
 
-    $ppn_percentage = bcadd((string)($purchase_order['ppn_percentage'] ?? '0'), '0', 4);
-    $tax            = bccomp($ppn_percentage, '0', 4) !== 0 ? bcdiv(bcmul($grand_total, $ppn_percentage, 8), '100', 8) : '0';
+    // BE-35: pajak sama dengan calculatePpnAmount() yang dipakai saat PO disimpan.
+    $ppn_percentage = (float)($purchase_order['ppn_percentage'] ?? 0);
+    $tax            = $ppn_percentage != 0 ? calculatePpnAmount($grand_total, $ppn_percentage, $purchase_order['ppn_name'] ?? '') : '0';
 
     $template->setValue('vat', poMoneyString($tax));
     $template->setValue('total', poMoneyString(bcadd($grand_total, $tax, 8)));

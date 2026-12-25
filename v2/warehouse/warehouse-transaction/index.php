@@ -9,6 +9,8 @@ require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/general_journal.php';
 require_once __DIR__ . '/../../helpers/warehouse_stock.php';
 require_once __DIR__ . '/../../helpers/invoice_void.php';
+require_once __DIR__ . '/../../helpers/accounting_period.php';
+require_once __DIR__ . '/../../helpers/sql_numeric.php';
 
 function getAllWarehouseTransactions($conn, $company_id, $params) {
     // BE-TRX-28: paging seragam lewat resolveListPaging (maks 15 per halaman; limit=all dibatasi LIST_ALL_MAX_ROWS).
@@ -83,9 +85,13 @@ function createWarehouseLotInTransaction($conn, $company_id, $username, $product
     $lot_date_sql     = mysqli_real_escape_string($conn, $new_lot['lot_date']);
     $now              = date('Y-m-d H:i:s');
 
+    // R2-BE-103 (bagian aman): tanggal kedaluwarsa disimpan per lot. Opname dan penolakan QC belum dibuat.
+    $expired_at_sql = isset($new_lot['expired_at']) && trim((string)$new_lot['expired_at']) !== ''
+        ? "'" . mysqli_real_escape_string($conn, sqlDate($new_lot['expired_at'], 'items.new_lot.expired_at')) . "'"
+        : 'NULL';
     $sql = "INSERT INTO " . APP_SCHEMA . ".warehouse_lot
-            (id, company_id, location_id, product_id, lot_date, beginning_balance, end_balance, created_by, created_at)
-            VALUES ('$warehouse_lot_id', '$company_id', NULL, '$product_sql', '$lot_date_sql', 0, 0, '$username', '$now')";
+            (id, company_id, location_id, product_id, lot_date, expired_at, beginning_balance, end_balance, created_by, created_at)
+            VALUES ('$warehouse_lot_id', '$company_id', NULL, '$product_sql', '$lot_date_sql', $expired_at_sql, 0, 0, '$username', '$now')";
     if (!mysqli_query($conn, $sql)) {
         throw new Exception('Failed to create warehouse lot: ' . mysqli_error($conn));
     }
@@ -137,6 +143,19 @@ function createWarehouseTransaction($conn, $input, $username, $company_id, $app_
     $transaction_type = $input['transaction_type'];
     $notes            = isset($input['notes']) && trim($input['notes']) !== '' ? $input['notes'] : null;
 
+    // R2-BE-100: tanggal harus tanggal kalender yang valid, tidak jauh di masa depan, dan tidak masuk periode yang ditutup.
+    $transaction_date = sqlDate($input['transaction_date'], 'transaction_date');
+    if ($transaction_date > date('Y-m-d', strtotime('+1 year'))) {
+        jsonResponse(400, 'transaction_date tidak boleh lebih dari satu tahun ke depan');
+        return;
+    }
+    try {
+        assertAccountingPeriodOpen($conn, $company_id, $transaction_date);
+    } catch (BusinessRuleException $e) {
+        jsonResponse($e->getCode(), $e->getMessage());
+        return;
+    }
+
     if ($transaction_type === 'adjustment') {
         if (!userHasPermission($conn, $app_role_id, 'warehouse.stock.adjust')) {
             jsonResponse(403, 'You do not have permission to post stock adjustments');
@@ -184,12 +203,12 @@ function createWarehouseTransaction($conn, $input, $username, $company_id, $app_
             assertWarehouseLotsQcPassed($conn, $company_id, $items);
         }
 
-        $warehouse_transaction_id = createWarehouseStockMovement($conn, $company_id, $username, $input['transaction_date'], $transaction_type,
+        $warehouse_transaction_id = createWarehouseStockMovement($conn, $company_id, $username, $transaction_date, $transaction_type,
             $items, null, null, $notes, $customer_id);
 
         insertAuditLog($conn, $company_id, 'warehouse_transaction', $warehouse_transaction_id, 'created', $username, $notes);
         txCommit($conn);
-    } catch (WarehouseStockException $e) {
+    } catch (WarehouseStockException | BusinessRuleException $e) {
         txRollback($conn);
         jsonResponse($e->getCode(), $e->getMessage());
         return;
@@ -256,6 +275,11 @@ function updateWarehouseTransaction($conn, $warehouse_transaction_id, $input, $u
     $updates = [];
 
     if (isset($input['customer_id'])) {
+        // R2-BE-101: pelanggan harus milik perusahaan ini, sama seperti saat create.
+        if (trim((string)$input['customer_id']) !== '' && !isTenantRefValid($conn, 'customer', $input['customer_id'], $company_id)) {
+            jsonResponse(404, 'Customer not found');
+            return;
+        }
         $val = trim(mysqli_real_escape_string($conn, $input['customer_id']));
         $updates[] = "customer_id = " . ($val === '' ? 'NULL' : "'$val'");
     }
@@ -288,7 +312,7 @@ function deleteWarehouseTransaction($conn, $warehouse_transaction_id, $username,
         reverseJournalForDocument($conn, $company_id, 'warehouse_transaction', $warehouse_transaction_id, $username);
         insertAuditLog($conn, $company_id, 'warehouse_transaction', $warehouse_transaction_id, 'reversed', $username, "reversal: $reversal_id");
         txCommit($conn);
-    } catch (WarehouseStockException $e) {
+    } catch (WarehouseStockException | BusinessRuleException $e) {
         txRollback($conn);
         jsonResponse($e->getCode(), $e->getMessage());
         return;
@@ -309,6 +333,7 @@ $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
 $username   = currentActorId($authUser);
 requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'warehouse_transaction', $method);
+requireModuleView($conn, $authUser['app_role_id'] ?? null, 'warehouse_transaction', $method); // R2-BE-24
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {

@@ -69,6 +69,7 @@ function getAllSuppliers($conn, $company_id, $params) {
 
 function createSupplier($conn, $input, $username, $company_id) {
     $input    = requireMasterInputObject($input);
+    masterTextLimits($conn, 'supplier', $input); // R2-BE-105
     $required = ['supplier_name', 'supplier_origin_id'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -171,6 +172,7 @@ function getDetailSupplier($conn, $supplier_id, $company_id) {
 
 function updateSupplier($conn, $supplier_id, $input, $username, $company_id) {
     $input           = requireMasterInputObject($input);
+    masterTextLimits($conn, 'supplier', $input); // R2-BE-105
     $raw_supplier_id = (string)$supplier_id; // readAuditFields memakai prepared statement, jadi nilai mentah
     $supplier_id     = mysqli_real_escape_string($conn, $supplier_id);
 
@@ -318,6 +320,9 @@ function deleteSupplier($conn, $supplier_id, $username, $company_id) {
         return;
     }
 
+    // R2-BE-104: supplier yang sudah dirujuk dokumen (PO, faktur, pembayaran) tidak boleh dihapus.
+    assertMasterNotInUse($conn, 'supplier', 'supplier_id', $raw_supplier_id, 'Supplier');
+
     $now = date('Y-m-d H:i:s');
 
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".supplier SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$supplier_id' AND company_id = '$company_id'");
@@ -346,7 +351,13 @@ try {
     $company_id = mysqli_real_escape_string($conn, $company_id);
     $username = mysqli_real_escape_string($conn, $username);
 
-    if ($supplier_id) {
+    // R2-BE-105: pulihkan supplier yang sudah dihapus (sama seperti customer dan product).
+    if ($method === 'POST' && $supplier_id && route_param(4) === 'restore') {
+        if (!userHasPermission($conn, $app_role_id, 'master.supplier.update')) {
+            jsonResponse(403, 'You do not have permission to manage this master data');
+        }
+        handleMasterRestore($conn, 'supplier', $supplier_id, $company_id, $username);
+    } elseif ($supplier_id) {
         switch ($method) {
             case 'GET':
                 getDetailSupplier($conn, $supplier_id, $company_id);

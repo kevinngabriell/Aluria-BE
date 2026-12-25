@@ -11,6 +11,37 @@ function emailVerificationPending(array $user_row): bool {
     return empty($user_row['email_verified_at']);
 }
 
+/**
+ * An account that never verified its email and is older than UNVERIFIED_ACCOUNT_TTL_HOURS (R2-BE-45).
+ * Its email is free again: someone else may register with it. $user_row needs email_verified_at and created_at.
+ */
+function isStaleUnverifiedAccount(array $user_row): bool {
+    if (!emailVerificationPending($user_row) || empty($user_row['created_at'])) {
+        return false;
+    }
+    return strtotime((string)$user_row['created_at']) < time() - UNVERIFIED_ACCOUNT_TTL_HOURS * 3600;
+}
+
+/**
+ * Frees the email of a stale unverified account (R2-BE-45). The row is kept for the audit trail; its
+ * email and username become 'released-<user_id>', which no login or registration can match.
+ * Conditional on the account still being unverified, so a verification that lands in parallel wins.
+ * Call inside the caller's transaction.
+ */
+function releaseStaleUnverifiedAccount($conn, string $user_id): bool {
+    $released = 'released-' . $user_id;
+    $stmt = $conn->prepare(
+        "UPDATE " . CORE_SCHEMA . ".app_user SET email = ?, username = ?
+         WHERE user_id = ? AND app_id = ? AND email_verified_at IS NULL"
+    );
+    $app_id = APP_ID;
+    $stmt->bind_param('ssss', $released, $released, $user_id, $app_id);
+    $stmt->execute();
+    $ok = $stmt->affected_rows === 1;
+    $stmt->close();
+    return $ok;
+}
+
 function countRecentEmailVerificationCodes($conn, string $email): int {
     $stmt = $conn->prepare(
         "SELECT COUNT(*) AS cnt FROM " . CORE_SCHEMA . ".otp_codes

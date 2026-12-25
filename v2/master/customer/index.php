@@ -65,6 +65,7 @@ function getAllCustomers($conn, $company_id, $params) {
 
 function createCustomer($conn, $input, $username, $company_id) {
     $input    = requireMasterInputObject($input);
+    masterTextLimits($conn, 'customer', $input); // R2-BE-105
     $required = ['customer_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -141,6 +142,7 @@ function getDetailCustomer($conn, $customer_id, $company_id) {
 
 function updateCustomer($conn, $customer_id, $input, $username, $company_id) {
     $input           = requireMasterInputObject($input);
+    masterTextLimits($conn, 'customer', $input); // R2-BE-105
     $raw_customer_id = (string)$customer_id; // readAuditFields memakai prepared statement, jadi nilai mentah
     $customer_id     = mysqli_real_escape_string($conn, $customer_id);
 
@@ -254,6 +256,9 @@ function deleteCustomer($conn, $customer_id, $username, $company_id) {
         jsonResponse(404, 'Customer not found');
         return;
     }
+
+    // R2-BE-104: pelanggan yang sudah dirujuk dokumen (SO, faktur, pembayaran) tidak boleh dihapus.
+    assertMasterNotInUse($conn, 'customer', 'customer_id', $raw_customer_id, 'Pelanggan');
 
     $now = date('Y-m-d H:i:s');
 

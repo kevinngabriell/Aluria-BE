@@ -11,7 +11,8 @@ require_once __DIR__ . '/db.php';
 //
 // Tanda mengikuti general_journal: amount positif = menambah saldo normal akun.
 //   - Sisi bank (asset): kas masuk (category_type 'debit') = +, kas keluar ('credit') = -.
-//   - Sisi lawan: selalu positif, karena detailnya sudah berupa nilai normal akun.
+//   - Sisi lawan: tanda per baris = (kas keluar) === (saldo normal akun debit), lihat buildVoucherJournalLines().
+//     Contoh: kas keluar untuk beban = +, kas keluar untuk hutang PPh 21 = -.
 // Pembulatan per baris ke sen. Selisih pembulatan dimasukkan ke sisi lawan terbesar, jadi tidak
 // perlu akun selisih kurs untuk voucher.
 
@@ -48,16 +49,24 @@ function buildVoucherJournalLines(string $bank_account_code_id, string $voucher_
     $bank_idr  = roundMoneyHalfUp(bcmul($voucher_amount, $exchange_rate, 6), 2);
     $bank_line = $category_type === 'debit' ? $bank_idr : bcmul($bank_idr, '-1', 2);
 
+    // Tanda per baris (D10): positif bila baris ini menambah saldo normal akunnya. Tanda ditentukan
+    // oleh arah kas (credit = kas keluar) dibandingkan dengan saldo normal akun baris itu, jadi beban
+    // pada kas keluar = +, sedangkan hutang/ekuitas/pendapatan pada kas keluar = -.
     $counters = [];
     foreach ($details as $detail) {
+        $debit_normal = in_array($detail['account_type'], ['asset', 'expense'], true);
+        $sign         = (($category_type === 'credit') === $debit_normal) ? '1' : '-1';
+        $magnitude    = roundMoneyHalfUp(bcmul((string)$detail['amount'], $exchange_rate, 6), 2);
         $counters[] = [
             'account_code_id' => (string)$detail['account_code_id'],
-            'amount'          => roundMoneyHalfUp(bcmul((string)$detail['amount'], $exchange_rate, 6), 2),
-            'debit_normal'    => in_array($detail['account_type'], ['asset', 'expense'], true),
+            'amount'          => bcmul($magnitude, $sign, 2),
+            'debit_normal'    => $debit_normal,
         ];
     }
 
-    // Jumlah dalam bentuk debit-equivalent harus nol. Selisihnya (sen) dibebankan ke sisi lawan terbesar.
+    // Jumlah dalam bentuk debit-equivalent harus nol. Selisihnya (sen) dibebankan ke baris lawan
+    // dengan nilai absolut terbesar. Penyesuaian dilakukan pada nilai bertanda, sehingga arah
+    // debit/kredit baris itu tetap benar.
     $debit_sum = $bank_line;
     foreach ($counters as $counter) {
         $debit_sum = bcadd($debit_sum, $counter['debit_normal'] ? $counter['amount'] : bcmul($counter['amount'], '-1', 2), 2);
@@ -65,7 +74,7 @@ function buildVoucherJournalLines(string $bank_account_code_id, string $voucher_
     if (bccomp($debit_sum, '0', 2) !== 0) {
         $largest = 0;
         foreach ($counters as $i => $counter) {
-            if (bccomp($counter['amount'], $counters[$largest]['amount'], 2) > 0) $largest = $i;
+            if (bccomp(ltrim($counter['amount'], '-'), ltrim($counters[$largest]['amount'], '-'), 2) > 0) $largest = $i;
         }
         $counter = &$counters[$largest];
         $counter['amount'] = $counter['debit_normal']

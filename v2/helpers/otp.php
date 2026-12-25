@@ -38,9 +38,23 @@ function normalizeIndonesianPhone(string $raw): string {
     return $digits;
 }
 
-// Create a new OTP for (identifier, purpose) and return the plain code for delivery.
-// Older unused codes for the same pair are invalidated so only the newest one works.
-function issueOtp(mysqli $conn, string $identifier, string $purpose, string $ip): string {
+/**
+ * The value stored in otp_codes.channel_target for a code sent to $destination (a normalized phone or an
+ * email). It starts with APP_ID, so codes written by another app that shares the table never match (R2-BE-22).
+ * Verify with verifyAndConsumeOtp($conn, $identifier, $purpose, $code, otpChannelBinding($destination)).
+ */
+function otpChannelBinding(string $destination): string {
+    return APP_ID . '|' . $destination;
+}
+
+/**
+ * Creates a new OTP for (identifier, purpose) and returns its id and plain code. Older unused codes
+ * for the same pair are invalidated, so only the newest one works. $channel_target binds the code to
+ * the phone or email it was sent to (verifyAndConsumeOtp() checks it).
+ *
+ * @return array{otp_id: string, code: string}
+ */
+function issueOtpRecord(mysqli $conn, string $identifier, string $purpose, string $ip, ?string $channel_target = null): array {
     $now = date('Y-m-d H:i:s');
 
     $stmt = $conn->prepare(
@@ -57,45 +71,19 @@ function issueOtp(mysqli $conn, string $identifier, string $purpose, string $ip)
     $expire_at = date('Y-m-d H:i:s', strtotime('+10 minutes'));
 
     $stmt = $conn->prepare(
-        "INSERT INTO " . CORE_SCHEMA . ".otp_codes (otp_id, identifier, otp_hash, purpose, expire_at, ip_address, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO " . CORE_SCHEMA . ".otp_codes (otp_id, identifier, channel_target, otp_hash, purpose, expire_at, ip_address, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     );
-    $stmt->bind_param('sssssss', $otp_id, $identifier, $otp_hash, $purpose, $expire_at, $ip, $now);
+    $stmt->bind_param('ssssssss', $otp_id, $identifier, $channel_target, $otp_hash, $purpose, $expire_at, $ip, $now);
     $stmt->execute();
     $stmt->close();
 
-    return $otp_code;
+    return ['otp_id' => $otp_id, 'code' => $otp_code];
 }
 
-// Check a code against the newest unused, unexpired OTP for (identifier, purpose).
-// Returns the otp_id when the code matches, otherwise null. Wrong guesses count toward
-// the 5-attempt cap. The caller must call markOtpUsed() once the guarded action commits.
-function verifyOtp(mysqli $conn, string $identifier, string $purpose, string $otp_code): ?string {
-    $stmt = $conn->prepare(
-        "SELECT otp_id, otp_hash, attempt_count
-         FROM " . CORE_SCHEMA . ".otp_codes
-         WHERE identifier = ? AND purpose = ? AND used_at IS NULL AND expire_at > NOW()
-         ORDER BY created_at DESC
-         LIMIT 1"
-    );
-    $stmt->bind_param('ss', $identifier, $purpose);
-    $stmt->execute();
-    $row = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-
-    if (!$row || (int)$row['attempt_count'] >= 5) {
-        return null;
-    }
-
-    if (!hash_equals((string)$row['otp_hash'], hash_hmac('sha256', $otp_code, OTP_PEPPER))) {
-        $stmt = $conn->prepare("UPDATE " . CORE_SCHEMA . ".otp_codes SET attempt_count = attempt_count + 1 WHERE otp_id = ?");
-        $stmt->bind_param('s', $row['otp_id']);
-        $stmt->execute();
-        $stmt->close();
-        return null;
-    }
-
-    return $row['otp_id'];
+/** Creates a new OTP and returns only the plain code for delivery. See issueOtpRecord(). */
+function issueOtp(mysqli $conn, string $identifier, string $purpose, string $ip): string {
+    return issueOtpRecord($conn, $identifier, $purpose, $ip)['code'];
 }
 
 
@@ -146,7 +134,39 @@ function verifyAndConsumeOtp(mysqli $conn, string $identifier, string $purpose, 
     if (!consumeOtpAttempt($conn, $row['otp_id'])) {
         return new OtpResult(OtpResult::RATE_LIMITED);
     }
-    if (!hash_equals((string)$row['otp_hash'], hash_hmac('sha256', $otp_code, OTP_PEPPER))) {
+    if (!otpCodeMatches((string)$row['otp_hash'], $otp_code)) {
+        return new OtpResult(OtpResult::INVALID);
+    }
+    return new OtpResult(OtpResult::OK, $row['otp_id']);
+}
+
+/** Compares a submitted code with the stored HMAC in constant time (R2-BE-115: one comparison for every flow). */
+function otpCodeMatches(string $stored_hash, string $otp_code): bool {
+    return hash_equals($stored_hash, hash_hmac('sha256', $otp_code, OTP_PEPPER));
+}
+
+/**
+ * Same check as verifyAndConsumeOtp(), for a flow that already knows the otp_id (the owner's login
+ * challenge). Only a live code with the expected purpose passes; the attempt is counted first.
+ */
+function verifyAndConsumeOtpById(mysqli $conn, string $otp_id, string $purpose, string $otp_code): OtpResult {
+    $stmt = $conn->prepare(
+        "SELECT otp_id, otp_hash FROM " . CORE_SCHEMA . ".otp_codes
+         WHERE otp_id = ? AND purpose = ? AND used_at IS NULL AND expire_at > NOW()
+         LIMIT 1"
+    );
+    $stmt->bind_param('ss', $otp_id, $purpose);
+    $stmt->execute();
+    $row = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+    if (!$row) {
+        return new OtpResult(OtpResult::INVALID);
+    }
+    if (!consumeOtpAttempt($conn, $row['otp_id'])) {
+        return new OtpResult(OtpResult::RATE_LIMITED);
+    }
+    if (!otpCodeMatches((string)$row['otp_hash'], $otp_code)) {
         return new OtpResult(OtpResult::INVALID);
     }
     return new OtpResult(OtpResult::OK, $row['otp_id']);

@@ -63,13 +63,30 @@ $failures = 0;
 $passes   = 0;
 
 $run = function (string $env, string $scenario) use (&$failures, &$passes): ?array {
-    $cmd  = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__FILE__) . ' --probe '
-          . escapeshellarg($env) . ' ' . escapeshellarg($scenario) . ' 2>&1';
-    $out  = shell_exec($cmd);
+    // stdout carries only the JSON body. stderr is kept apart, because config.php can print
+    // warnings there (e.g. the OTP_DEFAULT_CODE notice), and those must not break the JSON parse.
+    $proc = proc_open([PHP_BINARY, __FILE__, '--probe', $env, $scenario], [
+        1 => ['pipe', 'w'],
+        2 => ['pipe', 'w'],
+    ], $pipes);
+    if (!is_resource($proc)) {
+        $failures++;
+        echo "FAIL [$scenario]: could not start probe process\n";
+        return null;
+    }
+    $out = stream_get_contents($pipes[1]);
+    $err = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    proc_close($proc);
+
     $body = json_decode((string)$out, true);
     if (!is_array($body)) {
         $failures++;
         echo "FAIL [$scenario]: not JSON: " . trim((string)$out) . "\n";
+        if (trim((string)$err) !== '') {
+            echo "  stderr: " . trim((string)$err) . "\n";
+        }
         return null;
     }
     return $body;

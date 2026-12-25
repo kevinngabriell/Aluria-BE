@@ -19,7 +19,8 @@ function revisePurchaseInvoiceWithItems($conn, $purchase_invoice_id, $input, $us
         $header['invoice_display_number'] = $val;
     }
     if (isset($input['kurs']) && $input['kurs'] !== '') {
-        $header['kurs'] = sqlPositiveDecimal($input['kurs'], 'kurs');
+        // BE-28: kurs dipaksa 1 untuk IDR lewat satu helper (fxKursSqlForCurrency).
+        $header['kurs'] = fxKursSqlForCurrency(getPurchaseInvoiceCurrencyCode($conn, $company_id, $purchase_invoice_id), $input['kurs']);
     }
 
     // ---- Validasi item ----

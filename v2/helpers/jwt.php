@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . '/../config.php';
+require_once __DIR__ . '/auth_cookie.php';
 require_once __DIR__ . '/../../vendor/autoload.php';
 
 use Firebase\JWT\JWT as FirebaseJWT;
@@ -85,11 +86,19 @@ class JWT {
         return $payload;
     }
 
+    /**
+     * Token of the current request. The httpOnly cookie (helpers/auth_cookie.php) is the browser path (D12).
+     * A Bearer header is still accepted for non-browser clients; when both are sent, the header wins.
+     */
     public static function fromRequest(): array {
         $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? '';
-        if (!str_starts_with($auth, 'Bearer ')) {
-            throw new Exception('Authorization header missing or malformed', 401);
+        if (str_starts_with($auth, 'Bearer ')) {
+            return self::decode(substr($auth, 7));
         }
-        return self::decode(substr($auth, 7));
+        $cookie = $_COOKIE[AUTH_COOKIE_NAME] ?? '';
+        if (is_string($cookie) && $cookie !== '') {
+            return self::decode($cookie);
+        }
+        throw new Exception('Authorization header missing or malformed', 401);
     }
 }

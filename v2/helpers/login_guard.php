@@ -43,15 +43,8 @@ function loginBlockReason($conn, array $row): ?array {
         return ['http' => 403, 'error_code' => 'AUTH_006', 'message' => 'Your company account is not active.', 'log_event' => null];
     }
 
-    // Trial habis dan belum dibayar: blokir sampai owner membayar (POST /subscription/owner-checkout).
-    if (isTrialLapsed($conn, (string)$row['company_id'])) {
-        return [
-            'http'       => 403,
-            'error_code' => 'AUTH_007',
-            'message'    => 'The free trial has ended. The account owner must pay to continue.',
-            'log_event'  => 'login_trial_expired',
-        ];
-    }
-
+    // R2-BE-38 / D3: langganan atau trial yang habis TIDAK menolak login. Setelah masa tenggang
+    // (SUBSCRIPTION_GRACE_DAYS) sesi menjadi baca-saja: requireAuth() menolak tulisan dengan
+    // SUB_READ_ONLY, kecuali endpoint langganan. Lihat subscriptionAccessMode().
     return null;
 }

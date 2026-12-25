@@ -72,6 +72,11 @@ function setRequestException(Throwable $e): void {
 }
 
 function flushRequestLog(): void {
+    // The client already has its response. Finish the request first, so the log insert (about 40 ms of
+    // queries on a busy table) does not hold the client or the PHP-FPM worker (R2-BE-47).
+    if (function_exists('fastcgi_finish_request')) {
+        fastcgi_finish_request();
+    }
     $duration_ms  = (int) round((microtime(true) - $GLOBALS['_request_start']) * 1000);
     $http_code    = $GLOBALS['_request_http_code'];
     $outcome      = $http_code < 400 ? 'success' : 'error';

@@ -444,25 +444,28 @@ function approveSalesDelivery($conn, $sales_delivery_id, $input, $username, $com
                     throw new BusinessRuleException('Stok gudang tidak cukup, Surat Jalan belum bisa di-approve: ' . implode(', ', $shortfalls), 409);
                 }
 
-                // BE-TRX-21 (landed cost): rata-rata saldo dihitung SEBELUM stok keluar (saldo belum berubah).
-                $avg_cost = averageUnitCostByProduct($conn, $company_id, array_column($lines, 'product_id'), $location_id);
-
+                // BE-TRX-21 (landed cost): stok keluar memakai harga per item dari movement (FIFO dan rata-rata
+                // bergerak, R2-BE-16). Harga itu disimpan di warehouse_transaction_item lalu dibaca di sini.
+                $stock_out = ['by_product' => [], 'total' => ['fifo' => '0', 'average' => '0']];
                 if (!empty($alloc['items'])) {
-                    createWarehouseStockMovement(
+                    $stock_out_tx = createWarehouseStockMovement(
                         $conn, $company_id, $username, $doc['delivery_date'], 'stock_out',
                         $alloc['items'], 'sales_delivery', $sales_delivery_id,
                         "Sales Delivery {$doc['do_display_number']}"
                     );
+                    $stock_out = warehouseOutflowCostByProduct($conn, (string)$stock_out_tx);
                 }
 
-                // BE-TRX-21 (landed cost): simpan harga per item untuk Sales Profit dan Retur Penjualan.
-                $fifo_cost = fifoUnitCostByProduct($conn, $alloc['items']);
-                foreach ($line_items as $item) {
-                    $pid = (string)($item['product_id'] ?? '');
-                    if ($pid === '' || !isset($item['id'])) continue;
+                // R2-BE-70: item yang dicocokkan lewat nama menyimpan product_id hasil pencocokan, supaya stok dan HPP
+                // mengacu ke produk yang sama. Harga per item disimpan untuk Sales Profit dan Retur Penjualan.
+                foreach ($line_items as $idx => $item) {
+                    if (!isset($item['id'])) continue;
+                    $pid = (string)($lines[$idx]['product_id'] ?? '');
+                    if ($pid === '') continue;
+                    $unit = $stock_out['by_product'][$pid] ?? ['fifo' => null, 'average' => null];
                     dbExec($conn, "UPDATE " . APP_SCHEMA . ".sales_delivery_item
-                        SET unit_cost_fifo = ?, unit_cost_average = ? WHERE id = ?",
-                        [$fifo_cost[$pid] ?? null, $avg_cost[$pid] ?? null, $item['id']]);
+                        SET product_id = COALESCE(product_id, ?), unit_cost_fifo = ?, unit_cost_average = ? WHERE id = ?",
+                        [$pid, $unit['fifo'], $unit['average'], $item['id']]);
                 }
 
                 // BE-TRX-21 (persediaan): HPP = biaya barang yang benar-benar keluar, sesuai metode perusahaan.
@@ -471,16 +474,10 @@ function approveSalesDelivery($conn, $sales_delivery_id, $input, $username, $com
                         throw new BusinessRuleException('HPP belum bisa dihitung, produk tanpa master atau stok kurang: '
                             . implode(', ', array_merge($unmatched, $shortfalls)), 409);
                     }
-                    $cost_by_product = getLandedCostMethod($conn, $company_id) === 'fifo' ? $fifo_cost : $avg_cost;
-                    $total_cost = bcadd('0', '0', 6);
-                    foreach ($lines as $idx => $line) {
-                        $pid  = (string)$line['product_id'];
-                        $unit = $cost_by_product[$pid] ?? null;
-                        if ($unit === null) {
-                            throw new BusinessRuleException('Harga beli ' . $line_items[$idx]['product_name']
-                                . ' belum diketahui (lot stok tanpa harga beli). Isi harga lewat PR, atau pakai metode manual', 409);
-                        }
-                        $total_cost = bcadd($total_cost, bcmul((string)$line['quantity'], (string)$unit, 6), 6);
+                    $method     = getLandedCostMethod($conn, $company_id);
+                    $total_cost = $stock_out['total'][$method] ?? null;
+                    if ($total_cost === null) {
+                        throw new BusinessRuleException('Harga beli barang Surat Jalan belum diketahui (lot stok tanpa harga beli). Isi harga lewat PR, atau pakai metode manual', 409);
                     }
                     postInventoryMovementJournal($conn, $company_id, $doc['delivery_date'],
                         "HPP - Sales Delivery {$doc['do_display_number']}", 'sales_delivery', $sales_delivery_id,

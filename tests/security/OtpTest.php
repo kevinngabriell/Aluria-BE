@@ -12,11 +12,11 @@ class OtpTest extends DbTestCase {
     public function testCorrectCodeWorksOnceOnly(): void {
         $code = issueOtp(self::$db, self::PHONE, self::PURPOSE, '127.0.0.1');
 
-        $otpId = verifyOtp(self::$db, self::PHONE, self::PURPOSE, $code);
-        $this->assertNotNull($otpId);
-        self::assertTrue(markOtpUsed(self::$db, $otpId, date("Y-m-d H:i:s")));
+        $result = verifyAndConsumeOtp(self::$db, self::PHONE, self::PURPOSE, $code);
+        $this->assertSame(OtpResult::OK, $result->status);
+        self::assertTrue(markOtpUsed(self::$db, $result->otp_id, date("Y-m-d H:i:s")));
 
-        $this->assertNull(verifyOtp(self::$db, self::PHONE, self::PURPOSE, $code),
+        $this->assertSame(OtpResult::INVALID, verifyAndConsumeOtp(self::$db, self::PHONE, self::PURPOSE, $code)->status,
             'A code must not verify again after it was used');
     }
 
@@ -25,31 +25,33 @@ class OtpTest extends DbTestCase {
         $wrong = $code === '000000' ? '111111' : '000000';
 
         for ($i = 0; $i < 5; $i++) {
-            $this->assertNull(verifyOtp(self::$db, self::PHONE, self::PURPOSE, $wrong));
+            $this->assertSame(OtpResult::INVALID, verifyAndConsumeOtp(self::$db, self::PHONE, self::PURPOSE, $wrong)->status);
         }
 
-        $this->assertNull(verifyOtp(self::$db, self::PHONE, self::PURPOSE, $code),
+        $this->assertSame(OtpResult::RATE_LIMITED, verifyAndConsumeOtp(self::$db, self::PHONE, self::PURPOSE, $code)->status,
             'After 5 wrong attempts the correct code must no longer work');
     }
 
     public function testReissuingInvalidatesThePreviousCode(): void {
         $first = issueOtp(self::$db, self::PHONE, self::PURPOSE, '127.0.0.1');
-        $second = issueOtp(self::$db, self::PHONE, self::PURPOSE, '127.0.0.1');
-        while ($second === $first) {
-            // 1 in 10^6 chance per attempt; retry so the assertion stays meaningful.
+        // Codes are random 6-digit values. The loop is bounded: with a fixed code (OTP_DEFAULT_CODE) it
+        // used to spin forever and write hundreds of thousands of rows (R2-BE-21).
+        $second = $first;
+        for ($i = 0; $i < 20 && $second === $first; $i++) {
             $second = issueOtp(self::$db, self::PHONE, self::PURPOSE, '127.0.0.1');
         }
+        $this->assertNotSame($first, $second, 'Two issued codes must differ (test setup)');
 
-        $this->assertNull(verifyOtp(self::$db, self::PHONE, self::PURPOSE, $first),
+        $this->assertSame(OtpResult::INVALID, verifyAndConsumeOtp(self::$db, self::PHONE, self::PURPOSE, $first)->status,
             'Only the newest code may be valid');
-        $this->assertNotNull(verifyOtp(self::$db, self::PHONE, self::PURPOSE, $second));
+        $this->assertSame(OtpResult::OK, verifyAndConsumeOtp(self::$db, self::PHONE, self::PURPOSE, $second)->status);
     }
 
     public function testExpiredCodeIsRejected(): void {
         $code = issueOtp(self::$db, self::PHONE, self::PURPOSE, '127.0.0.1');
         self::$db->query("UPDATE movira_core_test.otp_codes SET expire_at = DATE_SUB(NOW(), INTERVAL 1 MINUTE)");
 
-        $this->assertNull(verifyOtp(self::$db, self::PHONE, self::PURPOSE, $code));
+        $this->assertSame(OtpResult::INVALID, verifyAndConsumeOtp(self::$db, self::PHONE, self::PURPOSE, $code)->status);
     }
 
     public function testCodeIsStoredAsHmacNotPlaintext(): void {

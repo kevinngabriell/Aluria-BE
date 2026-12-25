@@ -120,8 +120,9 @@ function requireApprovalStepUp($conn, string $userId, ?string $appRoleId, string
     $code       = trim((string)($input['approval_otp'] ?? ''));
 
     if ($code !== '') {
-        $otpId = verifyOtp($conn, $identifier, APPROVAL_OTP_PURPOSE, $code);
-        if ($otpId === null || !consumeApprovalOtp($conn, $otpId)) {
+        // Atomic attempt count (verifyAndConsumeOtp), then single-use consumption below (R2-BE-49).
+        $otp = verifyAndConsumeOtp($conn, $identifier, APPROVAL_OTP_PURPOSE, $code);
+        if ($otp->status !== OtpResult::OK || !consumeApprovalOtp($conn, $otp->otp_id)) {
             return ['code' => 403, 'message' => 'Invalid or expired verification code', 'error' => 'APPROVAL_OTP_INVALID'];
         }
         return null;

@@ -70,3 +70,22 @@ function respond(int $code, string $message, $data = [], ?string $error_code = n
     echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
 }
+
+/**
+ * Runs $fn after the response has been sent to the client (PHP-FPM: fastcgi_finish_request()).
+ * Used for slow side work such as sending an OTP over WhatsApp or SMTP, so the response time does
+ * not depend on whether the account exists or on the mail server (R2-BE-43, R2-BE-44), and for the
+ * request log write (R2-BE-47). Without FPM it simply runs at shutdown.
+ */
+function runAfterResponse(callable $fn): void {
+    register_shutdown_function(static function () use ($fn): void {
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        }
+        try {
+            $fn();
+        } catch (Throwable $e) {
+            error_log('[after-response] ' . $e->getMessage());
+        }
+    });
+}

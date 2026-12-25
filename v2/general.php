@@ -8,8 +8,10 @@ require_once __DIR__ . '/helpers/pagination.php';      // BE-TRX-23: resolveList
 require_once __DIR__ . '/helpers/sql_numeric.php';
 require_once __DIR__ . '/helpers/tenant_guard.php'; // BE-TRX-15
 require_once __DIR__ . '/helpers/permission.php';
+require_once __DIR__ . '/helpers/subscription.php'; // R2-BE-38: subscriptionAccessMode() for requireAuth()
 require_once __DIR__ . '/helpers/route.php';
 require_once __DIR__ . '/helpers/validation.php';
+require_once __DIR__ . '/helpers/business_rule.php'; // BusinessRuleException -> its HTTP code (set_exception_handler below)
 
 // CORS is owned by nginx only (dev: /opt/homebrew/etc/nginx/servers/venken-api-local.conf,
 // prod: deploy/nginx/venken-api-cors.conf). PHP must not send Access-Control-* headers:
@@ -35,6 +37,13 @@ $uri_for_log = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?? '/';
 initRequestLogger($uri_for_log);
 
 set_exception_handler(function (Throwable $e): void {
+    // Business rule errors carry their HTTP code (409, 422, ...). They are not server faults (R2-BE-82).
+    if ($e instanceof BusinessRuleException) {
+        $http_code = $e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 409;
+        setRequestException($e);
+        setRequestOutcome($http_code, defaultErrorCode($http_code), $e->getMessage());
+        errorResponse($http_code, $e->getMessage());
+    }
     if ($e instanceof Exception && ($e->getCode() === 401 || $e->getCode() === 403)) {
         $http_code = $e->getCode();
         setRequestException($e);
@@ -106,6 +115,16 @@ function requireAuth(): array {
         if (!sessionAllowsRequest(getConn(), $payload, (int)$state['token_version'])) {
             throw new Exception('Session is no longer valid. Please log in again.', 401);
         }
+        // R2-BE-38 / D3: after the subscription grace period the company is read-only. Reads stay open;
+        // writes answer 403 SUB_READ_ONLY, except the subscription (paying) and auth endpoints.
+        $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+        if (!in_array($method, ['GET', 'HEAD', 'OPTIONS'], true) && !in_array(Route::param(2), ['subscription', 'auth'], true)) {
+            $access = subscriptionAccessMode(getConn(), (string)$state['company_id']);
+            if ($access['mode'] === 'read_only') {
+                $GLOBALS['_request_error_code'] = SUBSCRIPTION_READ_ONLY_ERROR_CODE;
+                throw new Exception('Your subscription has ended. The account is read-only until it is renewed.', 403);
+            }
+        }
 
         // Role, position and company come from the DB, not the token. A role change
         // or company move applies on the next request instead of after the token expires.
@@ -118,9 +137,20 @@ function requireAuth(): array {
 
         setRequestActor($payload);
         return $payload;
+    } catch (mysqli_sql_exception $e) {
+        // A database failure is not a bad session (R2-BE-23): answer 503 with a generic message.
+        // The SQL text stays in the log only.
+        error_log('[requireAuth] database error: ' . $e->getMessage());
+        setRequestException($e);
+        setRequestOutcome(503, 'ERR_DATABASE', 'Service temporarily unavailable. Please retry.');
+        errorResponse(503, 'Service temporarily unavailable. Please retry.');
     } catch (Exception $e) {
         $code = $e->getCode();
         $http_code = is_int($code) && $code >= 400 && $code < 600 ? $code : 401;
+        if ($http_code === 401) {
+            // The session is no longer valid: drop the browser's cookie too (D12).
+            clearAuthCookie();
+        }
         setRequestException($e);
         setRequestOutcome($http_code, 'ERR_AUTH', $e->getMessage());
         errorResponse($http_code, $e->getMessage());

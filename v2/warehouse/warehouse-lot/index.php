@@ -4,6 +4,7 @@ require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/warehouse_stock.php';
 
 function getAllWarehouseLots($conn, $company_id, $params) {
     $paging = resolveListPaging($params);
@@ -158,10 +159,19 @@ function getDetailWarehouseLot($conn, $warehouse_lot_id, $company_id) {
 function updateWarehouseLot($conn, $warehouse_lot_id, $input, $username, $company_id) {
     $warehouse_lot_id = mysqli_real_escape_string($conn, $warehouse_lot_id);
 
-    $check = mysqli_query($conn, "SELECT beginning_balance, end_balance FROM " . APP_SCHEMA . ".warehouse_lot WHERE id = '$warehouse_lot_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+    $check = mysqli_query($conn, "SELECT beginning_balance, end_balance, location_id, lot_date FROM " . APP_SCHEMA . ".warehouse_lot WHERE id = '$warehouse_lot_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     $current = $check ? mysqli_fetch_assoc($check) : null;
     if (!$current) {
         jsonResponse(404, 'Warehouse lot not found');
+        return;
+    }
+
+    // R2-BE-98: lokasi dan tanggal lot tidak boleh diubah selama masih ada saldo. Perpindahan stok lewat transfer,
+    // supaya tercatat dan urutan FIFO tidak bisa diatur dari sini.
+    $location_changed = isset($input['location_id']) && trim((string)$input['location_id']) !== (string)($current['location_id'] ?? '');
+    $lot_date_changed = isset($input['lot_date']) && substr((string)$input['lot_date'], 0, 10) !== substr((string)$current['lot_date'], 0, 10);
+    if (($location_changed || $lot_date_changed) && bccomp((string)$current['end_balance'], '0', QTY_SCALE) !== 0) {
+        jsonResponse(409, 'Lokasi dan tanggal lot hanya bisa diubah saat saldo nol. Pindahkan stok lewat transfer');
         return;
     }
 
@@ -242,7 +252,7 @@ function deleteWarehouseLot($conn, $warehouse_lot_id, $username, $company_id) {
 function releaseWarehouseLotQc($conn, $warehouse_lot_id, $username, $company_id) {
     $warehouse_lot_id = mysqli_real_escape_string($conn, $warehouse_lot_id);
 
-    $check = mysqli_query($conn, "SELECT qc_status FROM " . APP_SCHEMA . ".warehouse_lot WHERE id = '$warehouse_lot_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+    $check = mysqli_query($conn, "SELECT qc_status, product_id, location_id FROM " . APP_SCHEMA . ".warehouse_lot WHERE id = '$warehouse_lot_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($check) === 0) {
         jsonResponse(404, 'Warehouse lot not found');
         return;
@@ -256,6 +266,10 @@ function releaseWarehouseLotQc($conn, $warehouse_lot_id, $username, $company_id)
     $now = date('Y-m-d H:i:s');
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot SET qc_status = 'passed', updated_by = '$username', updated_at = '$now' WHERE id = '$warehouse_lot_id' AND company_id = '$company_id'");
     insertAuditLog($conn, $company_id, 'warehouse_lot', $warehouse_lot_id, 'qc_released', $username);
+    // R2-BE-102: stok yang baru tersedia ikut dihitung untuk peringatan titik pemesanan ulang.
+    if (!empty($lot['location_id'])) {
+        checkReorderPointAndNotify($conn, $company_id, $lot['product_id'], $lot['location_id'], $username);
+    }
     jsonResponse(200, 'Warehouse lot QC released successfully');
 }
 
@@ -266,6 +280,7 @@ $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
 $username    = currentActorId($authUser);
 requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'warehouse_lot', $method);
+requireModuleView($conn, $authUser['app_role_id'] ?? null, 'warehouse_lot', $method); // R2-BE-24
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {

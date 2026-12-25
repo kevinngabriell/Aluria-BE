@@ -5,6 +5,7 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/notification.php';
+require_once __DIR__ . '/../../helpers/plan_limits.php'; // R2-BE-50
 
 const EMPLOYEE_ACCOUNT_STATUSES = ['pending', 'waiting_payment', 'verified', 'suspended', 'disabled', 'rejected'];
 
@@ -138,11 +139,20 @@ function approveEmployee($conn, $user_id, $username, $company_id) {
     }
 
     $now = date('Y-m-d H:i:s');
-    mysqli_query($conn, "UPDATE " . CORE_SCHEMA . ".app_user
-            SET account_status = 'verified', approved_by_user_id = '$username', approved_at = '$now',
-                updated_by = '$username', updated_at = '$now'
-            WHERE user_id = '$user_id' AND company_id = '$company_id'");
-    insertAuditLog($conn, $company_id, 'employee', $user_id, 'approved', $username);
+    // R2-BE-50: menyetujui karyawan menambah satu pengguna aktif. Batas paket dicek di transaksi yang sama.
+    $conn->begin_transaction();
+    try {
+        assertUserLimitAvailable($conn, $company_id); // 409 bila batas paket sudah penuh (TBD, lihat helpers/plan_limits.php)
+        mysqli_query($conn, "UPDATE " . CORE_SCHEMA . ".app_user
+                SET account_status = 'verified', approved_by_user_id = '$username', approved_at = '$now',
+                    updated_by = '$username', updated_at = '$now'
+                WHERE user_id = '$user_id' AND company_id = '$company_id'");
+        insertAuditLog($conn, $company_id, 'employee', $user_id, 'approved', $username);
+        $conn->commit();
+    } catch (Throwable $e) {
+        $conn->rollback();
+        throw $e;
+    }
 
     $approver_name = resolveDisplayName($conn, $username);
     notify($conn, [
@@ -198,6 +208,158 @@ function rejectEmployee($conn, $user_id, $input, $username, $company_id) {
     jsonResponse(200, 'Employee rejected successfully');
 }
 
+// R2-BE-25: suspend, reactivate, and change the role of an employee. One transaction does the
+// status or role change, bumps token_version (every access token stops at the next request), and
+// revokes every app_session row of that user. Rules:
+//   - an actor cannot change their own account;
+//   - the last verified Business Owner of a company cannot be suspended or moved to another role;
+//   - only a Business Owner can grant the Business Owner role;
+//   - suspend needs 'verified', reactivate needs 'suspended', role change needs 'verified' or 'suspended'.
+const EMPLOYEE_OWNER_ROLE_NAME = 'Business Owner';
+
+function isBusinessOwnerRole($conn, string $app_role_id): bool {
+    $stmt = $conn->prepare("SELECT role_name FROM " . CORE_SCHEMA . ".app_role WHERE app_role_id = ? AND app_id = ? LIMIT 1");
+    $app_id = APP_ID;
+    $stmt->bind_param('ss', $app_role_id, $app_id);
+    $stmt->execute();
+    $row = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    return $row !== null && $row['role_name'] === EMPLOYEE_OWNER_ROLE_NAME;
+}
+
+function changeEmployeeAccess($conn, string $target_id, string $company_id, string $actor_id, string $action, array $input): void {
+    $app_id = APP_ID;
+    $now    = date('Y-m-d H:i:s');
+    $notes  = isset($input['notes']) && trim((string)$input['notes']) !== '' ? trim((string)$input['notes']) : null;
+    $new_role_id = null;
+
+    if ($action === 'role') {
+        $new_role_id = trim((string)($input['app_role_id'] ?? ''));
+        if ($new_role_id === '') {
+            jsonResponse(400, 'app_role_id is required');
+            return;
+        }
+    }
+
+    $conn->begin_transaction();
+    try {
+        $stmt = $conn->prepare("SELECT user_id, account_status, app_role_id FROM " . CORE_SCHEMA . ".app_user
+            WHERE user_id = ? AND company_id = ? AND app_id = ? LIMIT 1 FOR UPDATE");
+        $stmt->bind_param('sss', $target_id, $company_id, $app_id);
+        $stmt->execute();
+        $target = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+        if (!$target) {
+            $conn->rollback();
+            jsonResponse(404, 'Employee not found');
+            return;
+        }
+        if ($target_id === $actor_id) {
+            $conn->rollback();
+            jsonResponse(409, 'You cannot change your own account');
+            return;
+        }
+
+        $status = $target['account_status'];
+        $allowed_status = match ($action) {
+            'suspend'  => ['verified'],
+            'activate' => ['suspended'],
+            'role'     => ['verified', 'suspended'],
+        };
+        if (!in_array($status, $allowed_status, true)) {
+            $conn->rollback();
+            jsonResponse(409, "Employee status '$status' cannot be changed with action '$action'");
+            return;
+        }
+
+        $target_is_owner = $target['app_role_id'] !== null && isBusinessOwnerRole($conn, (string)$target['app_role_id']);
+        $stmt = $conn->prepare("SELECT app_role_id FROM " . CORE_SCHEMA . ".app_user WHERE user_id = ? AND app_id = ? LIMIT 1");
+        $stmt->bind_param('ss', $actor_id, $app_id);
+        $stmt->execute();
+        $actor_row = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+        $actor_is_owner = $actor_row !== null && $actor_row['app_role_id'] !== null && isBusinessOwnerRole($conn, (string)$actor_row['app_role_id']);
+
+        $new_is_owner = false;
+        if ($action === 'role') {
+            $stmt = $conn->prepare("SELECT app_role_id FROM " . CORE_SCHEMA . ".app_role WHERE app_role_id = ? AND app_id = ? LIMIT 1");
+            $stmt->bind_param('ss', $new_role_id, $app_id);
+            $stmt->execute();
+            $role_exists = $stmt->get_result()->fetch_assoc() !== null;
+            $stmt->close();
+            if (!$role_exists) {
+                $conn->rollback();
+                jsonResponse(400, 'Role not found for this application');
+                return;
+            }
+            $new_is_owner = isBusinessOwnerRole($conn, $new_role_id);
+            if ($new_is_owner && !$actor_is_owner) {
+                $conn->rollback();
+                jsonResponse(403, 'Only a Business Owner can grant the Business Owner role');
+                return;
+            }
+        }
+
+        // Last-owner guard: lock the other verified owners, and refuse if none would remain.
+        $losing_owner = $target_is_owner && $status === 'verified'
+            && ($action === 'suspend' || ($action === 'role' && !$new_is_owner));
+        if ($losing_owner) {
+            $stmt = $conn->prepare("SELECT u.user_id FROM " . CORE_SCHEMA . ".app_user u
+                JOIN " . CORE_SCHEMA . ".app_role r ON r.app_role_id = u.app_role_id
+                WHERE u.company_id = ? AND u.app_id = ? AND u.account_status = 'verified'
+                  AND r.role_name = ? AND u.user_id <> ? FOR UPDATE");
+            $owner_role = EMPLOYEE_OWNER_ROLE_NAME;
+            $stmt->bind_param('ssss', $company_id, $app_id, $owner_role, $target_id);
+            $stmt->execute();
+            $others = $stmt->get_result()->num_rows;
+            $stmt->close();
+            if ($others === 0) {
+                $conn->rollback();
+                jsonResponse(409, 'The last Business Owner of the company cannot be suspended or moved to another role');
+                return;
+            }
+        }
+
+        if ($action === 'suspend') {
+            $stmt = $conn->prepare("UPDATE " . CORE_SCHEMA . ".app_user SET account_status = 'suspended', updated_by = ?, updated_at = ? WHERE user_id = ? AND app_id = ?");
+            $stmt->bind_param('ssss', $actor_id, $now, $target_id, $app_id);
+        } elseif ($action === 'activate') {
+            $stmt = $conn->prepare("UPDATE " . CORE_SCHEMA . ".app_user SET account_status = 'verified', updated_by = ?, updated_at = ? WHERE user_id = ? AND app_id = ?");
+            $stmt->bind_param('ssss', $actor_id, $now, $target_id, $app_id);
+        } else {
+            $stmt = $conn->prepare("UPDATE " . CORE_SCHEMA . ".app_user SET app_role_id = ?, updated_by = ?, updated_at = ? WHERE user_id = ? AND app_id = ?");
+            $stmt->bind_param('sssss', $new_role_id, $actor_id, $now, $target_id, $app_id);
+        }
+        $stmt->execute();
+        $stmt->close();
+
+        // Every token of this user stops at the next request, and every device session is closed.
+        revokeUserSessions($conn, $target_id);
+        $stmt = $conn->prepare("UPDATE " . CORE_SCHEMA . ".app_session SET revoked_at = ?
+            WHERE user_id = ? AND app_id = ? AND revoked_at IS NULL");
+        $stmt->bind_param('sss', $now, $target_id, $app_id);
+        $stmt->execute();
+        $stmt->close();
+
+        $audit_action = match ($action) {
+            'suspend'  => 'suspended',
+            'activate' => 'reactivated',
+            'role'     => 'role_changed',
+        };
+        $changes = $action === 'role'
+            ? json_encode(['from' => $target['app_role_id'], 'to' => $new_role_id])
+            : json_encode(['from' => $status, 'to' => $action === 'suspend' ? 'suspended' : 'verified']);
+        insertAuditLog($conn, $company_id, 'employee', $target_id, $audit_action, $actor_id, $notes, $changes);
+
+        $conn->commit();
+    } catch (Throwable $e) {
+        $conn->rollback();
+        throw $e;
+    }
+
+    jsonResponse(200, 'Employee access updated', ['user_id' => $target_id, 'action' => $action]);
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
@@ -238,6 +400,23 @@ try {
                     jsonResponse(403, 'You do not have permission to reject employees');
                 }
                 rejectEmployee($conn, $user_id, $input, $username, $company_id);
+                break;
+            case 'suspend':
+            case 'activate':
+                // R2-BE-25: PATCH /hr/employee/{id}/suspend and /activate.
+                if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $app_role_id, 'settings.users.set_status')) {
+                    jsonResponse(403, 'You do not have permission to change employee status');
+                }
+                changeEmployeeAccess($conn, $user_id, (string)$authUser['company_id'], currentActorId($authUser), $sub_action, $input);
+                break;
+            case 'role':
+                // R2-BE-25: PATCH /hr/employee/{id}/role with body { app_role_id }.
+                if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $app_role_id, 'settings.users.assign_role')) {
+                    jsonResponse(403, 'You do not have permission to assign employee roles');
+                }
+                changeEmployeeAccess($conn, $user_id, (string)$authUser['company_id'], currentActorId($authUser), 'role', $input);
                 break;
             default:
                 jsonResponse(404, 'Route not found');

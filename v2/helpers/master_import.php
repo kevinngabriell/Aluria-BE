@@ -40,6 +40,7 @@ const MASTER_IMPORT_SPECS = [
         'name_column'  => 'product_name',
         'audit_module' => 'product',
         'import'       => true,
+        'unique'       => ['product_code'], // R2-BE-105: kode ganda ditolak, sama seperti nama
         'columns'      => [
             'product_name' => ['type' => 'text', 'max' => 255, 'required' => true],
             'product_code' => ['type' => 'text', 'max' => 100],
@@ -62,15 +63,29 @@ function masterImportSpec(string $master): array {
     return MASTER_IMPORT_SPECS[$master];
 }
 
+/**
+ * R2-BE-105: pemisah kolom dari baris header. Excel berbahasa Indonesia menyimpan CSV dengan titik koma.
+ * Dipilih pemisah yang paling sering muncul di baris pertama; tanpa pemisah apa pun dipakai koma.
+ */
+function masterImportDetectDelimiter(string $csv): string {
+    $first_line = strtok(ltrim($csv), "\r\n");
+    if ($first_line === false) return ',';
+    $counts = [',' => substr_count($first_line, ','), ';' => substr_count($first_line, ';'), "\t" => substr_count($first_line, "\t")];
+    arsort($counts);
+    $best = array_key_first($counts);
+    return $counts[$best] > 0 ? (string)$best : ',';
+}
+
 /** Membaca CSV (dengan tanda kutip dan baris baru di dalam sel). Baris pertama adalah header. */
 function masterImportParseCsv(string $csv): array {
     $csv = str_replace("\xEF\xBB\xBF", '', $csv); // BOM dari Excel
+    $delimiter = masterImportDetectDelimiter($csv);
     $fh  = fopen('php://temp', 'r+');
     fwrite($fh, $csv);
     rewind($fh);
 
     $rows = [];
-    while (($cells = fgetcsv($fh, null, ',', '"', '')) !== false) { // escape kosong: RFC 4180
+    while (($cells = fgetcsv($fh, null, $delimiter, '"', '')) !== false) { // escape kosong: RFC 4180
         if ($cells === [null]) {
             continue; // baris kosong
         }
@@ -146,6 +161,18 @@ function masterImportPlan($conn, string $company_id, array $spec, string $csv): 
         $existing[$row['n']] = true;
     }
 
+    // R2-BE-105: kolom kode (mis. product_code) juga tidak boleh ganda, di file maupun di master aktif.
+    $unique_existing = [];
+    $unique_seen     = [];
+    foreach ($spec['unique'] ?? [] as $unique_column) {
+        $unique_existing[$unique_column] = [];
+        $unique_seen[$unique_column]     = [];
+        foreach (dbAll($conn, "SELECT LOWER(TRIM($unique_column)) AS n FROM " . APP_SCHEMA . ".{$spec['table']}
+                WHERE company_id = ? AND deleted_at IS NULL AND $unique_column IS NOT NULL AND TRIM($unique_column) <> ''", [$company_id]) as $row) {
+            $unique_existing[$unique_column][$row['n']] = true;
+        }
+    }
+
     $valid = [];
     $seen  = [];
     foreach ($parsed['rows'] as $index => $cells) {
@@ -174,6 +201,16 @@ function masterImportPlan($conn, string $company_id, array $spec, string $csv): 
                 $row_errors[] = "$name_column sudah ada di master";
             }
             $seen[$key] = $row_no;
+        }
+        foreach ($unique_existing as $unique_column => $existing_keys) {
+            $unique_key = mb_strtolower(trim((string)($data[$unique_column] ?? '')));
+            if ($unique_key === '') continue;
+            if (isset($unique_seen[$unique_column][$unique_key])) {
+                $row_errors[] = "$unique_column sama dengan baris {$unique_seen[$unique_column][$unique_key]} di file ini";
+            } elseif (isset($existing_keys[$unique_key])) {
+                $row_errors[] = "$unique_column sudah ada di master";
+            }
+            $unique_seen[$unique_column][$unique_key] = $row_no;
         }
 
         if ($row_errors) {

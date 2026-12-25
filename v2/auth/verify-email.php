@@ -32,8 +32,11 @@ function verifyEmail($conn, array $input): void {
         return;
     }
 
-    $ip = getUserIP();
-    if (checkRateLimitByIP($conn, $ip, 'verify_email_failed', 20, 60) || checkRateLimitByEmail($conn, $email, 'verify_email_failed', 10, 60)) {
+    // Counted before any work, so parallel guesses cannot pass the limit (R2-BE-26).
+    $ip            = getUserIP();
+    $ip_limited    = consumeRateLimit($conn, 'verify_email:ip:' . $ip, 20, 60);
+    $email_limited = consumeRateLimit($conn, 'verify_email:email:' . $email, 10, 60);
+    if ($ip_limited || $email_limited) {
         authResponse(429, 'Too many attempts. Please try again later.', 'RATE_003');
         return;
     }
@@ -48,30 +51,24 @@ function verifyEmail($conn, array $input): void {
     $user = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    $stmt = $conn->prepare(
-        "SELECT otp_id, otp_hash FROM " . CORE_SCHEMA . ".otp_codes
-         WHERE identifier = ? AND purpose = 'verify_email' AND used_at IS NULL AND expire_at > NOW()
-         ORDER BY created_at DESC LIMIT 1"
-    );
-    $stmt->bind_param('s', $email);
-    $stmt->execute();
-    $otp_row = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-
-    if (!$user || !$otp_row) {
-        writeAuthLog($conn, 'verify_email_failed', $user['user_id'] ?? null, $email);
+    if (!$user) {
+        writeAuthLog($conn, 'verify_email_failed', null, $email);
         authResponse(400, 'Invalid or expired verification code.', 'EMAIL_002');
         return;
     }
-    if (!consumeOtpAttempt($conn, $otp_row['otp_id'])) {
+
+    // Shared OTP check (helpers/otp.php, R2-BE-115): counted atomically, then compared in constant time.
+    $otp = verifyAndConsumeOtp($conn, $email, 'verify_email', $otp_code);
+    if ($otp->status === OtpResult::RATE_LIMITED) {
         authResponse(429, 'Too many attempts. Request a new code.', 'EMAIL_003');
         return;
     }
-    if ($otp_row['otp_hash'] !== hash_hmac('sha256', $otp_code, OTP_PEPPER)) {
+    if ($otp->status !== OtpResult::OK) {
         writeAuthLog($conn, 'verify_email_failed', $user['user_id'], $email);
         authResponse(400, 'Invalid or expired verification code.', 'EMAIL_002');
         return;
     }
+    $otp_row = ['otp_id' => $otp->otp_id];
 
     if (!emailVerificationPending($user)) {
         authResponse(200, 'Email is already verified.', null, ['email_verified' => true]);

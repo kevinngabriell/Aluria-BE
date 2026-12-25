@@ -31,8 +31,10 @@ function consumeRateLimit($conn, string $scope, int $max, int $window_minutes): 
     $count = $is_new_row ? 1 : (int)$conn->query('SELECT LAST_INSERT_ID()')->fetch_row()[0];
 
     // Occasional cleanup of windows older than a day, so the table does not grow forever.
+    // Bounded (LIMIT 500) and index-backed (window_start, migration 2026-12-25_rate_limit_counter_window_index.sql),
+    // so one request never scans or locks the whole table (R2-BE-46).
     if (random_int(1, 100) === 1) {
-        $stmt = $conn->prepare("DELETE FROM " . CORE_SCHEMA . ".rate_limit_counter WHERE window_start < ?");
+        $stmt = $conn->prepare("DELETE FROM " . CORE_SCHEMA . ".rate_limit_counter WHERE window_start < ? LIMIT 500");
         $cutoff = time() - 86400;
         $stmt->bind_param('i', $cutoff);
         $stmt->execute();
@@ -42,9 +44,41 @@ function consumeRateLimit($conn, string $scope, int $max, int $window_minutes): 
     return $count > $max;
 }
 
+/**
+ * Gives back one unit taken by consumeRateLimit() in the current window. Used when an attempt that was
+ * counted turns out to be legitimate (e.g. a successful login after the counter was taken before the
+ * password check). Never goes below zero.
+ */
+function releaseRateLimit($conn, string $scope, int $window_minutes): void {
+    $window_seconds = $window_minutes * 60;
+    $window_start   = intdiv(time(), $window_seconds) * $window_seconds;
+    $stmt = $conn->prepare(
+        "UPDATE " . CORE_SCHEMA . ".rate_limit_counter SET cnt = cnt - 1
+         WHERE scope_key = ? AND window_start = ? AND cnt > 0"
+    );
+    $stmt->bind_param('si', $scope, $window_start);
+    $stmt->execute();
+    $stmt->close();
+}
+
+/** Current count of a scope in the window, without counting this call. */
+function currentRateLimitCount($conn, string $scope, int $window_minutes): int {
+    $window_seconds = $window_minutes * 60;
+    $window_start   = intdiv(time(), $window_seconds) * $window_seconds;
+    $stmt = $conn->prepare(
+        "SELECT cnt FROM " . CORE_SCHEMA . ".rate_limit_counter WHERE scope_key = ? AND window_start = ? LIMIT 1"
+    );
+    $stmt->bind_param('si', $scope, $window_start);
+    $stmt->execute();
+    $row = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    return (int)($row['cnt'] ?? 0);
+}
+
 // LEGACY: check-then-act over the audit `log` table. Racy: the row is written only after the request
-// finishes, so parallel requests all pass. New code must use consumeRateLimit(). Still used by
-// login.php, send-otp.php, forgot-password.php and subscription/public.php (see BE-CORE-08 follow-up).
+// finishes, so parallel requests all pass. New code must use consumeRateLimit(). Still used only by
+// profile/index.php and subscription/public.php (R2-BE-26: login, send-otp, forgot-password and verify-email
+// moved to consumeRateLimit()).
 function checkRateLimitByEmail($conn, string $email, string $action, int $max, int $window_minutes): bool {
     $pattern = $action . '%';
     $stmt    = $conn->prepare(
@@ -84,10 +118,12 @@ const API_HEAVY_RATE_LIMIT_PER_MINUTE = 60;  // dashboard, analytics, search, re
 const IDEMPOTENCY_TTL_SECONDS         = 86400;
 
 // Modules whose queries scan a lot of ledger data. Matched on the module segment or an "export" segment.
+// BE-52: trial-balance, vat-report, dan cash-flow ikut dibatasi (laporan berat yang dibaca berulang).
 const API_HEAVY_MODULES = [
     'dashboard', 'analytics', 'search',
     'sales-report', 'ar-ap-report', 'profit-loss', 'balance-sheet',
     'general-ledger', 'cash-book', 'cogs-report',
+    'trial-balance', 'vat-report', 'cash-flow',
 ];
 
 function isHeavyApiRoute(string $module, array $parts): bool {

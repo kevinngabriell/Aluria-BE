@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../helpers/fx_rate.php'; // v77: omset dalam IDR (kurs sales invoice)
+require_once __DIR__ . '/../../helpers/report_summary.php'; // BE-93: omzet bersih (faktur dikurangi retur)
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
@@ -12,37 +13,31 @@ use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 
 function fetchSalesReportData($conn, $company_id, $date_from, $date_to) {
-    $summary_result = mysqli_query($conn, "SELECT
-            COALESCE(SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . "), 0) AS total_omset,
-            COUNT(DISTINCT si.id) AS total_invoices
-        FROM " . APP_SCHEMA . ".sales_invoice si
-        JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id AND ss.status_code = 'APPROVED'
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
-          AND si.invoice_date BETWEEN '$date_from' AND '$date_to'");
-    $summary = mysqli_fetch_assoc($summary_result);
-    $summary['total_omset']    = bcadd($summary['total_omset'], '0', 2);
-    $summary['total_invoices'] = (int)$summary['total_invoices'];
+    // BE-93: omzet bersih = faktur Approved dikurangi retur Approved. Satu sumber (salesNetLinesSql).
+    $net = salesNetLinesSql($company_id, $date_from, $date_to);
 
-    $trend_result = mysqli_query($conn, "SELECT DATE_FORMAT(si.invoice_date, '%Y-%m') AS ym,
-            SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . ") AS revenue
+    $summary_result = mysqli_query($conn, "SELECT COALESCE(SUM(x.revenue), 0) AS total_omset
+        FROM $net");
+    $summary = mysqli_fetch_assoc($summary_result);
+    $invoice_count_result = mysqli_query($conn, "SELECT COUNT(*) AS total_invoices
         FROM " . APP_SCHEMA . ".sales_invoice si
-        JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id AND ss.status_code = 'APPROVED'
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
-          AND si.invoice_date BETWEEN '$date_from' AND '$date_to'
+        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL AND " . salesInvoiceApprovedSql('si') . "
+          AND si.invoice_date BETWEEN '$date_from' AND '$date_to'");
+    $summary['total_omset']    = bcadd($summary['total_omset'], '0', 2);
+    $summary['total_invoices'] = (int)mysqli_fetch_assoc($invoice_count_result)['total_invoices'];
+
+    $trend_result = mysqli_query($conn, "SELECT DATE_FORMAT(x.doc_date, '%Y-%m') AS ym,
+            SUM(x.revenue) AS revenue
+        FROM $net
         GROUP BY ym ORDER BY ym ASC LIMIT 100");
     $monthly_trend = mysqli_fetch_all($trend_result, MYSQLI_ASSOC);
     foreach ($monthly_trend as &$row) $row['revenue'] = bcadd($row['revenue'], '0', 2);
 
-    $top_products_result = mysqli_query($conn, "SELECT sii.product_name,
-            SUM(sii.quantity) AS quantity, SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . ") AS revenue
-        FROM " . APP_SCHEMA . ".sales_invoice si
-        JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id AND ss.status_code = 'APPROVED'
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
-          AND si.invoice_date BETWEEN '$date_from' AND '$date_to'
-        GROUP BY sii.product_name ORDER BY revenue DESC LIMIT 10");
+    // BE-93: dikelompokkan per product_id (nama bisa berubah antar faktur), bukan per nama.
+    $top_products_result = mysqli_query($conn, "SELECT x.product_id, MAX(x.product_name) AS product_name,
+            SUM(x.quantity) AS quantity, SUM(x.revenue) AS revenue
+        FROM $net
+        GROUP BY x.product_id ORDER BY revenue DESC LIMIT 10");
     $top_products = mysqli_fetch_all($top_products_result, MYSQLI_ASSOC);
     foreach ($top_products as &$row) {
         $row['quantity'] = (float)$row['quantity'];
@@ -50,13 +45,9 @@ function fetchSalesReportData($conn, $company_id, $date_from, $date_to) {
     }
 
     $top_customers_result = mysqli_query($conn, "SELECT c.id AS customer_id, c.customer_name,
-            SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . ") AS total
-        FROM " . APP_SCHEMA . ".sales_invoice si
-        JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id AND ss.status_code = 'APPROVED'
-        JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
-          AND si.invoice_date BETWEEN '$date_from' AND '$date_to'
+            SUM(x.revenue) AS total
+        FROM $net
+        JOIN " . APP_SCHEMA . ".customer c ON c.id = x.customer_id
         GROUP BY c.id, c.customer_name ORDER BY total DESC LIMIT 10");
     $top_customers = mysqli_fetch_all($top_customers_result, MYSQLI_ASSOC);
     foreach ($top_customers as &$row) $row['total'] = bcadd($row['total'], '0', 2);

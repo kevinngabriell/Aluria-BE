@@ -51,6 +51,10 @@ if ($method !== 'GET') {
 
 try {
     $conn = getConn();
+    // R2-BE-24: ringkasan stok memuat nilai persediaan, jadi butuh izin lihat stok gudang.
+    if (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'warehouse.stock.view')) {
+        jsonResponse(403, 'You do not have permission to view the warehouse summary');
+    }
     $company_id = mysqli_real_escape_string($conn, $company_id);
     getWarehouseSummary($conn, $company_id);
 } catch (Exception $e) {

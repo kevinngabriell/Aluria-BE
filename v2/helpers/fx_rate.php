@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/finance_payment.php';
+require_once __DIR__ . '/sql_numeric.php'; // sqlPositiveDecimal (BE-28)
 
 // ── Kurs ke IDR untuk agregat lintas dokumen (BE-RPT-04) ─────────────────────
 // Aturan: semua total yang dijumlahkan lintas dokumen memakai IDR.
@@ -22,6 +23,30 @@ function fxSqlPurchaseKursForInvoice(): string {
 // Dibulatkan ke 2 desimal per invoice, seperti roundMoneyHalfUp() di jurnal. Tanpa ini bcadd() memotong sen.
 function fxSqlPayableOutstandingIdr(): string {
     return "ROUND((" . FINANCE_INVOICE_OUTSTANDING_SQL . ") * " . fxSqlPurchaseKursForInvoice() . ", 2)";
+}
+
+// ── Aturan kurs satu pintu (BE-28) ─────────────────────────────────────────────
+// Kurs hanya bermakna untuk mata uang asing. Untuk IDR (atau dokumen tanpa mata uang) kurs dipaksa 1,
+// apa pun yang dikirim klien. Semua modul (faktur pembelian, faktur penjualan, pelunasan, revisi)
+// memakai dua fungsi ini, supaya tidak ada aturan kurs yang berbeda per modul.
+
+// Mata uang dianggap IDR bila kosong atau IDR. Sama dengan isForeignCurrencyCode() yang lama.
+function fxIsIdrCurrency(?string $currency_code): bool {
+    $code = strtoupper(trim((string)$currency_code));
+    return $code === '' || $code === 'IDR';
+}
+
+// Versi PHP untuk input tulis. Mengembalikan ekspresi SQL siap pakai: '1' untuk IDR, angka positif untuk
+// valas, dan 'NULL' bila valas tanpa kurs (pemanggil memutuskan apakah itu error).
+// Kurs valas yang diisi harus > 0 (sqlPositiveDecimal melempar 400 bila tidak).
+function fxKursSqlForCurrency(?string $currency_code, $raw_kurs): string {
+    if (fxIsIdrCurrency($currency_code)) {
+        return '1';
+    }
+    if ($raw_kurs === null || $raw_kurs === '') {
+        return 'NULL';
+    }
+    return sqlPositiveDecimal($raw_kurs, 'kurs');
 }
 
 // Kurs untuk baris pembelian per item (purchase_invoice_item.unit_price dalam mata uang invoice).

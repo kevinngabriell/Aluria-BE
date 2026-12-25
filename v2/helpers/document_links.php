@@ -83,17 +83,18 @@ function documentLinkConfig(string $child): array {
 function lockApprovedParent($conn, string $company_id, array $cfg, string $parent_id): array {
     $pid_sql = mysqli_real_escape_string($conn, $parent_id);
     $cid_sql = mysqli_real_escape_string($conn, $company_id);
-    $result = mysqli_query($conn, "SELECT p.*, st.status_name AS parent_status_name
+    // R2-BE-62: status dicek lewat status_code (stabil), bukan status_name (label yang bisa diganti di master).
+    $result = mysqli_query($conn, "SELECT p.*, st.status_name AS parent_status_name, st.status_code AS parent_status_code
         FROM " . APP_SCHEMA . ".{$cfg['parent']} p
         LEFT JOIN " . APP_SCHEMA . ".{$cfg['parent_status']} st ON st.id = p.status_id
         WHERE p.id = '$pid_sql' AND p.company_id = '$cid_sql' AND p.deleted_at IS NULL
-        LIMIT 1 FOR UPDATE");
+        LIMIT 1 FOR UPDATE OF p"); // R2-BE-57: hanya baris induk yang dikunci, bukan baris status global
     $row = $result ? mysqli_fetch_assoc($result) : null;
     if (!$row) {
         throw new BusinessRuleException("{$cfg['parent_label']} not found", 404);
     }
     $status = (string)($row['parent_status_name'] ?? '');
-    if ($status !== 'Approved') {
+    if (($row['parent_status_code'] ?? null) !== documentStatusCode('Approved')) {
         $current = $status === '' ? 'unknown' : $status;
         throw new BusinessRuleException("{$cfg['parent_label']} harus Approved sebelum {$cfg['child_label']} diproses (status saat ini: $current)");
     }
@@ -119,15 +120,16 @@ function assertChildWithinParent($conn, string $company_id, array $cfg, string $
     $schema  = APP_SCHEMA;
 
     $parent_totals = [];
-    $result = mysqli_query($conn, "SELECT LOWER(TRIM(pi.product_name)) AS k, MIN(pi.product_name) AS name, SUM(pi.quantity) AS qty
+    $key_sql = documentLineKeySql('pi');
+    $result = mysqli_query($conn, "SELECT $key_sql AS k, MIN(pi.product_name) AS name, SUM(pi.quantity) AS qty
         FROM $schema.{$cfg['parent_item']} pi
         WHERE pi.{$cfg['parent_fk']} = '$pid_sql' AND pi.deleted_at IS NULL
-        GROUP BY LOWER(TRIM(pi.product_name)) FOR SHARE");
+        GROUP BY $key_sql FOR SHARE");
     while ($result && ($row = mysqli_fetch_assoc($result))) {
         $parent_totals[$row['k']] = ['name' => $row['name'], 'qty' => (string)$row['qty']];
     }
 
-    $child_totals = documentChildTotals($conn, $company_id, $cfg, $parent_id, true);
+    $child_totals = documentChildTotals($conn, $company_id, $cfg, $parent_id, true, 'product');
 
     foreach ($child_totals as $k => $child) {
         $allowed = $parent_totals[$k]['qty'] ?? '0';
@@ -141,23 +143,34 @@ function assertChildWithinParent($conn, string $company_id, array $cfg, string $
 }
 
 /**
- * Total qty per produk dari semua dokumen turunan aktif (tidak Rejected/Voided, tidak dihapus) untuk satu
- * induk. Kunci = nama produk yang dinormalisasi (LOWER(TRIM)), nilai = {name, qty}. $lock = FOR SHARE,
- * dipakai saat validasi di dalam transaksi; pembacaan biasa (detail induk) memakai $lock = false.
+ * R2-BE-56: kunci pencocokan satu baris item. Dengan product_id (v60) kuncinya id produk, sehingga
+ * ganti nama di master tidak memutus induk-anak. Baris lama tanpa product_id memakai nama yang dinormalisasi.
+ * Kunci ini harus sama di induk dan di anak.
  */
-function documentChildTotals($conn, string $company_id, array $cfg, string $parent_id, bool $lock = false): array {
+function documentLineKeySql(string $alias): string {
+    return "COALESCE(CONCAT('p:', $alias.product_id), CONCAT('n:', LOWER(TRIM($alias.product_name))))";
+}
+
+/**
+ * Total qty per produk dari semua dokumen turunan aktif (tidak Rejected/Voided, tidak dihapus) untuk satu
+ * induk. Nilai = {name, qty}. $key_mode 'name' (default, dipakai detail PO) memakai nama yang dinormalisasi,
+ * 'product' memakai documentLineKeySql() (dipakai validasi qty). $lock = FOR SHARE, dipakai saat validasi
+ * di dalam transaksi; pembacaan biasa (detail induk) memakai $lock = false.
+ */
+function documentChildTotals($conn, string $company_id, array $cfg, string $parent_id, bool $lock = false, string $key_mode = 'name'): array {
     $pid_sql = mysqli_real_escape_string($conn, $parent_id);
     $cid_sql = mysqli_real_escape_string($conn, $company_id);
     $schema  = APP_SCHEMA;
     $totals  = [];
-    $result = mysqli_query($conn, "SELECT LOWER(TRIM(ci.product_name)) AS k, MIN(ci.product_name) AS name, SUM(ci.quantity) AS qty
+    $key_sql = $key_mode === 'product' ? documentLineKeySql('ci') : 'LOWER(TRIM(ci.product_name))';
+    $result = mysqli_query($conn, "SELECT $key_sql AS k, MIN(ci.product_name) AS name, SUM(ci.quantity) AS qty
         FROM $schema.{$cfg['child_item']} ci
         JOIN $schema.{$cfg['child']} c ON c.id = ci.{$cfg['child_item_fk']}
         LEFT JOIN $schema.{$cfg['child_status']} cs ON cs.id = c.status_id
         WHERE c.{$cfg['parent_fk']} = '$pid_sql' AND c.company_id = '$cid_sql'
           AND c.deleted_at IS NULL AND ci.deleted_at IS NULL
           AND COALESCE(cs.status_code, '') NOT IN ('REJECTED', 'VOIDED')
-        GROUP BY LOWER(TRIM(ci.product_name))" . ($lock ? " FOR SHARE" : ""));
+        GROUP BY $key_sql" . ($lock ? " FOR SHARE" : ""));
     while ($result && ($row = mysqli_fetch_assoc($result))) {
         $totals[$row['k']] = ['name' => $row['name'], 'qty' => (string)$row['qty']];
     }
