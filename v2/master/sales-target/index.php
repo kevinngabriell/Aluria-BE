@@ -6,16 +6,26 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllSalesTargets($conn, $company_id, $params) {
-    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
-    $page   = $paging['page'];
-    $limit  = $paging['limit'];
-    $offset = $paging['offset'];
-
     $where = "st.company_id = '$company_id' AND st.deleted_at IS NULL";
     if (isset($params['target_year']) && trim($params['target_year']) !== '') {
         $target_year = (int)$params['target_year'];
         $where .= " AND st.target_year = $target_year";
     }
+
+    // years_only=1: every target year for the company as a plain int array, no pagination.
+    // Lets the UI check for duplicate years without pulling full rows.
+    if (!empty($params['years_only'])) {
+        $years_result = mysqli_query($conn, "SELECT st.target_year FROM " . APP_SCHEMA . ".sales_target st
+            WHERE $where ORDER BY st.target_year DESC");
+        $years = $years_result ? array_map('intval', array_column(mysqli_fetch_all($years_result, MYSQLI_ASSOC), 'target_year')) : [];
+        jsonResponse(200, 'Sales target years found', $years);
+        return;
+    }
+
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     $from = APP_SCHEMA . ".sales_target st
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = st.created_by
