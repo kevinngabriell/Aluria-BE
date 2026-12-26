@@ -62,10 +62,14 @@ const MASTER_IMPORT_SPECS = [
             'supplier_phone'       => ['type' => 'text', 'max' => 20],
             'supplier_pic_name'    => ['type' => 'text', 'max' => 255],
             'supplier_pic_contact' => ['type' => 'text', 'max' => 100],
+            // Opsional, tapi wajib untuk asal luar negeri (lihat row_rule). Kode mata uang, mis. USD.
+            'supplier_currency_code' => ['type' => 'text', 'max' => 10,
+                'lookup' => ['table' => 'currency', 'name_column' => 'currency_code', 'as' => 'supplier_currency_id']],
             'npwp'                 => ['type' => 'text', 'max' => 25],
             'tax_invoice_name'     => ['type' => 'text', 'max' => 255],
             'tax_invoice_address'  => ['type' => 'text', 'max' => 500],
         ],
+        'row_rule'     => 'masterImportSupplierCurrencyRule',
     ],
     'account_code' => [
         'table'                 => 'account_code',
@@ -164,6 +168,21 @@ function masterImportCheckValue(string $value, array $rule, string $column): arr
  * Validasi seluruh CSV tanpa menulis. Mengembalikan total baris, baris valid (sudah dinormalisasi),
  * dan daftar error per nomor baris data (baris pertama setelah header = 1).
  */
+/**
+ * Aturan lintas-kolom supplier: asal luar negeri wajib punya mata uang, sama seperti createSupplier/updateSupplier.
+ * Dipanggil per baris dengan $data yang sudah berisi id hasil lookup. Null = lolos.
+ */
+function masterImportSupplierCurrencyRule($conn, array $data): ?string {
+    $origin_id = $data['supplier_origin_id'] ?? null;
+    if ($origin_id === null) return null; // error asal sudah dicatat oleh kolom itu sendiri
+    $origin = dbAll($conn, "SELECT is_domestic FROM " . APP_SCHEMA . ".origin WHERE id = ? AND deleted_at IS NULL LIMIT 1", [$origin_id]);
+    if (!$origin || (int)$origin[0]['is_domestic'] === 1) return null;
+    if (empty($data['supplier_currency_id'])) {
+        return 'supplier_currency_code wajib diisi untuk asal luar negeri';
+    }
+    return null;
+}
+
 function masterImportPlan($conn, string $company_id, array $spec, string $csv): array {
     $parsed  = masterImportParseCsv($csv);
     $headers = $parsed['headers'];
@@ -249,6 +268,11 @@ function masterImportPlan($conn, string $company_id, array $spec, string $csv): 
                 $data[$lk['as']] = $found;
             }
             unset($data[$column]);
+        }
+
+        if (!empty($spec['row_rule'])) {
+            $rule_error = $spec['row_rule']($conn, $data);
+            if ($rule_error !== null) $row_errors[] = $rule_error;
         }
 
         $key = mb_strtolower((string)($data[$name_column] ?? ''));

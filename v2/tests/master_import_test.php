@@ -73,6 +73,10 @@ check_same('spec: supplier_origin_name di-lookup ke supplier_origin_id',
     $supplier_spec['columns']['supplier_origin_name']['lookup']['as'], 'supplier_origin_id', $failures, $total);
 check_same('spec: supplier_origin_id tidak ikut kolom file',
     isset($supplier_spec['columns']['supplier_origin_id']), false, $failures, $total);
+check_same('spec: supplier_currency_code di-lookup ke supplier_currency_id',
+    $supplier_spec['columns']['supplier_currency_code']['lookup']['as'], 'supplier_currency_id', $failures, $total);
+check_same('spec: supplier_currency_code opsional', !empty($supplier_spec['columns']['supplier_currency_code']['required']), false, $failures, $total);
+check_same('spec: supplier punya row_rule mata uang', $supplier_spec['row_rule'], 'masterImportSupplierCurrencyRule', $failures, $total);
 
 $coa_spec = masterImportSpec('account_code');
 check_same('spec: account_code bisa di-import', $coa_spec['import'], true, $failures, $total);
