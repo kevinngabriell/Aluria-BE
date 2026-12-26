@@ -10,6 +10,8 @@ require_once __DIR__ . '/../../helpers/document_list.php'; // R2-BE-81: daftar d
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/word_export.php';
+require_once __DIR__ . '/../../helpers/document_item_input.php'; // BE-71: documentPurchaseOrderItemLink untuk baris PO item faktur
+require_once __DIR__ . '/../../helpers/fx_rate.php'; // BE-28: fxKursSqlForCurrency untuk kurs faktur
 require_once __DIR__ . '/../../helpers/finance_payment.php';
 require_once __DIR__ . '/../../helpers/general_journal.php';
 require_once __DIR__ . '/../../helpers/invoice_tax_split.php';
