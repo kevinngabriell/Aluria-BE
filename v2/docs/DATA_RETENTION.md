@@ -26,11 +26,13 @@ Tables not listed here are not touched by this script.
 
 ## Cron
 
-Add one line to the crontab of the user that runs the app (the `www-data` user on the VPS, or the deploy user). Adjust the path to the checkout:
+Terpasang di crontab user `ubuntu` pada server 1 (production, `/home/ubuntu/apps/erpAPI-v.1.0`). Log di `/home/ubuntu/logs/purge_expired_data.log`:
 
 ```cron
-30 2 * * * php /home/ubuntu/apps/erpAPI-dev/v2/scripts/purge_expired_data.php --execute >> /var/log/purge_expired_data.log 2>&1
+30 2 * * * /usr/bin/flock -n /home/ubuntu/purge_expired_data.lock /usr/bin/php8.3 /home/ubuntu/apps/erpAPI-v.1.0/v2/scripts/purge_expired_data.php --execute >> /home/ubuntu/logs/purge_expired_data.log 2>&1
 ```
+
+Tabel yang belum ada di server (error 1146) dilewati dan dicatat sebagai "dilewati" di output, tidak membuat script gagal. Di production per 2026-12-26 yang dilewati: `movira_core.app_session` dan `aluria.notification_outbox` / `aluria.notification_delivery` (tabel notifikasi belum ada di schema aplikasi).
 
 Check it once by hand before scheduling:
 

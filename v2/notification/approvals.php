@@ -340,6 +340,7 @@ function runApprovalInternal(array $spec, string $sub_action, string $document_i
         }
 
         jsonResponse(500, 'Approval produced no response');
+        return ['code' => 500, 'message' => 'Approval produced no response', 'data' => null];
     } catch (InternalResponseSignal $signal) {
         // Setiap jalur error di modul sudah rollback sebelum membalas. Ini jaring pengaman supaya
         // klaim token dan invalidasi di bawah tidak ikut berada di transaksi yang masih terbuka.

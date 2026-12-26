@@ -76,26 +76,34 @@ function purgeExpiredData(mysqli $conn, string $core, string $app, string $app_i
     $report  = ['cutoff' => $cutoff, 'tables' => []];
 
     foreach (dataRetentionTargets($core, $app, $cutoff, $app_id) as $t) {
-        $types = str_repeat('s', count($t['params']));
+        // Tabel (atau tabel yang dirujuk subquery-nya) yang belum ada di server dilewati, bukan gagal.
+        // Hanya error 1146 (table doesn't exist) yang dilewati; error lain tetap dilempar.
+        try {
+            $types = str_repeat('s', count($t['params']));
 
-        $count_stmt = $conn->prepare("SELECT COUNT(*) FROM {$t['table']} WHERE {$t['where']}");
-        $count_args = $t['params'];
-        $count_stmt->bind_param($types, ...$count_args);
-        $count_stmt->execute();
-        $matched = (int)$count_stmt->get_result()->fetch_row()[0];
-        $count_stmt->close();
+            $count_stmt = $conn->prepare("SELECT COUNT(*) FROM {$t['table']} WHERE {$t['where']}");
+            $count_args = $t['params'];
+            $count_stmt->bind_param($types, ...$count_args);
+            $count_stmt->execute();
+            $matched = (int)$count_stmt->get_result()->fetch_row()[0];
+            $count_stmt->close();
 
-        $deleted = 0;
-        if ($execute && $matched > 0) {
-            $del_stmt = $conn->prepare("DELETE FROM {$t['table']} WHERE {$t['where']} LIMIT $batch");
-            do {
-                $del_args = $t['params'];
-                $del_stmt->bind_param($types, ...$del_args);
-                $del_stmt->execute();
-                $n = $del_stmt->affected_rows;
-                $deleted += $n;
-            } while ($n === $batch);
-            $del_stmt->close();
+            $deleted = 0;
+            if ($execute && $matched > 0) {
+                $del_stmt = $conn->prepare("DELETE FROM {$t['table']} WHERE {$t['where']} LIMIT $batch");
+                do {
+                    $del_args = $t['params'];
+                    $del_stmt->bind_param($types, ...$del_args);
+                    $del_stmt->execute();
+                    $n = $del_stmt->affected_rows;
+                    $deleted += $n;
+                } while ($n === $batch);
+                $del_stmt->close();
+            }
+        } catch (mysqli_sql_exception $e) {
+            if ($e->getCode() !== 1146) throw $e;
+            $report['tables'][$t['label']] = ['matched' => 0, 'deleted' => 0, 'skipped' => 'tabel belum ada'];
+            continue;
         }
 
         $report['tables'][$t['label']] = ['matched' => $matched, 'deleted' => $deleted];

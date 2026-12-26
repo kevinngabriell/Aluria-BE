@@ -16,7 +16,7 @@ require_once __DIR__ . '/../helpers/email_verification.php';
 function verifyEmail($conn, array $input): void {
     foreach (['email', 'otp_code'] as $field) {
         if (!isset($input[$field]) || trim((string)$input[$field]) === '') {
-            authResponse(400, "The {$field} field is required.");
+            respond(400, "The {$field} field is required.");
             return;
         }
     }
@@ -24,11 +24,11 @@ function verifyEmail($conn, array $input): void {
     $otp_code = strip_tags(trim((string)$input['otp_code']));
 
     if (!validateEmailAddress($email)) {
-        authResponse(400, 'The email field must be a valid email address (max 50 characters).');
+        respond(400, 'The email field must be a valid email address (max 50 characters).');
         return;
     }
     if (!validateOtpCode($otp_code)) {
-        authResponse(400, 'The otp_code field must be a 6-digit numeric code.');
+        respond(400, 'The otp_code field must be a 6-digit numeric code.');
         return;
     }
 
@@ -37,7 +37,7 @@ function verifyEmail($conn, array $input): void {
     $ip_limited    = consumeRateLimit($conn, 'verify_email:ip:' . $ip, 20, 60);
     $email_limited = consumeRateLimit($conn, 'verify_email:email:' . $email, 10, 60);
     if ($ip_limited || $email_limited) {
-        authResponse(429, 'Too many attempts. Please try again later.', 'RATE_003');
+        respond(429, 'Too many attempts. Please try again later.', [], 'RATE_003');
         return;
     }
 
@@ -53,25 +53,25 @@ function verifyEmail($conn, array $input): void {
 
     if (!$user) {
         writeAuthLog($conn, 'verify_email_failed', null, $email);
-        authResponse(400, 'Invalid or expired verification code.', 'EMAIL_002');
+        respond(400, 'Invalid or expired verification code.', [], 'EMAIL_002');
         return;
     }
 
     // Shared OTP check (helpers/otp.php, R2-BE-115): counted atomically, then compared in constant time.
     $otp = verifyAndConsumeOtp($conn, $email, 'verify_email', $otp_code);
     if ($otp->status === OtpResult::RATE_LIMITED) {
-        authResponse(429, 'Too many attempts. Request a new code.', 'EMAIL_003');
+        respond(429, 'Too many attempts. Request a new code.', [], 'EMAIL_003');
         return;
     }
     if ($otp->status !== OtpResult::OK) {
         writeAuthLog($conn, 'verify_email_failed', $user['user_id'], $email);
-        authResponse(400, 'Invalid or expired verification code.', 'EMAIL_002');
+        respond(400, 'Invalid or expired verification code.', [], 'EMAIL_002');
         return;
     }
     $otp_row = ['otp_id' => $otp->otp_id];
 
     if (!emailVerificationPending($user)) {
-        authResponse(200, 'Email is already verified.', null, ['email_verified' => true]);
+        respond(200, 'Email is already verified.', ['email_verified' => true]);
         return;
     }
 
@@ -120,19 +120,19 @@ function verifyEmail($conn, array $input): void {
         $conn->commit();
     } catch (OtpUnavailableException $e) {
         $conn->rollback();
-        authResponse(400, 'Invalid or expired verification code.', 'EMAIL_002');
+        respond(400, 'Invalid or expired verification code.', [], 'EMAIL_002');
         return;
     } catch (Exception $e) {
         $conn->rollback();
         error_log('verify-email failed: ' . $e->getMessage());
-        authResponse(500, 'An unexpected error occurred. Please try again.');
+        respond(500, 'An unexpected error occurred. Please try again.');
         return;
     }
 
     writeAuthLog($conn, 'email_verified', $user['user_id'], $email);
 
     if ($trial_started) {
-        authResponse(200, 'Email verified. Your free trial has started.', null, [
+        respond(200, 'Email verified. Your free trial has started.', [
             'email_verified' => true,
             'account_status' => 'verified',
             'trial'          => ['days' => $trial_days, 'ends_on' => date('Y-m-d', strtotime("+{$trial_days} days"))],
@@ -151,9 +151,9 @@ function verifyEmail($conn, array $input): void {
         } catch (Exception $e) {
             error_log('verify-email payment start failed: ' . $e->getMessage());
         }
-        authResponse(200, $payment
+        respond(200, $payment
             ? 'Email verified. Complete the payment to activate your account.'
-            : 'Email verified, but the payment link could not be created. Sign in to retry the payment.', null, [
+            : 'Email verified, but the payment link could not be created. Sign in to retry the payment.', [
             'email_verified' => true,
             'account_status' => 'waiting_payment',
             'trial'          => null,
@@ -162,7 +162,7 @@ function verifyEmail($conn, array $input): void {
         return;
     }
 
-    authResponse(200, 'Email verified.', null, ['email_verified' => true]);
+    respond(200, 'Email verified.', ['email_verified' => true]);
 }
 
 try {
@@ -177,7 +177,7 @@ try {
     verifyEmail($conn, json_decode(file_get_contents('php://input'), true) ?? []);
 
 } catch (Exception $e) {
-    authResponse(500, 'An unexpected error occurred. Please try again. Reference ID: ' . requestId(), null,
+    respond(500, 'An unexpected error occurred. Please try again. Reference ID: ' . requestId(),
         safeErrorResponse($e)
     );
 }

@@ -48,6 +48,10 @@ try {
 
 echo "Cutoff: rows older than {$report['cutoff']} ($days days)\n";
 foreach ($report['tables'] as $label => $counts) {
+    if (isset($counts['skipped'])) {
+        echo "  $label: dilewati ({$counts['skipped']})\n";
+        continue;
+    }
     $line = "  $label: {$counts['matched']} matched";
     if ($execute) {
         $line .= ", {$counts['deleted']} deleted";

@@ -454,7 +454,7 @@ function approvePurchaseInvoice($conn, $purchase_invoice_id, $input, $username, 
             }
             return null;
         },
-        'post'         => function (array $ctx) use ($conn, $purchase_invoice_id, $company_id, $username) {
+        'post'         => function (array $ctx) use ($conn, $purchase_invoice_id, $company_id, $username, $notes) {
             $pi = $ctx['doc'];
             $total_invoice = calculatePurchaseInvoiceTotal($conn, $purchase_invoice_id);
             seedFinancePaymentBaseline($conn, $company_id, $pi['invoice_display_number'], $total_invoice, null, $pi['supplier_id'], $username);
