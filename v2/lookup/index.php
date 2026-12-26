@@ -21,7 +21,7 @@ require_once __DIR__ . '/../helpers/finance_payment.php';
 // Add a column here only when a dropdown or label on a transaction screen reads it.
 const LOOKUP_ENTITIES = [
     'origin'             => ['table' => 'origin',             'scoped' => false, 'order' => 'origin_name',   'search' => ['origin_name'],
-        'columns' => ['id', 'origin_name', 'region_id', 'is_free_trade']],
+        'columns' => ['id', 'origin_name', 'region_id', 'is_free_trade', 'is_domestic']],
     'unit-of-measure'    => ['table' => 'unit_of_measure',    'scoped' => false, 'order' => 'uom_name',      'search' => ['uom_name'],
         'columns' => ['id', 'uom_name', 'conversion_factor']],
     'currency'           => ['table' => 'currency',           'scoped' => false, 'order' => 'currency_code', 'search' => ['currency_code', 'currency_name'],

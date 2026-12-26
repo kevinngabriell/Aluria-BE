@@ -68,6 +68,13 @@ function getAllSuppliers($conn, $company_id, $params) {
     ]);
 }
 
+// true/false = asal domestik atau tidak; null = asal tidak ditemukan. $origin_id harus sudah di-escape.
+function supplierOriginIsDomestic($conn, $origin_id) {
+    $res = mysqli_query($conn, "SELECT is_domestic FROM " . APP_SCHEMA . ".origin WHERE id = '$origin_id' AND deleted_at IS NULL LIMIT 1");
+    if (!$res || mysqli_num_rows($res) === 0) return null;
+    return (bool)(int)mysqli_fetch_assoc($res)['is_domestic'];
+}
+
 function createSupplier($conn, $input, $username, $company_id) {
     $input    = requireMasterInputObject($input);
     masterTextLimits($conn, 'supplier', $input); // R2-BE-105
@@ -82,8 +89,8 @@ function createSupplier($conn, $input, $username, $company_id) {
     $supplier_name      = trim(mysqli_real_escape_string($conn, $input['supplier_name']));
     $supplier_origin_id = mysqli_real_escape_string($conn, $input['supplier_origin_id']);
 
-    $origin_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".origin WHERE id = '$supplier_origin_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($origin_check) === 0) {
+    $origin_is_domestic = supplierOriginIsDomestic($conn, $supplier_origin_id);
+    if ($origin_is_domestic === null) {
         jsonResponse(404, 'Origin not found');
         return;
     }
@@ -97,6 +104,12 @@ function createSupplier($conn, $input, $username, $company_id) {
             return;
         }
         $supplier_currency_id_sql = "'$supplier_currency_id'";
+    }
+
+    // Asal luar negeri wajib punya mata uang (PO impor membutuhkannya untuk kurs dan dokumen ekspor).
+    if (!$origin_is_domestic && $supplier_currency_id_sql === 'NULL') {
+        jsonResponse(400, 'supplier_currency_id is required for a foreign origin');
+        return;
     }
 
     $supplier_term_id_sql = 'NULL';
@@ -180,6 +193,20 @@ function updateSupplier($conn, $supplier_id, $input, $username, $company_id) {
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".supplier WHERE id = '$supplier_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($check) === 0) {
         jsonResponse(404, 'Supplier not found');
+        return;
+    }
+
+    // Asal luar negeri wajib punya mata uang. Dicek terhadap nilai efektif (setelah update),
+    // jadi mengubah asal atau mengosongkan mata uang sama-sama dicegah.
+    $current = mysqli_fetch_assoc(mysqli_query($conn, "SELECT supplier_origin_id, supplier_currency_id FROM " . APP_SCHEMA . ".supplier WHERE id = '$supplier_id' LIMIT 1"));
+    $effective_origin_id   = isset($input['supplier_origin_id'])
+        ? mysqli_real_escape_string($conn, trim((string)$input['supplier_origin_id']))
+        : (string)$current['supplier_origin_id'];
+    $effective_currency_id = array_key_exists('supplier_currency_id', $input)
+        ? trim((string)($input['supplier_currency_id'] ?? ''))
+        : (string)($current['supplier_currency_id'] ?? '');
+    if (supplierOriginIsDomestic($conn, $effective_origin_id) === false && $effective_currency_id === '') {
+        jsonResponse(400, 'supplier_currency_id is required for a foreign origin');
         return;
     }
 
