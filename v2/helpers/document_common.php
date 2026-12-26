@@ -14,6 +14,7 @@ require_once __DIR__ . '/db.php';
 
 const DOCUMENT_STATUS_CODES = [
     'Draft'    => 'DRAFT',
+    'Menunggu Approval' => 'PENDING_APPROVAL', // Sales order yang sudah dikirim dan menunggu approve/reject
     'Approved' => 'APPROVED',
     'Rejected' => 'REJECTED',
     'Voided'   => 'VOIDED', // BE-TRX-21: dokumen approved yang dibatalkan lewat jurnal pembalik (v72)

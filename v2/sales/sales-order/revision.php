@@ -1,10 +1,9 @@
 <?php
 
-// Revisi Sales Order yang Rejected (atau Draft, R2-FE-60) dalam SATU transaksi (FE-PAGE-10, opsi b, 2026-12-23).
-// Header, semua item, dan perubahan status ke Draft ditulis lewat withDocumentLock(): kunci baris,
-// cek status Rejected/Draft, lalu commit sekali di akhir. Satu baris gagal = seluruh revisi di-rollback dan
-// SO tetap Rejected. Menggantikan urutan lama di FE (update → revise → updateItem): update hanya boleh
-// saat Draft, jadi urutan itu gagal dengan 409 di langkah pertama.
+// Revisi Sales Order yang Rejected dalam SATU transaksi (FE-PAGE-10, opsi b, 2026-12-23).
+// Header, semua item, dan perubahan status ke Menunggu Approval ditulis lewat withDocumentLock(): kunci baris,
+// cek status Rejected, lalu commit sekali di akhir. Satu baris gagal = seluruh revisi di-rollback dan
+// SO tetap Rejected. Menggantikan urutan lama di FE (update → revise → updateItem).
 //
 // Body (PUT /api/v2/sales-order/{id}/revision):
 //   so_date?, send_date? (YYYY-MM-DD), send_to_address?, notes?,
@@ -124,13 +123,12 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
     $user_sql = mysqli_real_escape_string($conn, $username);
     $status_table = APP_SCHEMA . '.sales_status';
 
-    // R2-FE-60: SO Draft juga bisa diedit lewat endpoint ini. Dari Draft, status tetap Draft (status_id ditulis ulang
-    // dengan nilai yang sama), jadi tidak ada perpindahan status selain Rejected -> Draft.
-    withDocumentLock($conn, APP_SCHEMA . '.sales_order', $status_table, $sales_order_id, $company_id, ['Rejected', 'Draft'], 'Sales order', 'revise',
+    // Hanya SO Rejected yang bisa diedit. Kirim ulang = status Menunggu Approval + notifikasi approver (setelah commit).
+    withDocumentLock($conn, APP_SCHEMA . '.sales_order', $status_table, $sales_order_id, $company_id, ['Rejected'], 'Sales order', 'revise',
         function () use ($conn, $sales_order_id, $company_id, $username, $header, $rows, $removed_ids, $notes, $now, $id_sql, $cid_sql, $user_sql, $status_table) {
-            $draft_id = getDocumentStatusId($conn, $status_table, 'Draft');
-            if (!$draft_id) {
-                return ['code' => 500, 'message' => 'Draft status is not configured'];
+            $pending_id = getDocumentStatusId($conn, $status_table, 'Menunggu Approval');
+            if (!$pending_id) {
+                return ['code' => 500, 'message' => 'Sales status "Menunggu Approval" is not configured'];
             }
 
             // R2-BE-27: nilai lama header dan item, dicatat ke audit_log.changes per item.
@@ -143,7 +141,7 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
             foreach ($header as $field => $val) {
                 $set[] = "$field = '" . mysqli_real_escape_string($conn, $val) . "'";
             }
-            $set[] = "status_id = '$draft_id'";
+            $set[] = "status_id = '$pending_id'";
             $set[] = "updated_by = '$user_sql'";
             $set[] = "updated_at = '$now'";
             if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_order SET " . implode(', ', $set)
@@ -229,6 +227,10 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
                 'items'  => auditItemChanges($audit_before_items, auditItemSnapshot($conn, APP_SCHEMA . '.sales_order_item', 'sales_order_id', $sales_order_id, $audit_fields_item)),
             ], JSON_UNESCAPED_UNICODE);
             insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'revised', $username, $notes, $audit_changes);
-            return ['code' => 200, 'message' => 'Sales order revised successfully'];
+            return [
+                'code'         => 200,
+                'message'      => 'Sales order revised successfully',
+                'after_commit' => fn() => notifySalesOrderPendingApproval($conn, $company_id, $sales_order_id, null, $username),
+            ];
         });
 }

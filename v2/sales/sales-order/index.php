@@ -112,9 +112,9 @@ function createSalesOrder($conn, $input, $username, $company_id) {
         return;
     }
 
-    $status_id = getSalesStatusIdByName($conn, 'Draft');
+    $status_id = getSalesStatusIdByName($conn, 'Menunggu Approval');
     if (!$status_id) {
-        jsonResponse(500, 'Default sales status "Draft" is not configured');
+        jsonResponse(500, 'Sales status "Menunggu Approval" is not configured');
         return;
     }
 
@@ -212,16 +212,7 @@ function createSalesOrder($conn, $input, $username, $company_id) {
 
         $conn->commit();
 
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_pending',
-            'source_module'      => 'sales_order',
-            'source_document_id' => $sales_order_id,
-            'title'              => 'Sales Order Menunggu Approval',
-            'body'               => "Dokumen Sales Order *$so_display_number* membutuhkan persetujuan Bapak/Ibu. Silakan klik link di bawah untuk meninjau dan menyetujui:",
-            'created_by'         => $username,
-            'recipients'         => resolveApprovalRecipients($conn, $company_id, 'sales_order'),
-        ]);
+        notifySalesOrderPendingApproval($conn, $company_id, $sales_order_id, $so_display_number, $username);
 
         jsonResponse(201, 'Sales order created successfully', ['sales_order_id' => $sales_order_id, 'so_display_number' => $so_display_number]);
     } catch (Exception $e) {
@@ -297,7 +288,7 @@ function updateSalesOrder($conn, $sales_order_id, $input, $username, $company_id
     $updates[] = "updated_by = '" . mysqli_real_escape_string($conn, $username) . "'";
     $updates[] = "updated_at = '$now'";
 
-    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Draft'], 'Sales order', 'update',
+    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Rejected'], 'Sales order', 'update',
         function () use ($conn, $sales_order_id, $company_id, $username, $updates) {
             $id_sql  = mysqli_real_escape_string($conn, $sales_order_id);
             $cid_sql = mysqli_real_escape_string($conn, $company_id);
@@ -318,7 +309,7 @@ function updateSalesOrder($conn, $sales_order_id, $input, $username, $company_id
 }
 
 function deleteSalesOrder($conn, $sales_order_id, $username, $company_id) {
-    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Draft', 'Rejected'], 'Sales order', 'delete',
+    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Menunggu Approval', 'Rejected'], 'Sales order', 'delete',
         function () use ($conn, $sales_order_id, $company_id, $username) {
             $id_sql   = mysqli_real_escape_string($conn, $sales_order_id);
             $cid_sql  = mysqli_real_escape_string($conn, $company_id);
@@ -379,7 +370,7 @@ function approveSalesOrder($conn, $sales_order_id, $input, $username, $company_i
         'status_word'  => 'Sales',
         'label'        => 'Sales order',
         'action'       => 'approve',
-        'allowed'      => ['Draft'],
+        'allowed'      => ['Menunggu Approval'],
         'target'       => 'Approved',
         'stamp'        => 'approved',
         'success'      => 'Sales order approved successfully',
@@ -434,7 +425,7 @@ function rejectSalesOrder($conn, $sales_order_id, $input, $username, $company_id
         'status_word'  => 'Sales',
         'label'        => 'Sales order',
         'action'       => 'reject',
-        'allowed'      => ['Draft'],
+        'allowed'      => ['Menunggu Approval'],
         'target'       => 'Rejected',
         'stamp'        => null,
         'success'      => 'Sales order rejected successfully',
@@ -465,6 +456,27 @@ function rejectSalesOrder($conn, $sales_order_id, $input, $username, $company_id
     ], $sales_order_id, $company_id, $username, $notes);
 }
 
+// Kirim SO ke approver: dipanggil saat create dan saat SO Rejected dikirim ulang (status Menunggu Approval).
+// $so_display_number null = ambil dari DB (dipakai revisi). Dipanggil setelah commit.
+function notifySalesOrderPendingApproval($conn, $company_id, $sales_order_id, $so_display_number, $username) {
+    if ($so_display_number === null) {
+        $id_sql = mysqli_real_escape_string($conn, $sales_order_id);
+        $res    = mysqli_query($conn, "SELECT so_display_number FROM " . APP_SCHEMA . ".sales_order WHERE id = '$id_sql' LIMIT 1");
+        $row    = $res ? mysqli_fetch_assoc($res) : null;
+        $so_display_number = $row['so_display_number'] ?? $sales_order_id;
+    }
+    notify($conn, [
+        'company_id'         => $company_id,
+        'type'               => 'approval_pending',
+        'source_module'      => 'sales_order',
+        'source_document_id' => $sales_order_id,
+        'title'              => 'Sales Order Menunggu Approval',
+        'body'               => "Dokumen Sales Order *$so_display_number* membutuhkan persetujuan Bapak/Ibu. Silakan klik link di bawah untuk meninjau dan menyetujui:",
+        'created_by'         => $username,
+        'recipients'         => resolveApprovalRecipients($conn, $company_id, 'sales_order'),
+    ]);
+}
+
 function reviseSalesOrder($conn, $sales_order_id, $input, $username, $company_id) {
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
     transitionDocumentStatus($conn, [
@@ -474,11 +486,12 @@ function reviseSalesOrder($conn, $sales_order_id, $input, $username, $company_id
         'label'        => 'Sales order',
         'action'       => 'revise',
         'allowed'      => ['Rejected'],
-        'target'       => 'Draft',
+        'target'       => 'Menunggu Approval',
         'stamp'        => null,
         'success'      => 'Sales order revised successfully',
         'post'         => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'revised', $username, $notes);
+            notifySalesOrderPendingApproval($conn, $company_id, $sales_order_id, null, $username);
         },
     ], $sales_order_id, $company_id, $username, $notes);
 }
@@ -701,7 +714,7 @@ try {
         require __DIR__ . '/items.php';
 
     } elseif ($sales_order_id && $sub_action === 'revision') {
-        // FE-PAGE-10 (opsi b): revisi atomik header + item + status Draft dalam satu transaksi.
+        // FE-PAGE-10 (opsi b): revisi atomik header + item + status Menunggu Approval dalam satu transaksi.
         if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
         if (!userHasPermission($conn, $app_role_id, 'sales_order.revise')) {
             jsonResponse(403, 'You do not have permission to revise sales orders');

@@ -10,6 +10,7 @@ require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/ppn.php';
 require_once __DIR__ . '/../../helpers/invoice_tax_split.php';
+require_once __DIR__ . '/../../helpers/document_item_input.php'; // D4: salesInvoiceMatchOrderItem (sama seperti sales-order/purchase-order)
 require_once __DIR__ . '/../../helpers/tax_accounts.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
 require_once __DIR__ . '/../../helpers/document_list.php'; // R2-BE-81: daftar dan detail dokumen

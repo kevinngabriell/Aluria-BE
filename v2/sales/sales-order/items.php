@@ -78,8 +78,8 @@ function createSalesOrderItem($conn, $sales_order_id, $input, $username, $compan
     $item_id = generateUUID();
     $now     = date('Y-m-d H:i:s');
 
-    // Item hanya boleh ditambah saat SO masih Draft (dikunci lewat dokumen induk).
-    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Draft'], 'Sales order', 'add items to',
+    // Item hanya boleh diubah saat SO Rejected (dikunci lewat dokumen induk).
+    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Rejected'], 'Sales order', 'add items to',
         function () use ($conn, $sales_order_id, $purchase_order_id_sql, $product_id_sql, $product_name, $quantity, $uom_id, $currency_id, $unit_price, $kurs, $item_id, $now, $username) {
             $so_sql   = mysqli_real_escape_string($conn, $sales_order_id);
             $user_sql = mysqli_real_escape_string($conn, $username);
@@ -171,7 +171,7 @@ function updateSalesOrderItem($conn, $sales_order_id, $sales_order_item_id, $inp
     $updates[] = "updated_by = '" . mysqli_real_escape_string($conn, $username) . "'";
     $updates[] = "updated_at = '$now'";
 
-    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Draft'], 'Sales order', 'change items',
+    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Rejected'], 'Sales order', 'change items',
         function () use ($conn, $sales_order_id, $sales_order_item_id, $updates) {
             $item_sql = mysqli_real_escape_string($conn, $sales_order_item_id);
             $so_sql   = mysqli_real_escape_string($conn, $sales_order_id);
@@ -191,7 +191,7 @@ function updateSalesOrderItem($conn, $sales_order_id, $sales_order_item_id, $inp
 function deleteSalesOrderItem($conn, $sales_order_id, $sales_order_item_id, $username, $company_id) {
     $now = date('Y-m-d H:i:s');
 
-    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Draft'], 'Sales order', 'delete items of',
+    withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Rejected'], 'Sales order', 'delete items of',
         function () use ($conn, $sales_order_id, $sales_order_item_id, $username, $now) {
             $item_sql = mysqli_real_escape_string($conn, $sales_order_item_id);
             $so_sql   = mysqli_real_escape_string($conn, $sales_order_id);
