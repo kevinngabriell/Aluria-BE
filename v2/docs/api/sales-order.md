@@ -135,7 +135,7 @@ Create a new sales order together with its items.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| so_display_number | string | Yes | Unique display number for the SO |
+| so_display_number | string | No | Nomor SO manual (opsional). Kalau diisi, dipakai apa adanya setelah dicek unik: `409` kalau sudah dipakai, `400` kalau format tidak valid (maks 50 karakter: huruf, angka, `/`, `-`, `.`, `_`, spasi). Kalau kosong, server mengalokasikan nomor dari format SO. |
 | so_date | string (date) | Yes | SO date |
 | ppn_type_id | string | Yes | PPN type ID |
 | customer_id | string | Yes | Customer ID |

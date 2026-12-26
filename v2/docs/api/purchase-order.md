@@ -257,7 +257,7 @@ Create a new purchase order together with its items. Server-side sets `status_id
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| po_display_number | string | Yes | Unique display number for the PO |
+| po_display_number | string | No | Nomor PO manual (opsional). Kalau diisi, dipakai apa adanya setelah dicek unik: `409` kalau sudah dipakai, `400` kalau format tidak valid (maks 50 karakter: huruf, angka, `/`, `-`, `.`, `_`, spasi). Kalau kosong, server mengalokasikan nomor dari format tipe. |
 | po_date | string (date) | Yes | PO date |
 | supplier_id | string | Yes | Supplier ID |
 | items | array | Yes | Non-empty array of order items — see below |

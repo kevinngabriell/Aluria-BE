@@ -194,9 +194,25 @@ function createPurchaseOrder($conn, $input, $username, $company_id) {
         return;
     }
 
-    $number_format = purchaseOrderNumberTemplate($conn, $company_id, $type_id);
-    if ($number_format === null) {
-        return;
+    // Nomor PO manual (opsional, diisi di form). Kalau diisi: format dibatasi, dicek unik, lalu dipakai apa adanya.
+    // Kalau kosong: server mengalokasikan nomor dari format tipe (BE-TRX-10).
+    $manual_po_number = trim((string)($input['po_display_number'] ?? ''));
+    if ($manual_po_number !== '') {
+        if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9\/\-._ ]{0,49}$/', $manual_po_number)) {
+            jsonResponse(400, 'po_display_number tidak valid: maks 50 karakter (huruf, angka, /, -, ., _, spasi)');
+            return;
+        }
+        // Sama dengan unique key uq_po_display_number, jadi baris yang sudah dihapus juga dihitung.
+        if (dbOne($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_order WHERE company_id = ? AND po_display_number = ? LIMIT 1", [$company_id, $manual_po_number])) {
+            jsonResponse(409, "Nomor PO $manual_po_number sudah dipakai");
+            return;
+        }
+        $number_format = ['template' => null, 'digits' => null];
+    } else {
+        $number_format = purchaseOrderNumberTemplate($conn, $company_id, $type_id);
+        if ($number_format === null) {
+            return;
+        }
     }
 
     $status_id = getPurchaseStatusIdByName($conn, 'Draft');
@@ -227,8 +243,9 @@ function createPurchaseOrder($conn, $input, $username, $company_id) {
     $conn->begin_transaction();
     try {
         // Nomor dialokasikan dalam transaksi yang sama dengan INSERT: kalau gagal, counter ikut rollback.
-        $po_display_number = allocateDocumentNumber($conn, $company_id, 'purchase_order', $type_id,
-            $number_format['template'], $number_format['digits'], $username);
+        $po_display_number = $manual_po_number !== '' ? $manual_po_number
+            : allocateDocumentNumber($conn, $company_id, 'purchase_order', $type_id,
+                $number_format['template'], $number_format['digits'], $username);
 
         $sql = "INSERT INTO " . APP_SCHEMA . ".purchase_order
                 (id, company_id, po_display_number, po_date, supplier_id, shipment_method, shipment_period_id,

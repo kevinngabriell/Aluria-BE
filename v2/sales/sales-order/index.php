@@ -129,10 +129,26 @@ function createSalesOrder($conn, $input, $username, $company_id) {
         return;
     }
 
+    // Nomor SO manual (opsional, diisi di form). Kalau diisi: format dibatasi, dicek unik, lalu dipakai apa adanya.
+    // Kalau kosong: server mengalokasikan nomor dari format SO (BE-TRX-10).
+    $manual_so_number = trim((string)($input['so_display_number'] ?? ''));
+    if ($manual_so_number !== '') {
+        if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9\/\-._ ]{0,49}$/', $manual_so_number)) {
+            jsonResponse(400, 'so_display_number tidak valid: maks 50 karakter (huruf, angka, /, -, ., _, spasi)');
+            return;
+        }
+        // Sama dengan unique key uq_so_display_number, jadi baris yang sudah dihapus juga dihitung.
+        if (dbOne($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_order WHERE company_id = ? AND so_display_number = ? LIMIT 1", [$company_id, $manual_so_number])) {
+            jsonResponse(409, "Nomor SO $manual_so_number sudah dipakai");
+            return;
+        }
+    }
+
     $conn->begin_transaction();
     try {
-        $so_display_number = allocateDocumentNumber($conn, $company_id, 'sales_order', DOCUMENT_NUMBER_NO_TYPE,
-            salesDocumentNumberTemplate($company_code, 'SO'), DOCUMENT_NUMBER_SALES_DIGITS, $username);
+        $so_display_number = $manual_so_number !== '' ? $manual_so_number
+            : allocateDocumentNumber($conn, $company_id, 'sales_order', DOCUMENT_NUMBER_NO_TYPE,
+                salesDocumentNumberTemplate($company_code, 'SO'), DOCUMENT_NUMBER_SALES_DIGITS, $username);
 
         $sql = "INSERT INTO " . APP_SCHEMA . ".sales_order
                 (id, company_id, so_display_number, so_date, ppn_type_id, customer_id, send_to_address, send_date, status_id,
