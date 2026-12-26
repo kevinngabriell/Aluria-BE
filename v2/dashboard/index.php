@@ -275,10 +275,33 @@ function buildApprovalQueue($conn, $company_id) {
 }
 
 function buildActivityLog($conn, $company_id) {
-    return mysqli_fetch_all(mysqli_query($conn, "SELECT module, reference_id, action, action_by, action_at
+    $rows = mysqli_fetch_all(mysqli_query($conn, "SELECT module, reference_id, action, action_by, action_at
         FROM " . APP_SCHEMA . ".audit_log
         WHERE company_id = '$company_id'
         ORDER BY action_at DESC LIMIT 20"), MYSQLI_ASSOC);
+
+    // action_by bisa berisi username atau user_id (usr_...). Diterjemahkan ke nama lengkap
+    // lewat satu query terpisah, supaya baris audit tidak terduplikasi bila ada username yang sama.
+    $keys = array_values(array_unique(array_filter(array_column($rows, 'action_by'))));
+    $names = [];
+    if ($keys) {
+        $in = implode(',', array_map(fn($k) => "'" . mysqli_real_escape_string($conn, $k) . "'", $keys));
+        $company_sql = mysqli_real_escape_string($conn, $company_id);
+        $res = mysqli_query($conn, "SELECT user_id, username, first_name, last_name
+            FROM " . CORE_SCHEMA . ".app_user
+            WHERE company_id = '$company_sql' AND (user_id IN ($in) OR username IN ($in))");
+        while ($u = mysqli_fetch_assoc($res)) {
+            $full = trim(($u['first_name'] ?? '') . ' ' . ($u['last_name'] ?? ''));
+            $label = $full !== '' ? $full : $u['username'];
+            $names[$u['user_id']] = $label;
+            $names[$u['username']] = $label;
+        }
+    }
+    foreach ($rows as &$row) {
+        $row['action_by_name'] = $names[$row['action_by']] ?? $row['action_by'];
+    }
+    unset($row);
+    return $rows;
 }
 
 // ── Finance ──────────────────────────────────────────────────────────────────
