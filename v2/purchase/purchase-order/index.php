@@ -313,10 +313,14 @@ function getDetailPurchaseOrder($conn, $purchase_order_id, $company_id) {
 
     // FE-PAGE-13: qty yang sudah diterima per item, dari penerimaan barang aktif (tidak Rejected/Voided).
     // Dicocokkan per nama produk yang dinormalisasi, sama dengan validasi BE-TRX-16 (documentChildTotals).
+    // FE: qty yang sudah difakturkan per item (faktur tidak Rejected/Voided). Dipakai FE untuk menentukan
+    // apakah tombol "Buat Faktur" masih perlu tampil, sama seperti received_quantity untuk "Terima Barang".
     $received = documentChildTotals($conn, $company_id, documentLinkConfig('purchase_receive'), $purchase_order_id, false);
+    $invoiced = documentChildTotals($conn, $company_id, documentLinkConfig('purchase_invoice'), $purchase_order_id, false);
     foreach ($purchase_order['items'] as &$po_item) {
         $key = strtolower(trim((string)($po_item['product_name'] ?? '')));
         $po_item['received_quantity'] = $received[$key]['qty'] ?? '0';
+        $po_item['invoiced_quantity'] = $invoiced[$key]['qty'] ?? '0';
     }
     unset($po_item);
 
