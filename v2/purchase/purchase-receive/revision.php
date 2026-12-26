@@ -40,6 +40,24 @@ function revisePurchaseReceiveWithItems($conn, $purchase_receive_id, $input, $us
         }
     }
 
+    // Lokasi gudang (opsional, sama seperti create). '' = kosongkan. Diisi berarti lokasi harus milik perusahaan ini.
+    $location_sql = null; // null: tidak diubah; selain itu ekspresi SQL ('NULL' atau id ber-kutip)
+    if (array_key_exists('location_id', $input)) {
+        $val = trim((string)$input['location_id']);
+        if ($val === '') {
+            $location_sql = 'NULL';
+        } else {
+            $loc = mysqli_real_escape_string($conn, $val);
+            $cid = mysqli_real_escape_string($conn, $company_id);
+            $location_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".warehouse_location WHERE id = '$loc' AND company_id = '$cid' AND deleted_at IS NULL LIMIT 1");
+            if (!$location_check || mysqli_num_rows($location_check) === 0) {
+                jsonResponse(404, 'Warehouse location not found');
+                return;
+            }
+            $location_sql = "'$loc'";
+        }
+    }
+
     // ---- Validasi item ----
     $items = $input['items'] ?? null;
     if (!is_array($items) || count($items) === 0) {
@@ -134,9 +152,9 @@ function revisePurchaseReceiveWithItems($conn, $purchase_receive_id, $input, $us
     $ppn_type_id  = purchaseOrderPpnTypeIdForDoc($conn, 'purchase_receive', $purchase_receive_id, $company_id);
 
     withDocumentLock($conn, APP_SCHEMA . '.purchase_receive', $status_table, $purchase_receive_id, $company_id, ['Rejected'], 'Purchase receive', 'revise',
-        function () use ($conn, $purchase_receive_id, $company_id, $username, $header, $rows, $removed_ids, $kurs_expr, $qc_hold_enabled, $notes, $now, $id_sql, $cid_sql, $user_sql, $status_table, $ppn_type_id) {
+        function () use ($conn, $purchase_receive_id, $company_id, $username, $header, $rows, $removed_ids, $kurs_expr, $location_sql, $qc_hold_enabled, $notes, $now, $id_sql, $cid_sql, $user_sql, $status_table, $ppn_type_id) {
             // BE-27: nilai lama header dan item sebelum revisi, dicatat per item di audit_log.changes.
-            $audit_args  = [APP_SCHEMA . '.purchase_receive', $purchase_receive_id, ['ship_via_id', 'receiving_date', 'ship_date'], APP_SCHEMA . '.purchase_receive_item', 'purchase_receive_id', ['product_id', 'product_name', 'quantity', 'unit_price', 'packaging_size']];
+            $audit_args  = [APP_SCHEMA . '.purchase_receive', $purchase_receive_id, ['ship_via_id', 'receiving_date', 'ship_date', 'location_id'], APP_SCHEMA . '.purchase_receive_item', 'purchase_receive_id', ['product_id', 'product_name', 'quantity', 'unit_price', 'packaging_size']];
             $audit_before = auditRevisionSnapshot($conn, ...$audit_args);
             $draft_id = getDocumentStatusId($conn, $status_table, 'Draft');
             if (!$draft_id) {
@@ -150,6 +168,9 @@ function revisePurchaseReceiveWithItems($conn, $purchase_receive_id, $input, $us
             }
             if ($kurs_expr !== null) {
                 $set[] = "kurs = $kurs_expr";
+            }
+            if ($location_sql !== null) {
+                $set[] = "location_id = $location_sql";
             }
             $set[] = "status_id = '$draft_id'";
             $set[] = "updated_by = '$user_sql'";
