@@ -101,6 +101,7 @@ function loginUser($conn, $input): void {
             'mfa_required'     => true,
             'mfa_challenge_id' => $challenge['challenge_id'],
             'channel'          => $challenge['channel'],
+            'destination'      => $challenge['destination'],
             'expires_in'       => $challenge['expires_in'],
         ]);
         return;

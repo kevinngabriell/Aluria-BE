@@ -27,7 +27,8 @@ function fetchAuthState(mysqli $conn, string $userId, ?string $sid = null): ?arr
          FROM " . CORE_SCHEMA . ".app_user u
          JOIN " . CORE_SCHEMA . ".app_company c ON c.company_id = u.company_id
          LEFT JOIN " . CORE_SCHEMA . ".app_session s
-                ON s.session_id = ? AND s.user_id = u.user_id AND s.app_id = u.app_id
+                ON s.session_id = ? AND s.user_id COLLATE utf8mb4_0900_ai_ci = u.user_id
+               AND s.app_id COLLATE utf8mb4_0900_ai_ci = u.app_id
          WHERE u.user_id = ? AND u.app_id = ?
          LIMIT 1"
     );

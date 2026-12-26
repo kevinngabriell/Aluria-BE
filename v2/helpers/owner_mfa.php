@@ -38,7 +38,7 @@ function startOwnerMfaChallenge($conn, array $user_row, string $ip, ?array $send
 
     // Dev default OTP (helpers/otp.php): nothing is delivered, the fixed code is accepted as-is.
     if (devDefaultOtp() !== null) {
-        return ['challenge_id' => $issued['otp_id'], 'channel' => 'dev', 'expires_in' => OWNER_MFA_TTL_SECONDS];
+        return ['challenge_id' => $issued['otp_id'], 'channel' => 'dev', 'destination' => maskOtpDestination($phone, $email), 'expires_in' => OWNER_MFA_TTL_SECONDS];
     }
 
     $senders ??= [
@@ -80,7 +80,29 @@ function startOwnerMfaChallenge($conn, array $user_row, string $ip, ?array $send
     if ($channel === null) {
         return null;
     }
-    return ['challenge_id' => $issued['otp_id'], 'channel' => $channel, 'expires_in' => OWNER_MFA_TTL_SECONDS];
+    $destination = $channel === 'whatsapp' ? maskOtpDestination($phone, '') : maskOtpDestination('', $email);
+    return ['challenge_id' => $issued['otp_id'], 'channel' => $channel, 'destination' => $destination, 'expires_in' => OWNER_MFA_TTL_SECONDS];
+}
+
+/**
+ * Tujuan kirim kode untuk ditampilkan ke user, disamarkan: nomor 0812****678, email t***2@aluria.com.
+ * Isi salah satu: $phone (kanal WhatsApp) atau $email (kanal email).
+ */
+function maskOtpDestination(string $phone, string $email): string {
+    if ($phone !== '') {
+        $digits = preg_replace('/\D/', '', $phone);
+        $len = strlen($digits);
+        if ($len <= 7) {
+            return str_repeat('*', $len);
+        }
+        return substr($digits, 0, 4) . str_repeat('*', $len - 7) . substr($digits, -3);
+    }
+    if ($email !== '' && str_contains($email, '@')) {
+        [$local, $domain] = explode('@', $email, 2);
+        $masked = strlen($local) <= 2 ? $local[0] . '***' : $local[0] . '***' . substr($local, -1);
+        return $masked . '@' . $domain;
+    }
+    return '';
 }
 
 /** The account a challenge belongs to, or null when the challenge is unknown, used, or expired. */
