@@ -333,7 +333,7 @@ function updateSalesDelivery($conn, $sales_delivery_id, $input, $username, $comp
                     throw new Exception(mysqli_error($conn));
                 }
             } catch (mysqli_sql_exception $e) {
-                // BE-TRX-10: nomor DO yang diedit bentrok dengan dokumen lain = 409, bukan 500.
+                // BE-TRX-10: bentrok unique key saat update = 409, bukan 500. Nomor DO tidak diubah di sini.
                 if (isDuplicateKeyException($e)) {
                     return ['code' => 409, 'message' => 'Sales delivery number already used'];
                 }
@@ -546,10 +546,14 @@ function rejectSalesDelivery($conn, $sales_delivery_id, $input, $username, $comp
             $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT do_display_number, created_by FROM " . APP_SCHEMA . ".sales_delivery WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
             return null;
         },
-        'after'        => function (array $ctx) use ($conn, $sales_delivery_id, $company_id, $username, $notes) {
-            $doc = $ctx['doc'];
+        // R2-BE-123: audit dan pembatalan token ditulis di dalam transaksi (post), bukan setelah commit.
+        'post'         => function (array $ctx) use ($conn, $sales_delivery_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'rejected', $username, $notes);
             invalidateApprovalTokens($conn, 'sales_delivery', $sales_delivery_id);
+        },
+        // Notifikasi tetap setelah commit.
+        'after'        => function (array $ctx) use ($conn, $sales_delivery_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
 
             $rejector_name = resolveDisplayName($conn, $username);
             $reason_text   = $notes ? " Alasan: $notes" : '';
@@ -579,7 +583,7 @@ function reviseSalesDelivery($conn, $sales_delivery_id, $input, $username, $comp
         'target'       => 'Draft',
         'stamp'        => null,
         'success'      => 'Sales delivery revised successfully',
-        'after'        => function (array $ctx) use ($conn, $sales_delivery_id, $company_id, $username, $notes) {
+        'post'         => function (array $ctx) use ($conn, $sales_delivery_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'revised', $username, $notes);
         },
     ], $sales_delivery_id, $company_id, $username, $notes);
@@ -613,13 +617,12 @@ function voidSalesDelivery($conn, $sales_delivery_id, $input, $username, $compan
             voidDocumentWarehouseStock($conn, $company_id, 'sales_delivery', $sales_delivery_id, $username);
             reverseJournalForDocument($conn, $company_id, 'sales_delivery', $sales_delivery_id, $username);
             assertInvoiceWithinDeliveries($conn, $company_id, (string)$sd['parent_id']);
+            // R2-BE-123: audit di dalam transaksi yang sama dengan pembalikan stok dan jurnal.
+            insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'voided', $username, $reason);
 
             return [
-                'code'         => 200,
-                'message'      => 'Sales delivery voided successfully',
-                'after_commit' => function () use ($conn, $sales_delivery_id, $company_id, $username, $reason) {
-                    insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'voided', $username, $reason);
-                },
+                'code'    => 200,
+                'message' => 'Sales delivery voided successfully',
             ];
         }, $username);
 }

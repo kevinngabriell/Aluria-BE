@@ -27,6 +27,12 @@ class FileKeyTest extends PHPUnit\Framework\TestCase {
         $this->assertFalse(validOwnedKey('comp-1', 'comp-1'));
     }
 
+    public function testOverlongKeyIsRejected(): void {
+        // Same 512-byte limit the document-watermark endpoint used before it shared this rule (R2-BE-119).
+        $this->assertTrue(validOwnedKey('comp-1/' . str_repeat('a', 500) . '.pdf', 'comp-1'));
+        $this->assertFalse(validOwnedKey('comp-1/' . str_repeat('a', 520) . '.pdf', 'comp-1'));
+    }
+
     public function testEmptyKeyOrCompanyIsRejected(): void {
         $this->assertFalse(validOwnedKey('', 'comp-1'));
         $this->assertFalse(validOwnedKey('/general/3f2a.pdf', ''));

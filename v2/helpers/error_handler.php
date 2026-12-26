@@ -242,10 +242,6 @@ function logException(Throwable $e, string $context = ''): array {
     return $details;
 }
 
-function safeExceptionResponse(Throwable $e, string $context = ''): array {
-    return logException($e, $context);
-}
-
 /**
  * Logs the exception and returns the payload to put in a response's `data`.
  * Details are returned only in development; production gets [] (error_id is still sent).

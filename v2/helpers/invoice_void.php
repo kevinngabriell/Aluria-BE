@@ -20,11 +20,19 @@ require_once __DIR__ . '/finance_payment.php';
 /**
  * BE-12: pembayaran dan baseline dicocokkan per pihak (customer_id / supplier_id) + nomor faktur.
  * Dua pihak dengan nomor faktur yang sama tidak boleh saling memengaruhi.
+ *
+ * R2-BE-125: hanya pembayaran yang masih hidup yang memblokir void. Pembayaran 'rejected' sudah
+ * dibatalkan dan tidak boleh mengunci faktur. Status yang dihitung: draft, submitted,
+ * partially_approved (menunggu persetujuan, termasuk "pending_approval" di layar) dan posted.
  */
+const FINANCE_PAYMENT_LIVE_STATUSES = ['draft', 'submitted', 'partially_approved', 'posted'];
+
 function assertNoPaymentsForInvoice($conn, string $company_id, string $party_column, string $party_id, string $invoice_number, string $label): void {
     assertFinancePartyColumn($party_column);
+    $live = "'" . implode("', '", FINANCE_PAYMENT_LIVE_STATUSES) . "'";
     $row = dbOne($conn, "SELECT COUNT(*) AS n FROM " . APP_SCHEMA . ".finance_payment
-        WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NOT NULL AND deleted_at IS NULL",
+        WHERE company_id = ? AND invoice_number = ? AND $party_column = ? AND payment_date IS NOT NULL AND deleted_at IS NULL
+          AND transaction_status IN ($live)",
         [$company_id, $invoice_number, $party_id]);
     if ((int)($row['n'] ?? 0) > 0) {
         throw new BusinessRuleException("$label $invoice_number sudah punya pembayaran. Batalkan pembayarannya dulu", 409);

@@ -66,6 +66,12 @@ if (!defined('APP_ENV'))     define('APP_ENV',     getenv('APP_ENV') ?: ($_ENV['
 if (APP_ENV === 'production' && trim((string)($_ENV['OTP_DEFAULT_CODE'] ?? getenv('OTP_DEFAULT_CODE') ?: '')) !== '') {
     error_log('WARNING: OTP_DEFAULT_CODE is set in a production environment and is ignored. Remove it from .env.');
 }
+// DB_HOST is ignored in production: connection/db.php always uses 127.0.0.1 there. Warn so a host copied
+// from dev is not mistaken for a working setting (R2-BE-121).
+$db_host_env = trim((string)($_ENV['DB_HOST'] ?? getenv('DB_HOST') ?: ''));
+if (APP_ENV === 'production' && $db_host_env !== '' && $db_host_env !== '127.0.0.1') {
+    error_log('WARNING: DB_HOST is set in a production environment and is ignored (the connection uses 127.0.0.1). Remove it from .env.');
+}
 // Fail fast (BE-CORE-31). These have no safe default: an empty APP_ID runs every query with app_id = ''
 // and reports "user not found", and a silent 'movira_core_dev' fallback in production points at the wrong schema.
 // Same pattern as JWT_SECRET_V2 below. Skipped for a name whose constant a test or caller already defined.

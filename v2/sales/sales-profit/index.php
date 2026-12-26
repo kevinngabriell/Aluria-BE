@@ -335,10 +335,12 @@ function approveSalesProfit($conn, $sales_profit_id, $input, $username, $company
                 WHERE sp.id = '{$ctx['id_sql']}' AND sp.company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
             return null;
         },
+        'post'         => function (array $ctx) use ($conn, $sales_profit_id, $company_id, $username, $notes) {
+            insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'approved', $username, $notes);
+        },
         'after'        => function (array $ctx) use ($conn, $sales_profit_id, $company_id, $username, $notes) {
             $doc = $ctx['doc'];
             $now = $ctx['now'];
-            insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'approved', $username, $notes);
 
             $approver_name = resolveDisplayName($conn, $username);
             $total_profit  = calculateSalesProfitTotal($conn, $sales_profit_id);
@@ -379,9 +381,11 @@ function rejectSalesProfit($conn, $sales_profit_id, $input, $username, $company_
                 WHERE sp.id = '{$ctx['id_sql']}' AND sp.company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
             return null;
         },
+        'post'         => function (array $ctx) use ($conn, $sales_profit_id, $company_id, $username, $notes) {
+            insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'rejected', $username, $notes);
+        },
         'after'        => function (array $ctx) use ($conn, $sales_profit_id, $company_id, $username, $notes) {
             $doc = $ctx['doc'];
-            insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'rejected', $username, $notes);
 
             $rejector_name = resolveDisplayName($conn, $username);
             $reason_text   = $notes ? " Alasan: $notes" : '';
@@ -411,7 +415,7 @@ function reviseSalesProfit($conn, $sales_profit_id, $input, $username, $company_
         'target'       => 'Draft',
         'stamp'        => null,
         'success'      => 'Sales profit revised successfully',
-        'after'        => function (array $ctx) use ($conn, $sales_profit_id, $company_id, $username, $notes) {
+        'post'         => function (array $ctx) use ($conn, $sales_profit_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'sales_profit', $sales_profit_id, 'revised', $username, $notes);
         },
     ], $sales_profit_id, $company_id, $username, $notes);

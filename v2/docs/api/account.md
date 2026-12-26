@@ -1,6 +1,6 @@
 # Account API
 
-> **Last updated:** 2026-07-07 08:11:31 WIB
+> **Last updated:** 2026-12-26 WIB
 > **Base URL:** `/api/v2/account`
 > **Auth:** No auth required, except `GET /account/my-permissions` which requires `Authorization: Bearer <token>`
 
@@ -13,13 +13,25 @@
 | POST | `/api/v2/account/login` | Authenticate a user and receive a JWT |
 | POST | `/api/v2/account/send-otp` | Send a registration OTP via WhatsApp |
 | POST | `/api/v2/account/register` | Register a new user into an existing company |
+| POST | `/api/v2/account/register-owner` | Register a company and its Business Owner |
+| POST | `/api/v2/account/verify-email` | Confirm the email verification code |
+| POST | `/api/v2/account/resend-email-verification` | Send a new email verification code |
+| POST | `/api/v2/account/forgot-password` | Start a password reset |
+| POST | `/api/v2/account/reset-password` | Set a new password with the reset code |
+| POST | `/api/v2/account/change-password` | Change the password of the signed-in user (Bearer) |
+| POST | `/api/v2/account/logout` | Sign out this device, or every device with `{"all_devices": true}` (Bearer) |
+| GET | `/api/v2/account/sessions` | List the signed-in user's devices (Bearer) |
+| DELETE | `/api/v2/account/sessions/{sid}` | Sign out one of the caller's own devices (Bearer) |
 | GET | `/api/v2/account/my-permissions` | Get the permission list granted to the caller's role |
+| POST | `/api/v2/account/verify-login-otp` | Business Owner MFA step. **Not yet routed**, see the login section |
+
+This file documents `login`, `send-otp`, `register`, and `my-permissions` in detail. For the other actions, read the handler in `v2/auth/` and `docs/SHARED_AUTH_MOVIRA_CORE_GUIDE.md`.
 
 ---
 
 ### POST `/api/v2/account/login`
 
-Authenticates an existing Aluria user. Returns a signed JWT (8-hour expiry) and minimal user and company metadata.
+Authenticates an existing Aluria user. Returns a signed JWT (10-hour expiry) and minimal user and company metadata. A Business Owner does not get a token in this response. See the MFA response below.
 
 #### Request body (`application/json`)
 
@@ -54,23 +66,46 @@ Authenticates an existing Aluria user. Returns a signed JWT (8-hour expiry) and 
 }
 ```
 
+**Business Owner (MFA, D16):** when the user's role is `Business Owner` and `OWNER_MFA_ENABLED` is on (the default), the password is checked and a code is sent, but no token is issued. The response is:
+
+```json
+{
+  "status_code": 200,
+  "status_message": "Verification code sent. Enter it to finish signing in.",
+  "data": {
+    "mfa_required": true,
+    "mfa_challenge_id": "otp_...",
+    "channel": "whatsapp",
+    "expires_in": 600
+  }
+}
+```
+
+The code is valid for 10 minutes. The second step is `POST /api/v2/account/verify-login-otp` with body `{"mfa_challenge_id": "...", "otp_code": "123456"}`, which returns the token. **Current state:** `auth/verify-login-otp.php` exists, but its route is not in the action map in `v2/index.php`, so the call returns 404 until that is added.
+
 **JWT payload claims:**
 
 | Claim | Type | Description |
 |---|---|---|
 | `user_id` | string | User's ID (`usr_` prefix) |
+| `sub` | string | Same value as `user_id`. The actor identity (`currentActorId()`) |
 | `username` | string | User's username (same as email) |
 | `email` | string | User's email address |
 | `first_name` | string | First name |
 | `last_name` | string | Last name |
-| `app_id` | string | Always `"aluria"` |
+| `app_id` | string | This deployment's `APP_ID` (for example `appe16592...`), not a fixed string |
+| `sid` | string | Device session id, a row in `app_session`. Logout revokes it |
+| `tv` | int | Token version. Checked against `app_user.token_version` on every request |
+| `iss` | string | Always `"aluria-api"` |
+| `aud` | string | The `APP_ID`. Tokens for another app are rejected |
+| `jti` | string | Token id, for traceability. It is not stored |
 | `app_role_id` | string | Role assigned to this user |
 | `company_id` | string | Company this user belongs to |
 | `position_id` | string | Position ID |
 | `days_remaining` | int | Days until next billing. `0` if no active subscription. |
 | `language` | string | `"id"` or `"en"` |
 | `iat` | int | Issued-at Unix timestamp |
-| `exp` | int | Expiry Unix timestamp (`iat + 28800`, i.e. 8 hours) |
+| `exp` | int | Expiry Unix timestamp (`iat + 36000`, i.e. 10 hours) |
 
 #### Failure responses
 
@@ -274,7 +309,7 @@ All error responses include an optional `error_code` field for frontend localisa
 
 - **Permission map is not in the JWT.** After login, fetch `GET /account/my-permissions` separately to get the permission list for the session — both a flat `permissions` array (for quick `hasPermission(key)` checks) and a `modules`-grouped shape (for rendering a permissions/access-control screen).
 - **Call `POST /account/send-otp` before calling register** to have an OTP generated and delivered via WhatsApp.
-- **Token expiry is 8 hours.** There is no refresh token endpoint; the user must log in again after expiry.
+- **Token expiry is 10 hours.** There is no refresh token endpoint; the user must log in again after expiry. A logout, a password change, or a role change ends the token earlier (see `docs/SHARED_AUTH_MOVIRA_CORE_GUIDE.md` §6.2).
 - **Email enumeration prevention.** The login endpoint returns the same `AUTH_001` message whether the email does not exist or the password is wrong. Do not try to infer existence from the response.
 - **Rate limit counters are server-side only.** The remaining attempt count is never exposed in the response.
 - **Position is assigned post-registration.** A newly registered (non-first) user has no `position_id` or specific role until a company admin approves the account and assigns them, since the registrant has no way to look up valid position IDs at signup time.

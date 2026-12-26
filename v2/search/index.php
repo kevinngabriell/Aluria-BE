@@ -193,8 +193,10 @@ function searchFinancePayments($conn, $company_id, $search, $limit) {
     while ($row = mysqli_fetch_assoc($result)) {
         $items[] = [
             'id'       => $row['id'],
-            'title'    => $row['invoice_number'],
-            'subtitle' => $row['customer_name'] ?? $row['supplier_name'],
+            'title'       => $row['invoice_number'],
+            'subtitle'    => $row['customer_name'] ?? $row['supplier_name'],
+            'customer_id' => $row['customer_id'],
+            'supplier_id' => $row['supplier_id'],
         ];
     }
     return $items;
@@ -203,7 +205,7 @@ function searchFinancePayments($conn, $company_id, $search, $limit) {
 // BE-SRC-01: setiap grup hanya tampil untuk pengguna yang punya key view modulnya
 // (migrasi v80: <modul>.view). Master memakai master.<entitas>.view (migrasi v69).
 const SEARCH_GROUP_PERMISSIONS = [
-    'sales-order'         => ['sales.so.view'],
+    'sales-order'         => ['sales_order.view'],
     'sales-invoice'       => ['sales_invoice.view'],
     'sales-delivery'      => ['sales_delivery.view'],
     'sales-sppb'          => ['sales_sppb.view'],

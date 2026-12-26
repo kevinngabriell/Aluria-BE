@@ -515,10 +515,12 @@ function approvePurchaseOrder($conn, $purchase_order_id, $input, $username, $com
             $ctx['response_data'] = ['skipped_products' => purchaseOrderSkippedProductNames($conn, $company_id, $ctx['id_sql'])];
             return null;
         },
-        'after'        => function (array $ctx) use ($conn, $purchase_order_id, $company_id, $username, $notes) {
-            $doc = $ctx['doc'];
+        'post'         => function (array $ctx) use ($conn, $purchase_order_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'approved', $username, $notes);
             invalidateApprovalTokens($conn, 'purchase_order', $purchase_order_id);
+        },
+        'after'        => function (array $ctx) use ($conn, $purchase_order_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
 
             $approver_name = resolveDisplayName($conn, $username);
             notify($conn, [
@@ -551,10 +553,12 @@ function rejectPurchaseOrder($conn, $purchase_order_id, $input, $username, $comp
             $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT po_display_number, created_by FROM " . APP_SCHEMA . ".purchase_order WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
             return null;
         },
-        'after'        => function (array $ctx) use ($conn, $purchase_order_id, $company_id, $username, $notes) {
-            $doc = $ctx['doc'];
+        'post'         => function (array $ctx) use ($conn, $purchase_order_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'rejected', $username, $notes);
             invalidateApprovalTokens($conn, 'purchase_order', $purchase_order_id);
+        },
+        'after'        => function (array $ctx) use ($conn, $purchase_order_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
 
             $rejector_name = resolveDisplayName($conn, $username);
             $reason_text   = $notes ? " Alasan: $notes." : '';
@@ -584,7 +588,7 @@ function revisePurchaseOrder($conn, $purchase_order_id, $input, $username, $comp
         'target'       => 'Draft',
         'stamp'        => null,
         'success'      => 'Purchase order revised successfully',
-        'after'        => function (array $ctx) use ($conn, $company_id, $purchase_order_id, $username, $notes) {
+        'post'         => function (array $ctx) use ($conn, $company_id, $purchase_order_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'revised', $username, $notes);
         },
     ], $purchase_order_id, $company_id, $username, $notes);
@@ -608,12 +612,11 @@ function closePurchaseOrder($conn, $purchase_order_id, $input, $username, $compa
             dbExec($conn, "UPDATE " . APP_SCHEMA . ".purchase_order SET status_id = ?, updated_by = ?, updated_at = ?
                 WHERE id = ? AND company_id = ?", [$status_id, $username, $now, $purchase_order_id, $company_id]);
 
+            // R2-BE-123: audit di dalam transaksi yang sama dengan perubahan status.
+            insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'closed', $username, $notes);
             return [
                 'code'         => 200,
                 'message'      => 'Purchase order closed successfully',
-                'after_commit' => function () use ($conn, $purchase_order_id, $company_id, $username, $notes) {
-                    insertAuditLog($conn, $company_id, 'purchase_order', $purchase_order_id, 'closed', $username, $notes);
-                },
             ];
         }, $username);
 }

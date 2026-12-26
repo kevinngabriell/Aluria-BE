@@ -9,6 +9,21 @@ require_once __DIR__ . '/../helpers/file_keys.php';
 
 const FILE_MAX_BYTES = 10 * 1024 * 1024;
 
+// Total file aktif per perusahaan (R2-BE-120). Default 1 GB, bisa diubah lewat FILE_COMPANY_QUOTA_MB di .env.
+const FILE_COMPANY_QUOTA_MB_DEFAULT = 1024;
+
+function fileCompanyQuotaBytes(): int {
+    $mb = (int)(getenv('FILE_COMPANY_QUOTA_MB') ?: ($_ENV['FILE_COMPANY_QUOTA_MB'] ?? FILE_COMPANY_QUOTA_MB_DEFAULT));
+    return max(1, $mb) * 1024 * 1024;
+}
+
+// Jumlah byte file aktif (belum dihapus) milik perusahaan. Dipakai untuk memeriksa kuota sebelum upload.
+function fileCompanyUsedBytes($conn, string $company_id): int {
+    $row = dbOne($conn, "SELECT COALESCE(SUM(file_size), 0) AS used FROM " . APP_SCHEMA . ".file_object
+        WHERE company_id = ? AND deleted_at IS NULL", [$company_id]);
+    return (int)($row['used'] ?? 0);
+}
+
 // extension => [Content-Type stored on the object, MIME types libmagic may report for the real bytes].
 // The extension alone is never trusted: the bytes must match one of the detected types (BE-CORE-13).
 const FILE_ALLOWED_EXT = [
@@ -96,6 +111,13 @@ function uploadFile(array $authUser, string $company_id): void {
     $sha256   = hash('sha256', $content);
     $fileName = substr(basename($file['name']), 0, 255);
 
+    // R2-BE-120: kuota per perusahaan dicek sebelum objek ditulis. Cek dan tulis tidak dikunci bersama,
+    // jadi dua upload paralel yang tepat di batas kuota bisa melewatinya sedikit.
+    if (fileCompanyUsedBytes($conn, $company_id) + $size > fileCompanyQuotaBytes()) {
+        jsonResponse(413, 'Storage quota for this company is full. Delete unused files or contact your administrator.');
+        return;
+    }
+
     s3PutObject($key, $content, $contentType);
 
     $fileId = generateUUID();
@@ -169,6 +191,41 @@ function deleteFile(array $authUser, string $company_id): void {
     jsonResponse(200, 'File deleted successfully');
 }
 
+// R2-BE-120: izin GET mengikuti modul asal file, bukan hanya kepemilikan perusahaan.
+// File tanpa baris file_object tidak bisa dicek modulnya, jadi ditolak (fail closed), sama seperti delete.
+function issueFileUrl(array $authUser, string $company_id): void {
+    $key = (string)($_GET['key'] ?? '');
+    if (!validOwnedKey($key, $company_id)) {
+        jsonResponse(400, 'A valid key is required');
+        return;
+    }
+
+    $conn = getConn();
+    $stmt = $conn->prepare("SELECT module FROM " . APP_SCHEMA . ".file_object
+        WHERE company_id = ? AND file_key = ? AND deleted_at IS NULL LIMIT 1");
+    $stmt->bind_param('ss', $company_id, $key);
+    $stmt->execute();
+    $row = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    if (!$row) {
+        jsonResponse(404, 'File not found');
+        return;
+    }
+
+    $module = (string)$row['module'];
+    if (!array_key_exists($module, FILE_MODULES)) {
+        jsonResponse(403, 'You do not have permission to access this file');
+        return;
+    }
+    $perm = FILE_MODULES[$module];
+    if ($perm !== null && !userHasPermission($conn, $authUser['app_role_id'] ?? null, $perm)) {
+        jsonResponse(403, 'You do not have permission to access this file');
+        return;
+    }
+
+    jsonResponse(200, 'File URL generated', ['url' => s3PresignGetUrl($key), 'expires_in' => 300]);
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser   = requireAuth();
@@ -186,9 +243,7 @@ try {
             uploadFile($authUser, $company_id);
             break;
         case 'GET':
-            $key = (string)($_GET['key'] ?? '');
-            if (!validOwnedKey($key, $company_id)) { jsonResponse(400, 'A valid key is required'); break; }
-            jsonResponse(200, 'File URL generated', ['url' => s3PresignGetUrl($key), 'expires_in' => 300]);
+            issueFileUrl($authUser, $company_id);
             break;
         case 'DELETE':
             deleteFile($authUser, $company_id);

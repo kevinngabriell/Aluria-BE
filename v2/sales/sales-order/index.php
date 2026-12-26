@@ -243,13 +243,19 @@ function getDetailSalesOrder($conn, $sales_order_id, $company_id) {
 function updateSalesOrder($conn, $sales_order_id, $input, $username, $company_id) {
     $updates = [];
 
+    // R2-BE-124: nomor SO dialokasikan server saat create dan tidak boleh diubah lewat update.
+    if (array_key_exists('so_display_number', $input)) {
+        jsonResponse(400, 'so_display_number cannot be changed');
+        return;
+    }
+
     // BE-67: pelanggan baru harus milik company ini (sama seperti saat create).
     if (isset($input['customer_id']) && !isTenantRefValid($conn, 'customer', $input['customer_id'], $company_id)) {
         jsonResponse(404, 'Customer not found');
         return;
     }
 
-    $string_fields = ['so_display_number', 'ppn_type_id', 'customer_id', 'send_to_address'];
+    $string_fields = ['ppn_type_id', 'customer_id', 'send_to_address'];
     foreach ($string_fields as $field) {
         if (isset($input[$field])) {
             $val = trim(mysqli_real_escape_string($conn, $input[$field]));
@@ -284,7 +290,7 @@ function updateSalesOrder($conn, $sales_order_id, $input, $username, $company_id
                     throw new Exception(mysqli_error($conn));
                 }
             } catch (mysqli_sql_exception $e) {
-                // BE-TRX-10: nomor SO yang diedit bentrok dengan dokumen lain = 409, bukan 500.
+                // BE-TRX-10: bentrok unique key saat update = 409, bukan 500. Nomor SO tidak diubah di sini (R2-BE-124).
                 if (isDuplicateKeyException($e)) {
                     return ['code' => 409, 'message' => 'Sales order number already used'];
                 }
@@ -373,11 +379,15 @@ function approveSalesOrder($conn, $sales_order_id, $input, $username, $company_i
             $so_total = calculateSalesOrderTotal($conn, $sales_order_id, $ctx['doc']['ppn_percentage'] ?? 0, $ctx['doc']['ppn_name'] ?? '');
             return salesOrderCreditLimitError($conn, $company_id, $ctx['doc']['customer_id'] ?? null, $so_total);
         },
-        'after'        => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
-            $doc = $ctx['doc'];
-            $now = date('Y-m-d H:i:s');
+        // R2-BE-123: audit dan pembatalan token ditulis di dalam transaksi (post), bukan setelah commit.
+        'post'         => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'approved', $username, $notes);
             invalidateApprovalTokens($conn, 'sales_order', $sales_order_id);
+        },
+        // Notifikasi tetap setelah commit: pesan tidak boleh terkirim untuk transaksi yang gagal.
+        'after'        => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username) {
+            $doc = $ctx['doc'];
+            $now = date('Y-m-d H:i:s');
 
             $approver_name = resolveDisplayName($conn, $username);
             $total         = calculateSalesOrderTotal($conn, $sales_order_id, $doc['ppn_percentage'] ?? 0, $doc['ppn_name'] ?? '');
@@ -416,10 +426,12 @@ function rejectSalesOrder($conn, $sales_order_id, $input, $username, $company_id
             $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT so_display_number, created_by FROM " . APP_SCHEMA . ".sales_order WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
             return null;
         },
-        'after'        => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
-            $doc = $ctx['doc'];
+        'post'         => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'rejected', $username, $notes);
             invalidateApprovalTokens($conn, 'sales_order', $sales_order_id);
+        },
+        'after'        => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
 
             $rejector_name = resolveDisplayName($conn, $username);
             $reason_text   = $notes ? " Alasan: $notes." : '';
@@ -449,7 +461,7 @@ function reviseSalesOrder($conn, $sales_order_id, $input, $username, $company_id
         'target'       => 'Draft',
         'stamp'        => null,
         'success'      => 'Sales order revised successfully',
-        'after'        => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
+        'post'         => function (array $ctx) use ($conn, $sales_order_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'revised', $username, $notes);
         },
     ], $sales_order_id, $company_id, $username, $notes);
@@ -472,13 +484,12 @@ function closeSalesOrder($conn, $sales_order_id, $input, $username, $company_id)
             $now = date('Y-m-d H:i:s');
             dbExec($conn, "UPDATE " . APP_SCHEMA . ".sales_order SET status_id = ?, updated_by = ?, updated_at = ?
                 WHERE id = ? AND company_id = ?", [$status_id, $username, $now, $sales_order_id, $company_id]);
+            // R2-BE-123: audit di dalam transaksi yang sama dengan perubahan status.
+            insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'closed', $username, $notes);
 
             return [
-                'code'         => 200,
-                'message'      => 'Sales order closed successfully',
-                'after_commit' => function () use ($conn, $sales_order_id, $company_id, $username, $notes) {
-                    insertAuditLog($conn, $company_id, 'sales_order', $sales_order_id, 'closed', $username, $notes);
-                },
+                'code'    => 200,
+                'message' => 'Sales order closed successfully',
             ];
         }, $username);
 }
@@ -676,7 +687,7 @@ try {
     } elseif ($sales_order_id && $sub_action === 'revision') {
         // FE-PAGE-10 (opsi b): revisi atomik header + item + status Draft dalam satu transaksi.
         if ($method !== 'PUT') { methodNotAllowed(['PUT']); }
-        if (!userHasPermission($conn, $app_role_id, 'sales.so.revise')) {
+        if (!userHasPermission($conn, $app_role_id, 'sales_order.revise')) {
             jsonResponse(403, 'You do not have permission to revise sales orders');
         }
         require_once __DIR__ . '/revision.php';
@@ -695,28 +706,28 @@ try {
         switch ($sub_action) {
             case 'approve':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales.so.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales_order.approve')) {
                     jsonResponse(403, 'You do not have permission to approve sales orders');
                 }
                 approveSalesOrder($conn, $sales_order_id, $input, $username, $company_id);
                 break;
             case 'reject':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales.so.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales_order.approve')) {
                     jsonResponse(403, 'You do not have permission to reject sales orders');
                 }
                 rejectSalesOrder($conn, $sales_order_id, $input, $username, $company_id);
                 break;
             case 'revise':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales.so.revise')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales_order.revise')) {
                     jsonResponse(403, 'You do not have permission to revise sales orders');
                 }
                 reviseSalesOrder($conn, $sales_order_id, $input, $username, $company_id);
                 break;
             case 'close':
                 if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
-                if (!userHasPermission($conn, $app_role_id, 'sales.so.approve')) {
+                if (!userHasPermission($conn, $app_role_id, 'sales_order.approve')) {
                     jsonResponse(403, 'You do not have permission to close sales orders');
                 }
                 closeSalesOrder($conn, $sales_order_id, $input, $username, $company_id);

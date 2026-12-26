@@ -75,10 +75,25 @@ function updateMyProfile($conn, $app_user_id, $input, $username, $company_id) {
             jsonResponse(400, 'phone_number must be a valid Indonesian number starting with 08 or +62');
             return;
         }
+        // R2-BE-118: nomor selalu disimpan dalam bentuk 08… (sama seperti register). Nomor yang sama
+        // dalam bentuk lain (+62…, 62…) hanya diganti formatnya, tanpa OTP, karena pemiliknya tidak berubah.
+        $phone_normalized = normalizeIndonesianPhone($val);
         if (isPhoneChanged($user_row['phone_number'], $val)) {
-            $phone_change                      = ['normalized' => normalizeIndonesianPhone($val)];
-            $app_user_updates['phone_number']  = $val;
+            $phone_change                      = ['normalized' => $phone_normalized];
+            $app_user_updates['phone_number']  = $phone_normalized;
+        } elseif ((string)$user_row['phone_number'] !== $phone_normalized) {
+            $app_user_updates['phone_number']  = $phone_normalized;
         }
+    }
+
+    // FE-66: the UI language is saved on the account so the next login restores it (login returns app_user.language).
+    if (isset($input['language'])) {
+        $val = is_string($input['language']) ? strtolower(trim($input['language'])) : '';
+        if (!in_array($val, ['id', 'en'], true)) {
+            jsonResponse(400, 'language must be id or en');
+            return;
+        }
+        $app_user_updates['language'] = $val;
     }
 
     $profile_fields = []; // kolom employee_profile => nilai (null = NULL di DB)

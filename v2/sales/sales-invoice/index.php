@@ -507,10 +507,12 @@ function rejectSalesInvoice($conn, $sales_invoice_id, $input, $username, $compan
             $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT created_by, invoice_display_number FROM " . APP_SCHEMA . ".sales_invoice WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
             return null;
         },
-        'after'        => function (array $ctx) use ($conn, $sales_invoice_id, $company_id, $username, $notes) {
-            $doc = $ctx['doc'];
+        'post'         => function (array $ctx) use ($conn, $sales_invoice_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'rejected', $username, $notes);
             invalidateApprovalTokens($conn, 'sales_invoice', $sales_invoice_id);
+        },
+        'after'        => function (array $ctx) use ($conn, $sales_invoice_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
 
             $rejector_name = resolveDisplayName($conn, $username);
             $reason_text   = $notes ? " Alasan: $notes" : '';
@@ -563,12 +565,11 @@ function voidSalesInvoice($conn, $sales_invoice_id, $input, $username, $company_
             removeBaselinePayment($conn, $company_id, 'customer_id', $si['customer_id'], $si['invoice_display_number'], $username);
             reverseJournalForDocument($conn, $company_id, 'sales_invoice', $sales_invoice_id, $username);
 
+            // R2-BE-123: audit di dalam transaksi yang sama dengan perubahan status.
+            insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'voided', $username, $reason);
             return [
                 'code'    => 200,
                 'message' => 'Sales invoice voided successfully',
-                'after_commit' => function () use ($conn, $sales_invoice_id, $company_id, $username, $reason) {
-                    insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'voided', $username, $reason);
-                },
             ];
         }, $username);
 }
@@ -585,7 +586,7 @@ function reviseSalesInvoice($conn, $sales_invoice_id, $input, $username, $compan
         'target'       => 'Draft',
         'stamp'        => null,
         'success'      => 'Sales invoice revised successfully',
-        'after'        => function (array $ctx) use ($conn, $sales_invoice_id, $company_id, $username, $notes) {
+        'post'         => function (array $ctx) use ($conn, $sales_invoice_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'sales_invoice', $sales_invoice_id, 'revised', $username, $notes);
         },
     ], $sales_invoice_id, $company_id, $username, $notes);

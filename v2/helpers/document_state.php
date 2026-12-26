@@ -133,16 +133,17 @@ function withDocumentLock($conn, string $table, ?string $status_table, string $i
  * Dipakai saat dokumen partially_approved berubah: tanda tangan lama tidak lagi berlaku
  * untuk nominal/isi yang baru. Wajib dipanggil di dalam withDocumentLock() / transaksi.
  */
-function resetFinanceApprovalSignatures($conn, string $table, string $id, string $company_id, string $username, string $now): void {
+function resetFinanceApprovalSignatures($conn, string $table, string $id, string $company_id, string $username, string $now, array $from_statuses = ['partially_approved']): void {
     $id_sql  = mysqli_real_escape_string($conn, $id);
     $cid_sql = mysqli_real_escape_string($conn, $company_id);
     $user_sql = mysqli_real_escape_string($conn, $username);
+    $from_sql = implode(',', array_map(fn($s) => "'" . mysqli_real_escape_string($conn, $s) . "'", $from_statuses));
     mysqli_query($conn, "UPDATE $table
         SET transaction_status = 'draft',
             approved_by_owner_id = NULL, approved_by_owner_at = NULL,
             approved_by_treasury_id = NULL, approved_by_treasury_at = NULL,
             updated_by = '$user_sql', updated_at = '$now'
-        WHERE id = '$id_sql' AND company_id = '$cid_sql' AND transaction_status = 'partially_approved'");
+        WHERE id = '$id_sql' AND company_id = '$cid_sql' AND transaction_status IN ($from_sql)");
 }
 
 /**

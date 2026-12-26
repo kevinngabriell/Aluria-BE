@@ -5,15 +5,7 @@ require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input ar
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/inline_image.php'; // BE-MST-08
-
-// Keys issued by POST /api/v2/files are "{company_id}/{folder}/{uuid}.{ext}"; a company may
-// only reference its own objects. Mirrors validOwnedKey() in files/index.php.
-function isOwnedFileKey(string $key, string $company_id): bool {
-    return $key !== ''
-        && strlen($key) <= 512
-        && !str_contains($key, '..')
-        && str_starts_with($key, $company_id . '/');
-}
+require_once __DIR__ . '/../../helpers/file_keys.php'; // validOwnedKey(): a company may only reference its own objects (R2-BE-119)
 
 function getAllDocumentWatermarks($conn, $company_id, $params) {
     $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
@@ -69,7 +61,7 @@ function createDocumentWatermark($conn, $input, $username, $company_id) {
     $watermark = null;
 
     if ($file_key !== '') {
-        if (!isOwnedFileKey($file_key, $company_id)) {
+        if (!validOwnedKey($file_key, $company_id)) {
             jsonResponse(400, 'file_key is not a valid file of this company');
             return;
         }
@@ -154,7 +146,7 @@ function updateDocumentWatermark($conn, $document_watermark_id, $input, $usernam
 
     $file_key = isset($input['file_key']) ? trim((string)$input['file_key']) : '';
     if ($file_key !== '') {
-        if (!isOwnedFileKey($file_key, $company_id)) {
+        if (!validOwnedKey($file_key, $company_id)) {
             jsonResponse(400, 'file_key is not a valid file of this company');
             return;
         }

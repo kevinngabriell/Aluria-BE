@@ -591,10 +591,10 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
             }
 
             insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'approved', $username, $notes);
+            invalidateApprovalTokens($conn, 'purchase_receive', $purchase_receive_id);
         },
         'after'        => function (array $ctx) use ($conn, $purchase_receive_id, $company_id, $username) {
             $doc = $ctx['doc'];
-            invalidateApprovalTokens($conn, 'purchase_receive', $purchase_receive_id);
 
             $approver_name = resolveDisplayName($conn, $username);
             notify($conn, [
@@ -629,10 +629,12 @@ function rejectPurchaseReceive($conn, $purchase_receive_id, $input, $username, $
                 WHERE pr.id = '{$ctx['id_sql']}' AND pr.company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
             return null;
         },
-        'after'        => function (array $ctx) use ($conn, $purchase_receive_id, $company_id, $username, $notes) {
-            $doc = $ctx['doc'];
+        'post'         => function (array $ctx) use ($conn, $purchase_receive_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'rejected', $username, $notes);
             invalidateApprovalTokens($conn, 'purchase_receive', $purchase_receive_id);
+        },
+        'after'        => function (array $ctx) use ($conn, $purchase_receive_id, $company_id, $username, $notes) {
+            $doc = $ctx['doc'];
 
             $rejector_name = resolveDisplayName($conn, $username);
             $reason_text   = $notes ? " Alasan: $notes." : '';
@@ -662,7 +664,7 @@ function revisePurchaseReceive($conn, $purchase_receive_id, $input, $username, $
         'target'       => 'Draft',
         'stamp'        => null,
         'success'      => 'Purchase receive revised successfully',
-        'after'        => function (array $ctx) use ($conn, $purchase_receive_id, $company_id, $username, $notes) {
+        'post'         => function (array $ctx) use ($conn, $purchase_receive_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'revised', $username, $notes);
         },
     ], $purchase_receive_id, $company_id, $username, $notes);
@@ -696,12 +698,11 @@ function voidPurchaseReceive($conn, $purchase_receive_id, $input, $username, $co
             reverseJournalForDocument($conn, $company_id, 'purchase_receive', $purchase_receive_id, $username);
             assertInvoiceWithinReceipts($conn, $company_id, (string)$pr['purchase_order_id']);
 
+            // R2-BE-123: audit di dalam transaksi yang sama dengan perubahan status.
+            insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'voided', $username, $reason);
             return [
                 'code'         => 200,
                 'message'      => 'Purchase receive voided successfully',
-                'after_commit' => function () use ($conn, $purchase_receive_id, $company_id, $username, $reason) {
-                    insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'voided', $username, $reason);
-                },
             ];
         }, $username);
 }

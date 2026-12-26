@@ -8,8 +8,9 @@ require_once __DIR__ . '/../helpers/sales_profit_report.php'; // BE-RPT-10: tang
 // existing cogs-report and the dashboard's profit_summary widget — there is
 // no COGS-specific account_type in account_code (only revenue/expense), so
 // the account_code-based /profit-loss total can't be decomposed into "cost
-// of goods" vs opex. net_profit in the monthly series below is therefore
-// gross profit (revenue - COGS), not profit after operating expenses.
+// of goods" vs opex. The monthly series therefore reports gross_profit (revenue - COGS).
+// R2-BE-126: net_profit tetap ada dengan nilai yang sama sebagai alias lama (FE masih membacanya),
+// jangan dipakai sebagai laba bersih.
 function buildFinanceRevenueCogs($conn, $company_id, $date_from, $date_to) {
     $result = mysqli_query($conn, "SELECT
             COALESCE(SUM(spi.price * spi.quantity), 0) AS revenue,
@@ -38,7 +39,7 @@ function buildFinanceSummary($conn, $company_id, $ytd_from, $ytd_to) {
 function buildFinanceMonthly($conn, $company_id, $monthly_from, $monthly_to) {
     $months = [];
     foreach (buildAnalyticsMonthBuckets($monthly_from, $monthly_to) as $ym) {
-        $months[$ym] = ['month' => $ym, 'revenue' => '0.00', 'cogs' => '0.00', 'net_profit' => '0.00'];
+        $months[$ym] = ['month' => $ym, 'revenue' => '0.00', 'cogs' => '0.00', 'gross_profit' => '0.00', 'net_profit' => '0.00'];
     }
 
     $result = mysqli_query($conn, "SELECT DATE_FORMAT(" . SALES_PROFIT_DOC_DATE_SQL . ", '%Y-%m') AS ym,
@@ -54,7 +55,9 @@ function buildFinanceMonthly($conn, $company_id, $monthly_from, $monthly_to) {
             $cogs    = bcadd($row['cogs'], '0', 2);
             $months[$row['ym']]['revenue']    = $revenue;
             $months[$row['ym']]['cogs']       = $cogs;
-            $months[$row['ym']]['net_profit'] = bcsub($revenue, $cogs, 2);
+            $gross = bcsub($revenue, $cogs, 2);
+            $months[$row['ym']]['gross_profit'] = $gross;
+            $months[$row['ym']]['net_profit']   = $gross; // alias lama, lihat komentar di atas
         }
     }
 

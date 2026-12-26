@@ -163,7 +163,7 @@ Requires `analytics.finance.view`.
       "gross_margin_percent": 16.55
     },
     "monthly": [
-      { "month": "2025-09", "revenue": 0, "cogs": 0, "net_profit": 0 }
+      { "month": "2025-09", "revenue": 0, "cogs": 0, "gross_profit": 0, "net_profit": 0 }
     ],
     "top_debtors": [
       { "partner_name": "PT Contoh Sejahtera", "outstanding": 5017761469.08 }
@@ -176,7 +176,8 @@ Requires `analytics.finance.view`.
 ```
 
 - `revenue` / `cogs` / `gross_profit` / `gross_margin_percent` — from `sales_profit`/`sales_profit_item` (`price` vs `landed_cost`), bucketed by `sales_profit.created_at` (not `sales_invoice.invoice_date` — see Notes), YTD window for `summary`, monthly window for `monthly`.
-- `monthly[].net_profit` — actually **gross profit** (`revenue - cogs`), not profit after operating expenses. See Notes.
+- `monthly[].gross_profit` — `revenue - cogs`, **bukan** laba setelah beban operasional. See Notes.
+- `monthly[].net_profit` — alias lama dengan nilai yang sama dengan `gross_profit`. Tetap ada agar klien lama tidak putus, tetapi namanya menyesatkan; jangan dipakai sebagai laba bersih. Akan dihapus setelah FE pindah ke `gross_profit`.
 - `top_debtors` / `top_creditors` — top 10 partners by outstanding balance, aggregated from the same `finance_payment` base data `/ar-ap-report` uses, grouped by partner instead of by invoice. Point-in-time, not window-scoped.
 
 ---

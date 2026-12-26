@@ -237,8 +237,9 @@ function computeTopPartners($conn, $company_id) {
     return ['top_customers' => $customers, 'top_suppliers' => $suppliers];
 }
 
-function buildSubscriptionStatus($authUser) {
-    return ['days_remaining' => (int)($authUser['days_remaining'] ?? 0)];
+// R2-BE-118: dibaca dari database, bukan dari token.
+function buildSubscriptionStatus($conn, $company_id) {
+    return ['days_remaining' => subscriptionDaysRemaining($conn, $company_id)];
 }
 
 function buildPendingUsers($conn, $company_id) {
@@ -460,9 +461,11 @@ function buildTaxDue($conn, $company_id) {
 
 function buildOpenPos($conn, $company_id) {
     // BE-RPT-04: PO tidak punya kurs (hanya currency_id), jadi total ditampilkan dalam mata uangnya
-    // sendiri (currency_code) dan tidak dijumlahkan lintas PO.
+    // sendiri dan tidak dijumlahkan lintas PO.
+    // R2-BE-126: kode ISO diambil dari currency_code bila berbentuk tiga huruf (mis. USD), selain itu
+    // dari currency_name (mis. IDR, yang di data lama disimpan sebagai id internal '604' di currency_code).
     $result = mysqli_query($conn, "SELECT po.id, po.po_display_number, po.po_date, s.supplier_name,
-            cur.currency_code,
+            CASE WHEN cur.currency_code REGEXP '^[A-Za-z]{3}$' THEN cur.currency_code ELSE cur.currency_name END AS currency_code,
             SUM(poi.quantity * poi.unit_price) AS total
         FROM " . APP_SCHEMA . ".purchase_order po
         LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = po.supplier_id
@@ -470,7 +473,7 @@ function buildOpenPos($conn, $company_id) {
         JOIN " . APP_SCHEMA . ".purchase_order_item poi ON poi.purchase_order_id = po.id AND poi.deleted_at IS NULL
         WHERE po.company_id = '$company_id' AND po.deleted_at IS NULL
           AND po.approved_by IS NOT NULL AND " . poStatusNotSql($conn, 'po.status_id', 'Invoiced') . "
-        GROUP BY po.id, po.po_display_number, po.po_date, s.supplier_name, cur.currency_code
+        GROUP BY po.id, po.po_display_number, po.po_date, s.supplier_name, cur.currency_code, cur.currency_name
         ORDER BY total DESC LIMIT 5");
 
     $rows = mysqli_fetch_all($result, MYSQLI_ASSOC);
@@ -758,7 +761,7 @@ try {
         'dashboard.ar_ap_summary.view'                => fn() => buildArApSummary($conn, $company_id, $date_to),
         'dashboard.pending_approvals.view'            => fn() => buildPendingApprovals($conn, $company_id),
         'dashboard.top_partners.view'                 => fn() => buildTopPartners($conn, $company_id),
-        'dashboard.subscription_status.view'          => fn() => buildSubscriptionStatus($authUser),
+        'dashboard.subscription_status.view'          => fn() => buildSubscriptionStatus($conn, $company_id),
         'dashboard.pending_users.view'                 => fn() => buildPendingUsers($conn, $company_id),
 
         'dashboard.exceptions.view'                    => fn() => buildExceptions($conn, $company_id),
@@ -819,7 +822,7 @@ try {
         cacheSet($cache_key, $widgets, 60);
     }
     if (isset($permitted['dashboard.subscription_status.view'])) {
-        $widgets['subscription_status'] = buildSubscriptionStatus($authUser);
+        $widgets['subscription_status'] = buildSubscriptionStatus($conn, $company_id);
     }
 
     jsonResponse(200, 'Dashboard found', ['widgets' => $widgets]);

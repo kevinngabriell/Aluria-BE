@@ -41,6 +41,22 @@ function getAllGeneralJournalEntries($conn, $company_id, $params) {
         $source_document_id = mysqli_real_escape_string($conn, $params['source_document_id']);
         $where .= " AND gj.source_document_id = '$source_document_id'";
     }
+    // R2-FE-61: filter tanggal transaksi (inklusif). Format YYYY-MM-DD, selain itu diabaikan dengan 400.
+    foreach (['date_from' => '>=', 'date_to' => '<='] as $param => $op) {
+        if (isset($params[$param]) && trim((string)$params[$param]) !== '') {
+            $val = trim((string)$params[$param]);
+            if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $val) || !checkdate((int)substr($val, 5, 2), (int)substr($val, 8, 2), (int)substr($val, 0, 4))) {
+                jsonResponse(400, "$param must be a valid date (YYYY-MM-DD)");
+                return;
+            }
+            $where .= " AND gj.transaction_date $op '$val'";
+        }
+    }
+    if (isset($params['date_from'], $params['date_to']) && $params['date_from'] !== '' && $params['date_to'] !== ''
+        && $params['date_from'] > $params['date_to']) {
+        jsonResponse(400, 'date_from must not be after date_to');
+        return;
+    }
 
     $from = APP_SCHEMA . ".general_journal gj
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = gj.created_by";

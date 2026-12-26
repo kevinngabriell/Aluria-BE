@@ -60,7 +60,10 @@ function moviraRequest(string $method, string $path, array $query = [], ?array $
         ]);
     }
 
-    $url = rtrim($movira_api_url, '/') . '/api/v2/' . ltrim($path, '/');
+    // SSO_MOVIRA_API_URL is the host only (R2-BE-121). The /api/v2 segment is added here. A value that still
+    // ends in /api/v2 (older .env files) is accepted, so the segment is not sent twice.
+    $base = preg_replace('#/api/v2$#', '', rtrim($movira_api_url, '/'));
+    $url  = $base . '/api/v2/' . ltrim($path, '/');
     if (!empty($query)) {
         $url .= '?' . http_build_query($query);
     }

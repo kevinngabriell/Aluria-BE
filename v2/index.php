@@ -35,6 +35,7 @@ switch ($module) {
     case 'account':
         $actionMap = [
             'login'            => 'login.php',
+            'verify-login-otp' => 'verify-login-otp.php',
             'register'         => 'register.php',
             'register-owner'   => 'register-owner.php',
             'send-otp'         => 'send-otp.php',

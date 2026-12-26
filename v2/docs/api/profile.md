@@ -93,6 +93,7 @@ The `employee_profile` row is created automatically on the first `PUT` that incl
 | address | string \| null | No | Free text. Empty string clears to `null`. |
 | emergency_contact_name | string \| null | No | 2–200 characters, letters/spaces/hyphens only. Empty string clears to `null`. |
 | emergency_contact_phone | string \| null | No | Indonesian format: starts with `08` or `+62`, 8–13 digits after. Empty string clears to `null`. |
+| language | string | No | `id` \| `en` (UI language). Saved on the account, so the next login returns it. Any other value gives `400`. |
 
 At least one recognized field (from the table above) must be provided.
 

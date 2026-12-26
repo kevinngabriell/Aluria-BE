@@ -8,7 +8,7 @@ require_once __DIR__ . '/../helpers/notification.php';
 // router modul (null = router tidak mengecek, fungsi approve yang memutuskan). 'finance' = fungsi menerima app_role_id.
 const APPROVAL_DISPATCH = [
     'sales_order' => [
-        'file' => 'sales/sales-order/index.php', 'perm' => 'sales.so.approve', 'finance' => false,
+        'file' => 'sales/sales-order/index.php', 'perm' => 'sales_order.approve', 'finance' => false,
         'approve' => 'approveSalesOrder', 'reject' => 'rejectSalesOrder',
     ],
     'purchase_order' => [

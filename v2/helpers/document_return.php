@@ -450,7 +450,7 @@ function postReturnJournal($conn, string $kind, array $ret, string $company_id, 
 
 /**
  * Isi approve, dipanggil di dalam withDocumentLock (transaksi sudah terbuka, status Draft sudah dikunci).
- * Mengembalikan array untuk mutate: code, message, after_commit.
+ * Mengembalikan array untuk mutate: code dan message. Audit ditulis di dalam fungsi ini (R2-BE-123).
  */
 function approveReturnInTransaction($conn, string $kind, string $return_id, string $company_id, string $username): array {
     $cfg = returnKindConfig($kind);
@@ -610,13 +610,12 @@ function approveReturnInTransaction($conn, string $kind, string $return_id, stri
         WHERE id = ? AND company_id = ?",
         [$approved_id, $total, $totals['ppn'], $username, $now, $username, $now, $return_id, $company_id]);
 
+    // R2-BE-123: audit di dalam transaksi yang sama dengan perubahan status dan jurnal.
+    insertAuditLog($conn, $company_id, $cfg['table'], $return_id, 'approved', $username);
+
     return [
         'code'    => 200,
         'message' => "{$cfg['label']} approved successfully",
-        'after_commit' => function () use ($conn, $kind, $return_id, $company_id, $username) {
-            $cfg = returnKindConfig($kind);
-            insertAuditLog($conn, $company_id, $cfg['table'], $return_id, 'approved', $username);
-        },
     ];
 }
 
@@ -639,9 +638,8 @@ function deleteDraftReturn($conn, string $kind, string $return_id, string $compa
                 WHERE id = ? AND company_id = ?", [$now, $username, $now, $return_id, $company_id]);
             dbExec($conn, "UPDATE " . APP_SCHEMA . ".{$cfg['item_table']} SET deleted_at = ?
                 WHERE {$cfg['item_fk']} = ?", [$now, $return_id]);
-            return ['code' => 200, 'message' => "{$cfg['label']} deleted",
-                'after_commit' => function () use ($conn, $kind, $return_id, $company_id, $username) {
-                    insertAuditLog($conn, $company_id, returnKindConfig($kind)['table'], $return_id, 'deleted', $username);
-                }];
+            // R2-BE-123: audit di dalam transaksi yang sama dengan penghapusan.
+            insertAuditLog($conn, $company_id, $cfg['table'], $return_id, 'deleted', $username);
+            return ['code' => 200, 'message' => "{$cfg['label']} deleted"];
         }, $username);
 }

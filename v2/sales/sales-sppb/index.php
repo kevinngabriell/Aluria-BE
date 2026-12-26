@@ -368,10 +368,12 @@ function approveSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id)
                 WHERE ssp.id = '{$ctx['id_sql']}' AND ssp.company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
             return null;
         },
+        'post'         => function (array $ctx) use ($conn, $sales_sppb_id, $company_id, $username, $notes) {
+            insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'approved', $username, $notes);
+        },
         'after'        => function (array $ctx) use ($conn, $sales_sppb_id, $company_id, $username, $notes) {
             $doc = $ctx['doc'];
             $now = $ctx['now'];
-            insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'approved', $username, $notes);
 
             $approver_name = resolveDisplayName($conn, $username);
             $detail_link   = rtrim(APPROVAL_BASE_URL, '/') . '/sales/sales-sppb/' . $sales_sppb_id;
@@ -407,9 +409,11 @@ function rejectSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) 
             $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT sppb_display_number, created_by FROM " . APP_SCHEMA . ".sales_sppb WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
             return null;
         },
+        'post'         => function (array $ctx) use ($conn, $sales_sppb_id, $company_id, $username, $notes) {
+            insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'rejected', $username, $notes);
+        },
         'after'        => function (array $ctx) use ($conn, $sales_sppb_id, $company_id, $username, $notes) {
             $doc = $ctx['doc'];
-            insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'rejected', $username, $notes);
 
             $rejector_name = resolveDisplayName($conn, $username);
             $reason_text   = $notes ? " Alasan: $notes" : '';
@@ -439,7 +443,7 @@ function reviseSalesSppb($conn, $sales_sppb_id, $input, $username, $company_id) 
         'target'       => 'Draft',
         'stamp'        => null,
         'success'      => 'Sales SPPB revised successfully',
-        'after'        => function (array $ctx) use ($conn, $sales_sppb_id, $company_id, $username, $notes) {
+        'post'         => function (array $ctx) use ($conn, $sales_sppb_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'sales_sppb', $sales_sppb_id, 'revised', $username, $notes);
         },
     ], $sales_sppb_id, $company_id, $username, $notes);

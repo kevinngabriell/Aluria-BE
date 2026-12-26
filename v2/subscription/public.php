@@ -106,7 +106,7 @@ function ownerCheckout($conn, array $input): void {
         return;
     }
 
-    $result = startSubscriptionPayment($conn, $user['company_id'], $packages[0], $email);
+    $result = startSubscriptionPayment($conn, $user['company_id'], $packages[0], $user['user_id']);
     authResponse($result['code'], $result['message'], null, $result['data']);
 }
 

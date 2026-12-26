@@ -41,7 +41,7 @@ class JWT {
         return FirebaseJWT::encode($payload, JWT_SECRET, self::ALG);
     }
 
-    public static function decode(string $token, bool $allowRefresh = false): array {
+    public static function decode(string $token): array {
         if (substr_count($token, '.') !== 2) {
             throw new Exception('Invalid token format', 401);
         }
@@ -73,14 +73,6 @@ class JWT {
         }
         if (!isset($payload['exp']) || empty($payload['jti'])) {
             throw new Exception('Malformed token payload', 401);
-        }
-
-        $isRefresh = ($payload['type'] ?? '') === 'refresh';
-        if ($allowRefresh && !$isRefresh) {
-            throw new Exception('Expected a refresh token', 401);
-        }
-        if (!$allowRefresh && $isRefresh) {
-            throw new Exception('Cannot use refresh token as access token', 401);
         }
 
         return $payload;

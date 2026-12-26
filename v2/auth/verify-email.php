@@ -146,7 +146,7 @@ function verifyEmail($conn, array $input): void {
     if ($package) {
         $payment = null;
         try {
-            $result = startSubscriptionPayment($conn, $user['company_id'], $package, $email);
+            $result = startSubscriptionPayment($conn, $user['company_id'], $package, $user['user_id']);
             if ($result['code'] === 201) $payment = $result['data'];
         } catch (Exception $e) {
             error_log('verify-email payment start failed: ' . $e->getMessage());

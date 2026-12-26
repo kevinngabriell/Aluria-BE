@@ -495,7 +495,7 @@ Revise a rejected sales order in one atomic request: update its header, the qty 
 
 Use this endpoint instead of the separate `PUT` → `PATCH …/revise` → `PUT …/items/{item_id}` sequence. That sequence is not safe: `PUT` on the header is only allowed in `Draft`, so it fails for a `Rejected` order, and a failure midway can leave the order half-updated.
 
-Requires permission `sales.so.approve`. Sends the full set of items: every item of the order must be listed, and each `id` must belong to this sales order.
+Requires permission `sales_order.approve`. Sends the full set of items: every item of the order must be listed, and each `id` must belong to this sales order.
 
 #### Path parameters
 

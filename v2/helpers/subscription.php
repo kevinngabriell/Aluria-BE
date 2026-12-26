@@ -204,6 +204,16 @@ function subscriptionAccessMode($conn, string $company_id, ?int $now = null): ar
     ];
 }
 
+// R2-BE-118: sisa hari langganan aktif dibaca dari database. Token berumur 10 jam dan tidak ikut
+// berubah saat langganan diperpanjang, jadi tidak boleh jadi sumbernya.
+function subscriptionDaysRemaining($conn, string $company_id): int {
+    $row = dbOne($conn, "SELECT GREATEST(COALESCE(DATEDIFF(s.next_billing_date, NOW()), 0), 0) AS days_remaining
+        FROM " . CORE_SCHEMA . ".app_subscription s
+        WHERE s.app_company_id = ? AND s.app_id = ? AND s.subscription_status = 'active'
+        ORDER BY s.created_at DESC LIMIT 1", [$company_id, APP_ID]);
+    return $row ? (int)$row['days_remaining'] : 0;
+}
+
 // True when the company's latest subscription is an unpaid trial whose last day has passed.
 function isTrialLapsed($conn, string $company_id): bool {
     if (!coreTrialSupportAvailable($conn)) return false;

@@ -537,7 +537,9 @@ function updateFinanceTransaction($conn, $finance_transaction_id, $input, $usern
 
     // Dokumen yang sudah posted tidak boleh diubah (BE-TRX-04). Dokumen partially_approved
     // boleh diubah, tapi tanda tangan approval-nya direset supaya approver menandatangani isi terbaru.
-    withDocumentLock($conn, APP_SCHEMA . '.finance_transaction', null, $finance_transaction_id, $company_id, ['draft', 'partially_approved'], 'Finance transaction', 'update',
+    // R2-FE-60: voucher ditolak boleh diperbaiki headernya. Setelah diubah, statusnya kembali ke draft dan
+    // tanda tangan (kalau ada) direset, jadi harus disetujui ulang seperti dokumen baru.
+    withDocumentLock($conn, APP_SCHEMA . '.finance_transaction', null, $finance_transaction_id, $company_id, ['draft', 'partially_approved', 'rejected'], 'Finance transaction', 'update',
         function ($status) use ($conn, $finance_transaction_id, $company_id, $username, $updates, $now, $voucher_template) {
             $id_sql = mysqli_real_escape_string($conn, $finance_transaction_id);
             $cid_sql = mysqli_real_escape_string($conn, $company_id);
@@ -555,19 +557,22 @@ function updateFinanceTransaction($conn, $finance_transaction_id, $input, $usern
             cashBalanceSyncRow($conn, $company_id, $finance_transaction_id); // R2-BE-94: rekening, tanggal, atau jumlah bisa berubah
 
             $was_partially_approved = $status === 'partially_approved';
-            if ($was_partially_approved) {
-                resetFinanceApprovalSignatures($conn, APP_SCHEMA . '.finance_transaction', $finance_transaction_id, $company_id, $username, $now);
+            $was_rejected           = $status === 'rejected';
+            $needs_reset            = $was_partially_approved || $was_rejected;
+            if ($needs_reset) {
+                resetFinanceApprovalSignatures($conn, APP_SCHEMA . '.finance_transaction', $finance_transaction_id, $company_id, $username, $now,
+                    ['partially_approved', 'rejected']);
             }
 
-            insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, $was_partially_approved ? 'updated_approval_reset' : 'updated', $username);
+            insertAuditLog($conn, $company_id, 'finance_transaction', $finance_transaction_id, $needs_reset ? 'updated_approval_reset' : 'updated', $username);
 
             return [
                 'code'    => 200,
-                'message' => $was_partially_approved
+                'message' => $needs_reset
                     ? 'Finance transaction updated; existing approvals were reset and it must be approved again'
                     : 'Finance transaction updated successfully',
-                'after_commit' => function () use ($conn, $finance_transaction_id, $was_partially_approved) {
-                    if ($was_partially_approved) {
+                'after_commit' => function () use ($conn, $finance_transaction_id, $needs_reset) {
+                    if ($needs_reset) {
                         invalidateApprovalTokens($conn, 'finance_transaction', $finance_transaction_id);
                     }
                 },

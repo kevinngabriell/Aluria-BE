@@ -45,7 +45,7 @@ mechanism (optionally), the OTP delivery pipeline, and the audit log.
    created_at ASC LIMIT 1` when no role is explicitly chosen, and to a role
    named exactly `Business Owner` for the first user of a company (see §5.2).
    Without these seeded, `register` will 500.
-3. **Decide on `JWT_SECRET` sharing** (see §6.3) — this determines whether
+3. **Decide on signing-secret sharing** (see §6.1) — this determines whether
    your tokens are portable across apps.
 4. Connect with the same low-level conventions this project uses (adapt to
    your stack, but keep the schema-qualification rule — it's the one
@@ -170,20 +170,22 @@ tells the caller to log in again — **does not** issue a new JWT and does
 **not** invalidate any JWTs already issued before the reset (see §6.2, there
 is nothing to invalidate).
 
-### 4.4 Logout — there is no server-side endpoint
+### 4.4 Logout — server-side, per device
 
-This project does not have a `logout` route, and there is nothing to
-call. Auth is a stateless, self-expiring JWT (§6) with **no session table,
-no token blacklist, and no revocation mechanism of any kind**. "Logging out"
-is entirely a client responsibility: discard the stored token. A token
-that's been logged out of client-side is still cryptographically valid and
-will still pass `requireAuth()` until it hits its own `exp`.
+`POST /api/v2/account/logout` (`v2/auth/logout.php`) revokes the session of the
+current device. The token carries that session as its `sid` claim, and the row is
+`app_session` (R2-BE-119). The body `{"all_devices": true}` (or `?all=1`) revokes every
+session of the user. A token without `sid` (issued before device sessions existed) is
+revoked for all devices, because its device cannot be told apart. The httpOnly token
+cookie is cleared in both cases.
 
-If your project needs actual server-enforced revocation (e.g. "log out this
-user everywhere," forced session kill on password change, admin-initiated
-kick), **you have to build that yourself** — e.g. a denylist table keyed by
-JTI or `user_id` + `iat`, checked in your token-verification step. Don't
-assume the core schema gives you this; it doesn't.
+Password reset, suspension, and role change also end sessions on the server: they bump
+`app_user.token_version`, and the token check in §6 rejects any token whose version is
+older. Suspend, activate, and role change also revoke every `app_session` of the user, in
+one transaction (`docs/PERMISSION_RULES.md` §3).
+
+Your project does not get this for free. If you copy the design, keep the same two checks:
+a session row keyed by `sid`, and a `token_version` compared on every request.
 
 ## 5. Shared validation rules
 
@@ -207,46 +209,51 @@ don't invent a new prefix scheme for rows in shared tables.
 `v2/helpers/jwt.php` — plain HS256, no external library.
 
 - **Header/payload**: base64url JSON, `.`-joined, signature =
-  base64url(`HMAC-SHA256(header.payload, JWT_SECRET)`), compared with
+  base64url(`HMAC-SHA256(header.payload, JWT_SECRET)`), where the constant `JWT_SECRET` is
+  filled from the `JWT_SECRET_V2` env var (`config.php`), compared with
   `hash_equals` (constant-time).
-- **Claims this project puts in the token**: `user_id`, `username`, `email`,
-  `first_name`, `last_name`, `app_id`, `app_role_id`, `company_id`,
-  `position_id`, `days_remaining`, `language`, plus standard `iat`/`exp`.
-- **TTL**: login tokens are minted with an explicit 8-hour TTL
-  (`JWT::encode($claims, 28800)`), even though the class default
-  (`ACCESS_TTL`) is 10 hours — the 8-hour figure is the actual contract for
-  `/account/login`. There's a `type: 'refresh'`/`encodeRefresh()` path with a
-  7-day TTL defined in the helper, but **no endpoint in this project actually
-  issues or accepts one** — treat it as unused, not as a documented feature.
-- **Verification**: `Authorization: Bearer <token>`, reject anything not
-  3 dot-separated base64url segments, reject bad signature, reject
-  `exp < now()`. No `iss`/`aud` checking is done — if your app is going to
-  accept another app's tokens, you're trusting them solely on signature +
-  expiry.
+- **Claims this project puts in the token**: `user_id`, `sub` (same value as
+  `user_id`), `username`, `email`, `first_name`, `last_name`, `app_id`,
+  `app_role_id`, `company_id`, `position_id`, `days_remaining`, `language`, `sid`
+  (device session, see §4.4), `tv` (token version), plus the standard `iss`
+  (`aluria-api`), `aud` (the `APP_ID`), `iat`, `exp`, and `jti`.
+- **TTL**: 10 hours. `JWT::ACCESS_TTL` is 36000 seconds, and login uses it
+  (`exp = iat + 36000`). Older versions of this guide said 8 hours; that figure no longer
+  applies. The helper has no refresh-token path: nothing issues or accepts a refresh token.
+- **Verification**: `Authorization: Bearer <token>`. Reject anything that is not three
+  dot-separated base64url segments, a bad signature, `iss` other than `aluria-api`, `aud`
+  other than this app's `APP_ID`, a missing `jti`, and `exp < now()`. Then `requireAuth()`
+  reads the user, the company, and the device session (`app_session` by `sid`) in one
+  query (`helpers/auth_state.php`). A revoked session, a `token_version` mismatch, or a
+  suspended user or company is rejected even before `exp`.
 
-### 6.1 Should your project share `JWT_SECRET`?
+### 6.1 Should your project share the signing secret?
 
-This project shares one `JWT_SECRET` between its own legacy (v1) stack and
-v2 stack specifically so tokens are portable *within the same product*
-(see the comment in `v2/.env.example` above `JWT_SECRET`). That is **not**
-automatically a reason for an unrelated Movira product to reuse the same
-secret — since users/companies are `app_id`-scoped anyway (§1), a shared
-secret alone doesn't give you cross-app SSO, it just means anyone holding
-the secret can forge tokens that *look* valid to every app that trusts it.
-Only share it if you're deliberately building cross-app trust and have a
-plan for `app_id` checking on the receiving side. Otherwise, mint your own
-secret — you lose nothing, since sessions aren't portable across apps in
-this design regardless.
+v2 no longer shares its signing secret with the legacy (v1) stack. v2 signs with
+`JWT_SECRET_V2`, and `config.php` refuses to start when that value is shorter than
+32 characters or equals the legacy `JWT_SECRET`. A leak of one secret therefore
+cannot forge tokens for the other stack. The legacy value is read only for that
+comparison.
 
-### 6.2 No revocation, by design or by omission
+Another Movira product should not reuse this secret either. Users and companies are
+`app_id`-scoped (§1), so a shared secret does not give cross-app SSO. It only lets
+anyone who holds it forge tokens that look valid to every app that trusts it. If you
+do need cross-app trust, check `aud` (the app's `APP_ID`) and `iss` on the receiving side,
+which the verifier here already does.
 
-Because verification is pure signature + `exp` check with no DB lookup,
-there is **no way to invalidate a live token** short of rotating
-`JWT_SECRET` (which kills every app sharing it). Password reset, account
-suspension, and role changes all take effect only on **next login** — a
-token issued before any of those stays valid for the rest of its 8-hour
-window. If your app has a lower risk tolerance than that, you need your own
-revocation layer on top of this pattern.
+### 6.2 Revocation
+
+Revocation works per device and per user, and it is checked on every request:
+
+- **One device**: `POST /account/logout` ends that device's `app_session` row (§4.4).
+- **All devices of a user**: password reset, logout-all, suspension, and role change bump
+  `token_version`. Every token of that user then fails the check in §6.
+- **Expired sessions and tokens** are removed by `scripts/purge_expired_data.php`
+  (daily cron, 90 days; see `docs/DATA_RETENTION.md`).
+
+A token is still valid until its own `exp` when nothing revokes it. Rotating
+`JWT_SECRET_V2` logs out every v2 user at once. If your app needs a shorter window than
+10 hours, it needs a refresh-token design, which this project does not have.
 
 ## 7. Known collision risk in the shared tables — read before you launch
 

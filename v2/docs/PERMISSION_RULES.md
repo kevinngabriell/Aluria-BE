@@ -1,13 +1,13 @@
 # Aturan Izin (BE sebagai acuan)
 
-> Status: 2026-12-25. Bagian dari perbaikan CODE_REVIEW_2026-12-25 (R2-BE-24, R2-BE-25, R2-BE-27, R2-BE-37/38/41/50, R2-BE-56/57/62/104/105/107/109/112/113).
+> Status: 2026-12-26. Bagian dari perbaikan CODE_REVIEW_2026-12-25 (R2-BE-24, R2-BE-25, R2-BE-27, R2-BE-37/38/41/50, R2-BE-56/57/62/104/105/107/109/112/113, R2-BE-123).
 > Keputusan D9: backend adalah acuan. Frontend mengikuti dokumen ini dan kode BE, bukan sebaliknya.
 > Daftar key umum (katalog, role yang memegangnya) tetap di [PERMISSION_KEYS_REFERENCE.md](PERMISSION_KEYS_REFERENCE.md). Dokumen ini menambah aturan per endpoint.
 
 ## 1. Prinsip
 
 1. Setiap gate memeriksa key (`userHasPermission`), bukan nama role.
-2. GET modul transaksi butuh `<modul>.view`. Tulisan (POST/PUT/DELETE) butuh `<modul>.create|update|delete`. Approve, reject, dan revise butuh `<modul>.approve` (sebagian masih satu key, lihat bagian 6).
+2. GET modul transaksi butuh `<modul>.view`. Tulisan (POST/PUT/DELETE) butuh `<modul>.create|update|delete`. Approve dan reject butuh `<modul>.approve`. Revise butuh `<modul>.revise` (lihat bagian 6). Pola penamaan key ada di bagian 11.
 3. Pemisahan tugas (maker-checker): pembuat dokumen dan orang yang terakhir mengubah isinya tidak boleh menyetujui dokumen itu.
 4. Kolom sensitif dikirim hanya ke pemanggil yang berhak (lihat bagian 5).
 5. Langganan habis: setelah masa tenggang, perusahaan hanya bisa membaca (lihat bagian 7).
@@ -83,7 +83,8 @@ Tanpa salah satu syarat itu, field saldo tidak ada di respons. Saldo dihitung un
 - `transitionDocumentStatus()` dan `withDocumentLock()` (`helpers/document_state.php`):
   - approve ditolak 403 bila penyetuju = `created_by` (maker), atau penyetuju = `updated_by` (orang yang terakhir mengubah isi atau merevisi dokumen).
   - Baris dokumen dikunci dengan `FOR UPDATE OF <dokumen>`. Baris status global tidak ikut terkunci.
-- Revise memakai key approve yang sama di modul purchase (`purchase_order.approve`). Key `revise` terpisah dan pencatatan nilai per item belum ada. Lihat laporan.
+- Revise memakai key `<modul>.revise`, terpisah dari `<modul>.approve` (migrasi `2026-12-25_revise_permission_keys.sql`, R2-BE-27). Role yang sudah punya approve mendapat revise saat migrasi, dan admin bisa mencabutnya. Pencatatan nilai per item belum ada.
+- Audit ditulis di dalam transaksi yang sama dengan perubahan datanya (bagian 11). Notifikasi tetap dikirim setelah commit.
 - Pencocokan induk-anak (`helpers/document_links.php`) memakai `product_id` bila ada, dan nama produk yang dinormalisasi bila tidak. Status induk dicek dengan `status_code` (bukan label).
 - Halaman approval dari tautan WhatsApp (`notification/approvals.php`, respons `GET` token) menampilkan pihak, jumlah item, total baris (SO: qty x harga satuan, sebelum pajak; PO: kolom total), dan 5 item pertama. Teks pesan WhatsApp belum berubah.
 
@@ -113,5 +114,21 @@ Tanpa salah satu syarat itu, field saldo tidak ada di respons. Saldo dihitung un
 ## 10. Yang belum ada
 
 - Key view untuk GET modul sales dan purchase (`sales_*.view` sudah ada sebagai key pencarian, belum menggate GET).
-- Key `revise` terpisah dari `approve`.
 - Pembatasan percobaan daftar ulang trial per nomor HP atau NPWP.
+
+## 11. Penamaan key dan audit (R2-BE-123)
+
+### 11.1 Pola key
+
+- Key modul transaksi: `<modul>.<aksi>`. `<modul>` adalah nama modul dalam snake_case, sama dengan nama tabel dokumennya (`sales_delivery`, `purchase_order`). `<aksi>` salah satu dari `view`, `create`, `update`, `delete`, `approve`, `revise`, `void`, `close`. Contoh: `sales_delivery.approve`.
+- Key master, laporan, dan pengaturan mengikuti pola yang sudah ada: `master.<entitas>.<aksi>` (bagian 4), `reports.<laporan>.view`, `warehouse.<...>.view`, `dashboard.<...>.view`, dan `notification.<...>`.
+- Modul sales order memakai `sales_order.view`, `sales_order.approve`, dan `sales_order.revise`. Sebelumnya `sales.so.*`; penggantian dilakukan di `migrations/v2.0.0/2026-12-26_sales_order_permission_keys.sql` (R2-BE-123). Migrasi itu harus jalan bersama deploy BE dan FE.
+
+### 11.2 Audit
+
+- Baris `audit_log` ditulis di dalam transaksi yang sama dengan perubahan datanya.
+  - `transitionDocumentStatus()`: pakai hook `post`. Hook ini berjalan sebelum commit.
+  - `withDocumentLock()`: tulis di dalam callback `mutate`.
+- Notifikasi (`notify()`) dan pesan keluar lainnya tetap di `after` atau `after_commit`, yaitu setelah commit. Pesan tidak boleh terkirim untuk transaksi yang gagal.
+- Tidak ada audit yang ditulis di `after` atau `after_commit`. Periksa dengan mencari `insertAuditLog` di dalam closure tersebut sebelum menambah modul baru.
+- Sudah mengikuti aturan ini: sales order (approve, reject, revise, close), sales delivery (approve, reject, revise, void), sales invoice (reject, revise, void), sales SPPB (approve, reject, revise), sales profit (approve, reject, revise), purchase order (approve, reject, revise, close), purchase receive (reject, revise, void), purchase invoice (approve, reject, revise, void), dan `helpers/document_return.php` (approve, delete).

@@ -1,8 +1,8 @@
 <?php
 
-// Revisi Sales Order yang Rejected dalam SATU transaksi (FE-PAGE-10, opsi b, 2026-12-23).
+// Revisi Sales Order yang Rejected (atau Draft, R2-FE-60) dalam SATU transaksi (FE-PAGE-10, opsi b, 2026-12-23).
 // Header, semua item, dan perubahan status ke Draft ditulis lewat withDocumentLock(): kunci baris,
-// cek status Rejected, lalu commit sekali di akhir. Satu baris gagal = seluruh revisi di-rollback dan
+// cek status Rejected/Draft, lalu commit sekali di akhir. Satu baris gagal = seluruh revisi di-rollback dan
 // SO tetap Rejected. Menggantikan urutan lama di FE (update → revise → updateItem): update hanya boleh
 // saat Draft, jadi urutan itu gagal dengan 409 di langkah pertama.
 //
@@ -124,7 +124,9 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
     $user_sql = mysqli_real_escape_string($conn, $username);
     $status_table = APP_SCHEMA . '.sales_status';
 
-    withDocumentLock($conn, APP_SCHEMA . '.sales_order', $status_table, $sales_order_id, $company_id, ['Rejected'], 'Sales order', 'revise',
+    // R2-FE-60: SO Draft juga bisa diedit lewat endpoint ini. Dari Draft, status tetap Draft (status_id ditulis ulang
+    // dengan nilai yang sama), jadi tidak ada perpindahan status selain Rejected -> Draft.
+    withDocumentLock($conn, APP_SCHEMA . '.sales_order', $status_table, $sales_order_id, $company_id, ['Rejected', 'Draft'], 'Sales order', 'revise',
         function () use ($conn, $sales_order_id, $company_id, $username, $header, $rows, $removed_ids, $notes, $now, $id_sql, $cid_sql, $user_sql, $status_table) {
             $draft_id = getDocumentStatusId($conn, $status_table, 'Draft');
             if (!$draft_id) {

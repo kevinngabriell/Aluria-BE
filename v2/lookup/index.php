@@ -14,6 +14,8 @@ require_once __DIR__ . '/../helpers/finance_payment.php';
 
 // table: master table · scoped: filtered by company_id · order: list sort column
 // search: columns matched by ?search= · outstanding: FK in finance_payment for the outstanding fields
+// active: flag column for ?active_only=1 (R2-FE-92). Only the list is filtered; ?id still returns archived rows,
+//         so a label for a value that was chosen earlier can still be shown.
 // columns: WHITELIST (R2-BE-107). Only these columns leave the server. Audit and metadata columns
 // (created_by, updated_at, deleted_at, company_id, ...) and any column not listed are never selected.
 // Add a column here only when a dropdown or label on a transaction screen reads it.
@@ -44,7 +46,7 @@ const LOOKUP_ENTITIES = [
         'columns' => ['id', 'period_name', 'sort_order']],
     'account-code'       => ['table' => 'account_code',       'scoped' => true,  'order' => 'account_code',  'search' => ['account_code', 'account_code_name'],
         'columns' => ['id', 'account_code', 'account_code_name', 'account_code_name_alias', 'account_type', 'parent_account_code_id', 'is_active', 'is_default_customer_advance']],
-    'bank-account'       => ['table' => 'bank_account',       'scoped' => true,  'order' => 'bank_name',     'search' => ['bank_number', 'bank_name'],
+    'bank-account'       => ['table' => 'bank_account',       'scoped' => true,  'order' => 'bank_name',     'search' => ['bank_number', 'bank_name'], 'active' => 'is_active',
         'columns' => ['id', 'bank_number', 'bank_name', 'bank_branch', 'currency_id', 'is_primary']],
     'customer'           => ['table' => 'customer',           'scoped' => true,  'order' => 'customer_name', 'search' => ['customer_name', 'customer_pic_name'], 'outstanding' => 'customer_id',
         'columns'    => ['id', 'customer_name', 'customer_address', 'customer_pic_name', 'customer_pic_contact', 'customer_top_days', 'npwp', 'tax_invoice_name', 'tax_invoice_address', 'credit_limit'],
@@ -157,6 +159,11 @@ try {
     $where      = 't.deleted_at IS NULL';
     if ($config['scoped']) {
         $where .= " AND t.company_id = '$company'";
+    }
+    // R2-FE-92: form transaksi baru hanya menawarkan rekening aktif. Rekening diarsipkan tetap bisa dibaca
+    // lewat ?id, dan halaman yang melihat riwayat (buku kas, rekonsiliasi) tidak memakai filter ini.
+    if (!empty($config['active']) && ($_GET['active_only'] ?? '') === '1') {
+        $where .= " AND t.{$config['active']} = 1";
     }
 
     $app_role_id    = $authUser['app_role_id'] ?? null;

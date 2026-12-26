@@ -1,6 +1,6 @@
 # Audit Log API
 
-> **Last updated:** 2026-07-17 20:00:00 WIB
+> **Last updated:** 2026-12-26 WIB
 > **Base URL:** `/api/v2/audit-log`
 > **Auth:** All endpoints require `Authorization: Bearer <access_token>`
 
@@ -135,7 +135,9 @@ Get detail of a single audit log entry.
 ## Notes
 
 - This module is **read-only**: only `GET` (list) and `GET /{id}` (detail) exist. There is no `POST`, `PUT`, or `DELETE` endpoint, so no `400 Bad Request` or `409 Conflict` responses are applicable.
-- Rows in `audit_log` are **not** created directly through this API. They are written internally by other modules via the shared `insertAuditLog($conn, $company_id, $module, $reference_id, $action, $username, $notes = null)` helper in `v2/helpers/audit_log.php`, which inserts the columns `id`, `company_id`, `module`, `reference_id`, `action`, `action_by`, `action_at`, `notes`.
+- Rows in `audit_log` are **not** created directly through this API. They are written internally by other modules via the shared `insertAuditLog($conn, $company_id, $module, $reference_id, $action, $username, $notes = null, $changes = null)` helper in `v2/helpers/audit_log.php`. It inserts the columns `id`, `company_id`, `module`, `reference_id`, `action`, `action_by`, `action_at`, `notes`, and `changes` when `$changes` is given (the JSON diff from `auditFieldDiff()`).
+- **Timing (R2-BE-123):** for sales order (approve, reject, revise, close) and sales delivery (approve, reject, revise, void), the audit row is written in the same database transaction as the change it records. An audit row therefore exists only if that change was committed. Other modules may still write after the commit; see `docs/PERMISSION_RULES.md` §11.2.
+- `changes` is returned on list and detail when the row has one (`null` otherwise). It holds the JSON `{field: {from, to}}` diff that a writer passes in, built by `auditFieldDiff()` (BE-TRX-20).
 - Modules such as `purchase-order`, `purchase-receive`, `purchase-invoice`, `finance-transaction`, `finance-payment`, `sales-order`, `sales-delivery`, `sales-invoice`, `sales-sppb`, and `sales-profit` call this helper on their own create/update/delete/approve/reject actions.
 - To see the approval/creation history of a given resource, filter by both `module` and `reference_id`, e.g. `GET /api/v2/audit-log?module=purchase_order&reference_id={id}`.
 - **`action_by` is resolved to the acting user's full name** (`"First Last"`, joined from the core user directory), on both the list and detail endpoints. Previously this field held the raw user ID. There is no separate `action_by_id` field — the resolved name **is** the value; the raw user ID is no longer returned anywhere in the response. `action_by` can be `null` only if the user who performed the action has since been deleted.

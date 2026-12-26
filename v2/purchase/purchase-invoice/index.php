@@ -459,11 +459,11 @@ function approvePurchaseInvoice($conn, $purchase_invoice_id, $input, $username, 
             $total_invoice = calculatePurchaseInvoiceTotal($conn, $purchase_invoice_id);
             seedFinancePaymentBaseline($conn, $company_id, $pi['invoice_display_number'], $total_invoice, null, $pi['supplier_id'], $username);
             postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id, $pi['kurs'] ?? null, $pi['invoice_date'], $username);
+            insertAuditLog($conn, $company_id, 'purchase_invoice', $purchase_invoice_id, 'approved', $username, $notes);
+            invalidateApprovalTokens($conn, 'purchase_invoice', $purchase_invoice_id);
         },
         'after'        => function (array $ctx) use ($conn, $purchase_invoice_id, $company_id, $username, $notes) {
             $pi = $ctx['doc'];
-            insertAuditLog($conn, $company_id, 'purchase_invoice', $purchase_invoice_id, 'approved', $username, $notes);
-            invalidateApprovalTokens($conn, 'purchase_invoice', $purchase_invoice_id);
 
             $approver_name = resolveDisplayName($conn, $username);
             notify($conn, [
@@ -496,10 +496,12 @@ function rejectPurchaseInvoice($conn, $purchase_invoice_id, $input, $username, $
             $ctx['doc'] = mysqli_fetch_assoc(mysqli_query($conn, "SELECT invoice_display_number, created_by FROM " . APP_SCHEMA . ".purchase_invoice WHERE id = '{$ctx['id_sql']}' AND company_id = '{$ctx['cid_sql']}' LIMIT 1")) ?: [];
             return null;
         },
-        'after'        => function (array $ctx) use ($conn, $purchase_invoice_id, $company_id, $username, $notes) {
-            $pi = $ctx['doc'];
+        'post'         => function (array $ctx) use ($conn, $purchase_invoice_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'purchase_invoice', $purchase_invoice_id, 'rejected', $username, $notes);
             invalidateApprovalTokens($conn, 'purchase_invoice', $purchase_invoice_id);
+        },
+        'after'        => function (array $ctx) use ($conn, $purchase_invoice_id, $company_id, $username, $notes) {
+            $pi = $ctx['doc'];
 
             $rejector_name = resolveDisplayName($conn, $username);
             $reason_text   = $notes ? " Alasan: $notes." : '';
@@ -550,12 +552,11 @@ function voidPurchaseInvoice($conn, $purchase_invoice_id, $input, $username, $co
             removeBaselinePayment($conn, $company_id, 'supplier_id', $pi['supplier_id'], $pi['invoice_display_number'], $username);
             reverseJournalForDocument($conn, $company_id, 'purchase_invoice', $purchase_invoice_id, $username);
 
+            // R2-BE-123: audit di dalam transaksi yang sama dengan perubahan status.
+            insertAuditLog($conn, $company_id, 'purchase_invoice', $purchase_invoice_id, 'voided', $username, $reason);
             return [
                 'code'    => 200,
                 'message' => 'Purchase invoice voided successfully',
-                'after_commit' => function () use ($conn, $purchase_invoice_id, $company_id, $username, $reason) {
-                    insertAuditLog($conn, $company_id, 'purchase_invoice', $purchase_invoice_id, 'voided', $username, $reason);
-                },
             ];
         }, $username);
 }
@@ -572,7 +573,7 @@ function revisePurchaseInvoice($conn, $purchase_invoice_id, $input, $username, $
         'target'       => 'Draft',
         'stamp'        => null,
         'success'      => 'Purchase invoice revised successfully',
-        'after'        => function (array $ctx) use ($conn, $purchase_invoice_id, $company_id, $username, $notes) {
+        'post'         => function (array $ctx) use ($conn, $purchase_invoice_id, $company_id, $username, $notes) {
             insertAuditLog($conn, $company_id, 'purchase_invoice', $purchase_invoice_id, 'revised', $username, $notes);
         },
     ], $purchase_invoice_id, $company_id, $username, $notes);
@@ -639,7 +640,7 @@ function exportPurchaseInvoice($conn, $purchase_invoice_id, $company_id) {
         $item_table->addRow();
         $item_table->addCell(1300, $border_style)->addText((string)$no++, [], ['alignment' => 'center']);
         $item_table->addCell(1300, $border_style)->addText($item['product_name']);
-        $item_table->addCell(1300, $border_style)->addText(number_format((float)$item['quantity'], 0), [], ['alignment' => 'center']);
+        $item_table->addCell(1300, $border_style)->addText(number_format((float)$item['quantity'], 3), [], ['alignment' => 'center']);
         $item_table->addCell(1300, $border_style)->addText((string)$item['packaging_size'], [], ['alignment' => 'center']);
         $item_table->addCell(1300, $border_style)->addText(formatUnitPrice($item['unit_price']), [], ['alignment' => 'right']);
         $item_table->addCell(1300, $border_style)->addText(number_format((float)$item['vat'], 2), [], ['alignment' => 'right']);
