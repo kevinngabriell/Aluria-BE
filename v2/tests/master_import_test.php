@@ -55,6 +55,30 @@ check_same('int di atas max: error', $e !== null, true, $failures, $total);
 [$v, $e] = masterImportCheckValue('', $int_rule, 'customer_top_days');
 check_same('int opsional kosong: null tanpa error', [$v, $e], [null, null], $failures, $total);
 
+// Enum (tipe akun COA): huruf besar/kecil diterima dan dinormalisasi, nilai lain ditolak.
+$enum_rule = ['type' => 'enum', 'required' => true, 'values' => ['asset', 'liability', 'equity', 'revenue', 'expense']];
+[$v, $e] = masterImportCheckValue('Asset', $enum_rule, 'account_type');
+check_same('enum: huruf besar dinormalisasi', [$v, $e], ['asset', null], $failures, $total);
+
+[$v, $e] = masterImportCheckValue('modal', $enum_rule, 'account_type');
+check_same('enum: nilai di luar daftar ditolak', $e, 'account_type harus salah satu: asset, liability, equity, revenue, expense', $failures, $total);
+
+[$v, $e] = masterImportCheckValue('', $enum_rule, 'account_type');
+check_same('enum wajib kosong: error', $e, 'account_type wajib diisi', $failures, $total);
+
+// Spec: supplier dan COA sudah bisa di-import; kolom origin memakai lookup, COA mengecek kode yang sudah dihapus.
+$supplier_spec = masterImportSpec('supplier');
+check_same('spec: supplier bisa di-import', $supplier_spec['import'], true, $failures, $total);
+check_same('spec: supplier_origin_name di-lookup ke supplier_origin_id',
+    $supplier_spec['columns']['supplier_origin_name']['lookup']['as'], 'supplier_origin_id', $failures, $total);
+check_same('spec: supplier_origin_id tidak ikut kolom file',
+    isset($supplier_spec['columns']['supplier_origin_id']), false, $failures, $total);
+
+$coa_spec = masterImportSpec('account_code');
+check_same('spec: account_code bisa di-import', $coa_spec['import'], true, $failures, $total);
+check_same('spec: account_code cek kode terhadap baris terhapus juga', $coa_spec['names_include_deleted'], true, $failures, $total);
+check_same('spec: account_code kolom account_type bertipe enum', $coa_spec['columns']['account_type']['type'], 'enum', $failures, $total);
+
 $dec_rule = ['type' => 'decimal', 'max' => 999999999999];
 [$v, $e] = masterImportCheckValue('1500000.5', $dec_rule, 'credit_limit');
 check_same('decimal valid: dinormalisasi 2 desimal', [$v, $e], ['1500000.50', null], $failures, $total);

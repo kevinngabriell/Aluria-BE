@@ -6,6 +6,7 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/general_journal.php'; // DEFAULT_ACCOUNT_FLAG_COLUMNS, dbOne, txBegin/txCommit/txRollback (BE-MST-02, BE-MST-04)
 require_once __DIR__ . '/../../helpers/audit_log.php';   // BE-MST-07: audit before/after
+require_once __DIR__ . '/../../helpers/master_import.php'; // BE-GAP-03: POST /account-code/import
 
 function getAllAccountCodes($conn, $company_id, $params) {
     $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
@@ -445,7 +446,13 @@ try {
     $company_id = mysqli_real_escape_string($conn, $company_id);
     $username = mysqli_real_escape_string($conn, $username);
 
-    if ($account_code_id) {
+    // BE-GAP-03: import CSV akun (dry-run dulu, commit hanya bila seluruh baris valid).
+    if ($method === 'POST' && $account_code_id === 'import') {
+        if (!userHasPermission($conn, $app_role_id, 'master.account_code.manage')) {
+            jsonResponse(403, 'You do not have permission to manage this master data');
+        }
+        handleMasterCsvImport($conn, 'account_code', json_decode(file_get_contents('php://input'), true) ?? [], $company_id, $username);
+    } elseif ($account_code_id) {
         switch ($method) {
             case 'GET':
                 getDetailAccountCode($conn, $account_code_id, $company_id);

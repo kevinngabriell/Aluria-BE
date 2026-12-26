@@ -352,8 +352,13 @@ try {
     $company_id = mysqli_real_escape_string($conn, $company_id);
     $username = mysqli_real_escape_string($conn, $username);
 
-    // R2-BE-105: pulihkan supplier yang sudah dihapus (sama seperti customer dan product).
-    if ($method === 'POST' && $supplier_id && route_param(4) === 'restore') {
+    // BE-GAP-03: import CSV (dry-run dulu) dan pemulihan supplier yang sudah dihapus.
+    if ($method === 'POST' && $supplier_id === 'import') {
+        if (!userHasPermission($conn, $app_role_id, 'master.supplier.create')) {
+            jsonResponse(403, 'You do not have permission to manage this master data');
+        }
+        handleMasterCsvImport($conn, 'supplier', json_decode(file_get_contents('php://input'), true) ?? [], $company_id, $username);
+    } elseif ($method === 'POST' && $supplier_id && route_param(4) === 'restore') {
         if (!userHasPermission($conn, $app_role_id, 'master.supplier.update')) {
             jsonResponse(403, 'You do not have permission to manage this master data');
         }

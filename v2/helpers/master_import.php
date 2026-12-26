@@ -4,7 +4,8 @@
 //
 // Import bersifat semua-atau-tidak-sama-sekali: commit hanya jalan kalau seluruh baris valid.
 // Dry-run (default) hanya mengembalikan hasil validasi per baris, tanpa menulis apa pun.
-// Supplier belum bisa di-import karena supplier_origin_id wajib dan harus dicari dulu (keputusan: restore saja).
+// Supplier: supplier_origin_id wajib, jadi file membawa nama origin (supplier_origin_name) yang dicocokkan
+// ke tabel origin. Nama origin yang tidak ditemukan menjadi error baris, bukan id yang ditebak.
 
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/general_journal.php'; // txBegin / txCommit / txRollback
@@ -52,7 +53,33 @@ const MASTER_IMPORT_SPECS = [
         'table'        => 'supplier',
         'name_column'  => 'supplier_name',
         'audit_module' => 'supplier',
-        'import'       => false,
+        'import'       => true,
+        'columns'      => [
+            'supplier_name'        => ['type' => 'text', 'max' => 255, 'required' => true],
+            'supplier_origin_name' => ['type' => 'text', 'max' => 255, 'required' => true,
+                'lookup' => ['table' => 'origin', 'name_column' => 'origin_name', 'as' => 'supplier_origin_id']],
+            'supplier_address'     => ['type' => 'text', 'max' => 500],
+            'supplier_phone'       => ['type' => 'text', 'max' => 20],
+            'supplier_pic_name'    => ['type' => 'text', 'max' => 255],
+            'supplier_pic_contact' => ['type' => 'text', 'max' => 100],
+            'npwp'                 => ['type' => 'text', 'max' => 25],
+            'tax_invoice_name'     => ['type' => 'text', 'max' => 255],
+            'tax_invoice_address'  => ['type' => 'text', 'max' => 500],
+        ],
+    ],
+    'account_code' => [
+        'table'                 => 'account_code',
+        'name_column'           => 'account_code',  // kode akun unik per perusahaan
+        'names_include_deleted' => true,            // uq_account_code di DB ikut menghitung baris yang sudah dihapus
+        'audit_module'          => 'account_code',
+        'import'                => true,
+        'columns'               => [
+            'account_code'            => ['type' => 'text', 'max' => 50, 'required' => true],
+            'account_code_name'       => ['type' => 'text', 'max' => 255, 'required' => true],
+            'account_code_name_alias' => ['type' => 'text', 'max' => 255],
+            'account_type'            => ['type' => 'enum', 'required' => true,
+                'values' => ['asset', 'liability', 'equity', 'revenue', 'expense']],
+        ],
     ],
 ];
 
@@ -119,6 +146,12 @@ function masterImportCheckValue(string $value, array $rule, string $column): arr
                 return [null, "$column harus angka positif dengan maksimal 2 desimal"];
             }
             return [bcadd($value, '0', 2), null];
+        case 'enum':
+            $normal = strtolower($value);
+            if (!in_array($normal, $rule['values'], true)) {
+                return [null, "$column harus salah satu: " . implode(', ', $rule['values'])];
+            }
+            return [$normal, null];
         default:
             if (mb_strlen($value) > $rule['max']) {
                 return [null, "$column maksimal {$rule['max']} karakter"];
@@ -155,10 +188,24 @@ function masterImportPlan($conn, string $company_id, array $spec, string $csv): 
     }
 
     $name_column = $spec['name_column'];
+    $alive_only  = empty($spec['names_include_deleted']) ? ' AND deleted_at IS NULL' : '';
     $existing    = [];
     foreach (dbAll($conn, "SELECT LOWER(TRIM($name_column)) AS n FROM " . APP_SCHEMA . ".{$spec['table']}
-            WHERE company_id = ? AND deleted_at IS NULL", [$company_id]) as $row) {
+            WHERE company_id = ?$alive_only", [$company_id]) as $row) {
         $existing[$row['n']] = true;
+    }
+
+    // Kolom dengan 'lookup' menerjemahkan nama ke id master lain (mis. nama origin -> supplier_origin_id).
+    $lookups = [];
+    foreach ($spec['columns'] as $column => $rule) {
+        if (empty($rule['lookup'])) continue;
+        $lk  = $rule['lookup'];
+        $map = [];
+        foreach (dbAll($conn, "SELECT id, LOWER(TRIM({$lk['name_column']})) AS n FROM " . APP_SCHEMA . ".{$lk['table']}
+                WHERE deleted_at IS NULL") as $row) {
+            $map[$row['n']] = $row['id'];
+        }
+        $lookups[$column] = ['as' => $lk['as'], 'map' => $map];
     }
 
     // R2-BE-105: kolom kode (mis. product_code) juga tidak boleh ganda, di file maupun di master aktif.
@@ -191,6 +238,17 @@ function masterImportPlan($conn, string $company_id, array $spec, string $csv): 
             } else {
                 $data[$column] = $normal;
             }
+        }
+
+        foreach ($lookups as $column => $lk) {
+            if (!isset($data[$column])) continue; // kosong atau tidak valid: error sudah dicatat di atas
+            $found = $lk['map'][mb_strtolower($data[$column])] ?? null;
+            if ($found === null) {
+                $row_errors[] = "$column tidak ditemukan di master";
+            } else {
+                $data[$lk['as']] = $found;
+            }
+            unset($data[$column]);
         }
 
         $key = mb_strtolower((string)($data[$name_column] ?? ''));
