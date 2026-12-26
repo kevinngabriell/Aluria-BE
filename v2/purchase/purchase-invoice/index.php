@@ -203,6 +203,7 @@ function createPurchaseInvoice($conn, $input, $username, $company_id) {
     }
     $po_display_number = mysqli_fetch_assoc($po_check)['po_display_number'];
 
+    // Nomor faktur unik per supplier (index uq_pinv_display_active, baris aktif saja).
     $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_invoice WHERE company_id = '$company_id' AND supplier_id = '$supplier_id' AND invoice_display_number = '$invoice_display_number' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($dup) > 0) {
         jsonResponse(409, 'Purchase invoice already exists');

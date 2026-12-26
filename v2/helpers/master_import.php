@@ -260,7 +260,10 @@ function masterImportPlan($conn, string $company_id, array $spec, string $csv): 
         }
 
         foreach ($lookups as $column => $lk) {
-            if (!isset($data[$column])) continue; // kosong atau tidak valid: error sudah dicatat di atas
+            if (!isset($data[$column])) { // kosong atau tidak valid: error sudah dicatat di atas
+                unset($data[$column]); // kolom lookup (mis. supplier_currency_code) bukan kolom tabel; jangan ikut INSERT
+                continue;
+            }
             $found = $lk['map'][mb_strtolower($data[$column])] ?? null;
             if ($found === null) {
                 $row_errors[] = "$column tidak ditemukan di master";
