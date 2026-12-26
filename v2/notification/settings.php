@@ -5,6 +5,7 @@ require_once __DIR__ . '/../connection/db.php';
 require_once __DIR__ . '/../helpers/notification.php';
 require_once __DIR__ . '/../helpers/audit_log.php';
 require_once __DIR__ . '/../helpers/permission.php';
+require_once __DIR__ . '/../helpers/national_holiday_import.php';
 
 const NOTIFICATION_WORKING_DAYS_KEY               = 'notification.working_days';
 const NOTIFICATION_VALID_DAYS                     = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
@@ -18,6 +19,51 @@ function isValidHolidayDate($value): bool {
     // Round-trip check: createFromFormat rolls invalid dates such as 2026-02-30 over, so the formatted result differs.
     $date = DateTime::createFromFormat('Y-m-d', $value);
     return $date !== false && $date->format('Y-m-d') === $value;
+}
+
+// Impor libur nasional + cuti bersama sebagai data global (company_id NULL). Hanya admin platform.
+// Body: { "year": 2027, "holidays": [ { "holiday_date": "2027-01-01", "label": "Libur Nasional: ..." } ] }
+function importNationalHolidaysEndpoint($conn, $input, $username, $app_role_id) {
+    if (!userHasPermission($conn, $app_role_id, NOTIFICATION_PLATFORM_HOLIDAY_PERMISSION)) {
+        jsonResponse(403, 'Impor libur nasional hanya bisa dilakukan oleh admin platform');
+        return;
+    }
+    $year     = isset($input['year']) ? (int)$input['year'] : 0;
+    $holidays = $input['holidays'] ?? null;
+    if ($year < 2000 || $year > 2200) {
+        jsonResponse(400, 'year must be a valid 4-digit year');
+        return;
+    }
+    if (!is_array($holidays) || count($holidays) === 0) {
+        jsonResponse(400, 'holidays must be a non-empty array');
+        return;
+    }
+    $rows = [];
+    foreach ($holidays as $h) {
+        if (!is_array($h)) {
+            jsonResponse(400, 'each holiday must be an object with holiday_date and label');
+            return;
+        }
+        $rows[] = [
+            'holiday_date' => isset($h['holiday_date']) && is_string($h['holiday_date']) ? $h['holiday_date'] : '',
+            'label'        => isset($h['label']) && is_string($h['label']) ? $h['label'] : '',
+        ];
+    }
+    try {
+        $result = importNationalHolidays($conn, $year, $rows, $username);
+    } catch (InvalidArgumentException $e) {
+        jsonResponse(400, $e->getMessage());
+        return;
+    }
+    jsonResponse(201, 'National holidays imported', ['inserted' => $result['inserted'], 'skipped' => $result['skipped']]);
+}
+
+// Daftar tahun yang punya hari libur untuk company ini (termasuk libur nasional), terbaru dulu.
+function getPublicHolidayYears($conn, $company_id) {
+    $result = mysqli_query($conn, "SELECT DISTINCT YEAR(holiday_date) AS year FROM " . APP_SCHEMA . ".public_holiday
+            WHERE (company_id = '$company_id' OR company_id IS NULL) AND deleted_at IS NULL ORDER BY year DESC");
+    $years = $result ? array_map(fn($row) => (int)$row['year'], mysqli_fetch_all($result, MYSQLI_ASSOC)) : [];
+    jsonResponse(200, 'Public holiday years found', $years);
 }
 
 function getAllPublicHolidays($conn, $company_id, $params) {
@@ -182,13 +228,20 @@ try {
     if ($setting === 'public-holidays') {
         switch ($method) {
             case 'GET':
+                if ($sub_action === 'years') {
+                    getPublicHolidayYears($conn, $company_id);
+                }
                 getAllPublicHolidays($conn, $company_id, $_GET);
                 break;
             case 'POST':
+                $input = json_decode(file_get_contents('php://input'), true) ?? [];
+                if ($sub_action === 'national-import') {
+                    importNationalHolidaysEndpoint($conn, $input, $username, $app_role_id);
+                    break;
+                }
                 if (!userHasPermission($conn, $app_role_id, 'notification.settings.manage')) {
                     jsonResponse(403, 'You do not have permission to manage notification settings');
                 }
-                $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 createPublicHoliday($conn, $input, $username, $company_id, $app_role_id);
                 break;
             case 'DELETE':

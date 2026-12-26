@@ -59,6 +59,9 @@ function getAllBankAccounts($conn, $company_id, $params) {
     ]);
 }
 
+// IBAN maksimal 34 karakter (ISO 13616). Batas ini lebih ketat daripada kolom DB (VARCHAR(50)).
+const BANK_NUMBER_MAX_CHARS = 34;
+
 function createBankAccount($conn, $input, $username, $company_id) {
     $input = requireMasterInputObject($input);
     masterTextLimits($conn, 'bank_account', $input);
@@ -70,6 +73,10 @@ function createBankAccount($conn, $input, $username, $company_id) {
         }
     }
 
+    if (mb_strlen(trim($input['bank_number']), 'UTF-8') > BANK_NUMBER_MAX_CHARS) {
+        jsonResponse(422, 'bank_number must be at most ' . BANK_NUMBER_MAX_CHARS . ' characters');
+        return;
+    }
     $bank_number = trim(mysqli_real_escape_string($conn, $input['bank_number']));
     $bank_name   = trim(mysqli_real_escape_string($conn, $input['bank_name']));
     $currency_id = mysqli_real_escape_string($conn, $input['currency_id']);
@@ -170,6 +177,10 @@ function updateBankAccount($conn, $bank_account_id, $input, $username, $company_
     if (isset($input['bank_number'])) {
         $val = trim(mysqli_real_escape_string($conn, $input['bank_number']));
         if ($val === '') { jsonResponse(400, 'bank_number cannot be empty'); return; }
+        if (mb_strlen($val, 'UTF-8') > BANK_NUMBER_MAX_CHARS) {
+            jsonResponse(422, 'bank_number must be at most ' . BANK_NUMBER_MAX_CHARS . ' characters');
+            return;
+        }
         $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".bank_account WHERE company_id = '$company_id' AND bank_number = '$val' AND id != '$bank_account_id' AND deleted_at IS NULL LIMIT 1");
         if (mysqli_num_rows($dup) > 0) {
             jsonResponse(409, 'Bank account already exists');
