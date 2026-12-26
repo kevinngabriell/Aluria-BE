@@ -69,15 +69,15 @@ function registerOwner($conn, $input): void {
         authResponse(400, 'The email field must be a valid email address (max 50 characters).');
         return;
     }
-    if (!validateIndonesianPhone($phone_number)) {
-        authResponse(400, 'The phone_number field must be a valid Indonesian number starting with 08 or +62.');
+    if (!validatePhoneNumber($phone_number)) {
+        authResponse(400, 'The phone_number field must be a valid phone number (08…, +62… or + and the country code).');
         return;
     }
     if (!validateOtpCode($otp_code)) {
         authResponse(400, 'The otp_code field must be a 6-digit numeric code.');
         return;
     }
-    $phone_number = normalizeIndonesianPhone($phone_number);
+    $phone_number = normalizePhoneNumber($phone_number);
 
     // The breach lookup waits for the rate limit below (R2-BE-43).
     $policy_error = validatePasswordPolicy($password, $first_name, $last_name, $email, false);

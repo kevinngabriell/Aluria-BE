@@ -12,8 +12,8 @@ require_once __DIR__ . '/otp.php';
  * Call only after the requested phone has passed format validation.
  */
 function isPhoneChanged(?string $stored_phone, string $requested_phone): bool {
-    $stored_norm    = $stored_phone === null ? '' : normalizeIndonesianPhone($stored_phone);
-    $requested_norm = normalizeIndonesianPhone($requested_phone);
+    $stored_norm    = $stored_phone === null ? '' : normalizePhoneNumber($stored_phone);
+    $requested_norm = normalizePhoneNumber($requested_phone);
     return $stored_norm !== $requested_norm;
 }
 

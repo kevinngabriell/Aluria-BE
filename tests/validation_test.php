@@ -48,10 +48,17 @@ $expect(validateEmailAddress('not-an-email'), false, 'email: invalid format');
 $expect(validateEmailAddress(str_repeat('a', 40) . '@example.com'), false, 'email: over 50 chars');
 
 // Phone
-$expect(validateIndonesianPhone('081234567890'), true, 'phone: 08 prefix');
-$expect(validateIndonesianPhone('+6281234567890'), true, 'phone: +62 prefix');
-$expect(validateIndonesianPhone('0212345'), false, 'phone: too short');
-$expect(validateIndonesianPhone('6281234567890'), false, 'phone: missing + and 08');
+$expect(validatePhoneNumber('081234567890'), true, 'phone: 08 prefix');
+$expect(validatePhoneNumber('+6281234567890'), true, 'phone: +62 prefix');
+$expect(validatePhoneNumber('0212345'), false, 'phone: too short');
+$expect(validatePhoneNumber('6281234567890'), false, 'phone: missing + and 08');
+$expect(validatePhoneNumber('+6598765432'), true, 'phone: international SG 8 digits');
+$expect(validatePhoneNumber('+12125551234'), true, 'phone: international US');
+$expect(validatePhoneNumber('+6598765'), false, 'phone: international too short');
+$expect(validatePhoneNumber('+1234567890123456789'), false, 'phone: international too long');
+$expect(validatePhoneNumber('+0812345678'), false, 'phone: plus then 0');
+$expect(validatePhoneNumber('+62812345'), false, 'phone: +62 too short');
+$expect(validatePhoneNumber('08123456789012345'), false, 'phone: 08 too long');
 
 // OTP
 $expect(validateOtpCode('123456'), true, 'otp: 6 digits');

@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/audit_log.php';
 require_once __DIR__ . '/db.php';
+require_once __DIR__ . '/otp.php'; // normalizePhoneNumber()
 
 // R2-BE-37 / D5: a bank transfer stays confirmable for 7 days. After that the payment becomes
 // 'expired', and staff may still confirm it with a written note (subscription/manual_reconcile.php).
@@ -133,10 +134,16 @@ function phoneTrialAvailable($conn, string $phone): bool {
     if ($digits === '') {
         return false;
     }
-    // Baris baru selalu tersimpan 08..., baris lama bisa 62... atau +62...: cocokkan ketiga bentuknya.
-    $rest = str_starts_with($digits, '0') ? substr($digits, 1)
-          : (str_starts_with($digits, '62') ? substr($digits, 2) : $digits);
-    $variants = ['0' . $rest, '62' . $rest, '+62' . $rest];
+    $canonical = normalizePhoneNumber($phone);
+    if (str_starts_with($canonical, '+')) {
+        // International number: stored only in its canonical "+" form.
+        $variants = [$canonical];
+    } else {
+        // Baris baru selalu tersimpan 08..., baris lama bisa 62... atau +62...: cocokkan ketiga bentuknya.
+        $rest = str_starts_with($digits, '0') ? substr($digits, 1)
+              : (str_starts_with($digits, '62') ? substr($digits, 2) : $digits);
+        $variants = ['0' . $rest, '62' . $rest, '+62' . $rest];
+    }
     $marks    = implode(',', array_fill(0, count($variants), '?'));
 
     dbAll($conn, "SELECT user_id FROM " . CORE_SCHEMA . ".app_user

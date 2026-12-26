@@ -68,7 +68,7 @@ function requestPasswordReset($conn, $input): void {
     // app sharing otp_codes, or sent to another number, cannot reset this account (R2-BE-22).
     $destination = $channel === 'email'
         ? $email
-        : normalizeIndonesianPhone((string)$user_row['phone_number']);
+        : normalizePhoneNumber((string)$user_row['phone_number']);
     $bound_to    = otpChannelBinding($destination);
 
     // 5–6. A new code replaces any unused one for this email (issueOtpRecord), bound to app and destination.

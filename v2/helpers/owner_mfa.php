@@ -31,7 +31,7 @@ function startOwnerMfaChallenge($conn, array $user_row, string $ip, ?array $send
     $user_id = (string)$user_row['user_id'];
     $phone   = trim((string)($user_row['phone_number'] ?? ''));
     $email   = trim((string)($user_row['email'] ?? ''));
-    $target  = $phone !== '' ? normalizeIndonesianPhone($phone) : $email;
+    $target  = $phone !== '' ? normalizePhoneNumber($phone) : $email;
 
     $issued = issueOtpRecord($conn, $user_id, OWNER_MFA_PURPOSE, $ip, $target);
     $code   = $issued['code'];

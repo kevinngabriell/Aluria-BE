@@ -71,13 +71,13 @@ function updateMyProfile($conn, $app_user_id, $input, $username, $company_id) {
     if (isset($input['phone_number'])) {
         $phone_provided = true;
         $val = trim((string)$input['phone_number']);
-        if (!preg_match('/^(\+62|08)[0-9]{8,13}$/', $val)) {
-            jsonResponse(400, 'phone_number must be a valid Indonesian number starting with 08 or +62');
+        if (!validatePhoneNumber($val)) {
+            jsonResponse(400, 'phone_number must be a valid phone number (08…, +62… or + and the country code)');
             return;
         }
         // R2-BE-118: nomor selalu disimpan dalam bentuk 08… (sama seperti register). Nomor yang sama
         // dalam bentuk lain (+62…, 62…) hanya diganti formatnya, tanpa OTP, karena pemiliknya tidak berubah.
-        $phone_normalized = normalizeIndonesianPhone($val);
+        $phone_normalized = normalizePhoneNumber($val);
         if (isPhoneChanged($user_row['phone_number'], $val)) {
             $phone_change                      = ['normalized' => $phone_normalized];
             $app_user_updates['phone_number']  = $phone_normalized;
@@ -139,8 +139,8 @@ function updateMyProfile($conn, $app_user_id, $input, $username, $company_id) {
         $val = trim((string)$input['emergency_contact_phone']);
         if ($val === '') {
             $profile_fields['emergency_contact_phone'] = null;
-        } elseif (!preg_match('/^(\+62|08)[0-9]{8,13}$/', $val)) {
-            jsonResponse(400, 'emergency_contact_phone must be a valid Indonesian number starting with 08 or +62');
+        } elseif (!validatePhoneNumber($val)) {
+            jsonResponse(400, 'emergency_contact_phone must be a valid phone number (08…, +62… or + and the country code)');
             return;
         } else {
             $profile_fields['emergency_contact_phone'] = $val;
@@ -279,8 +279,8 @@ function requestPhoneChangeOtp($conn, $app_user_id, $input, $company_id) {
     }
 
     $raw_phone = is_string($input['phone_number'] ?? null) ? trim($input['phone_number']) : '';
-    if (!preg_match('/^(\+62|08)[0-9]{8,13}$/', $raw_phone)) {
-        jsonResponse(400, 'phone_number must be a valid Indonesian number starting with 08 or +62');
+    if (!validatePhoneNumber($raw_phone)) {
+        jsonResponse(400, 'phone_number must be a valid phone number (08…, +62… or + and the country code)');
         return;
     }
     if (!isPhoneChanged($user_row['phone_number'], $raw_phone)) {
@@ -300,7 +300,7 @@ function requestPhoneChangeOtp($conn, $app_user_id, $input, $company_id) {
     }
 
     releaseRateLimit($conn, 'profile_phone_change_failed:email:' . $email, 15);
-    $normalized = normalizeIndonesianPhone($raw_phone);
+    $normalized = normalizePhoneNumber($raw_phone);
     // channel_target = the new number, so the code only works for that number (checked at phone change).
     $otp_code   = issueOtpRecord($conn, $normalized, 'change_phone', getUserIP(), $normalized)['code'];
 

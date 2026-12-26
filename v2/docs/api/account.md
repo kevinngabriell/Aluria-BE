@@ -154,7 +154,7 @@ Delivery to WhatsApp is best-effort: a WAHA failure is logged server-side but do
 |---|---|---|---|
 | 400 | — | `The {field} field is required.` | Missing field |
 | 400 | — | `The email field must be a valid email address (max 50 characters).` | Invalid email format |
-| 400 | — | `The phone_number field must be a valid Indonesian number...` | Invalid phone format |
+| 400 | — | `The phone_number field must be a valid phone number...` | Invalid phone format |
 | 429 | `RATE_003` | `Too many requests. Please try again later.` | 10+ requests from this IP, or 3+ for this email, in 1 hour |
 | 500 | — | `An unexpected error occurred. Please try again.` | Server error |
 
@@ -226,7 +226,7 @@ No JWT is issued on registration. The user must log in after approval.
 | 400 | — | `The first_name field must be 2-100 characters...` | Invalid first_name format |
 | 400 | — | `The last_name field must be 2-100 characters...` | Invalid last_name format |
 | 400 | — | `The email field must be a valid email address (max 50 characters).` | Invalid email format |
-| 400 | — | `The phone_number field must be a valid Indonesian number...` | Invalid phone format |
+| 400 | — | `The phone_number field must be a valid phone number...` | Invalid phone format |
 | 400 | — | `The otp_code field must be a 6-digit numeric code.` | Non-numeric or wrong length |
 | 400 | `REG_007` | `Password must be at least 8 characters and contain uppercase, lowercase, number, and special character.` | Password complexity failure |
 | 400 | `REG_007` | `Password is too common. Please choose a more unique password.` | Common password detected |

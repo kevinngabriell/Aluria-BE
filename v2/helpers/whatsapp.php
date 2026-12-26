@@ -53,10 +53,14 @@ function sendWhatsAppText($chatId, $text, $session = WAHA_SESSION) {
     ];
 }
 
-// Sanitizes an Indonesian phone number (handles +62/08 formats, spaces, dashes)
-// into the "<digits>@c.us" chatId WAHA expects for an individual chat.
+// Sanitizes a phone number (Indonesian +62/08 formats, or international "+" + country code; spaces and dashes
+// are ignored) into the "<digits>@c.us" chatId WAHA expects for an individual chat.
 function buildWhatsAppChatId(string $rawPhone): string {
-    $digits = preg_replace('/[^0-9]/', '', $rawPhone);
+    $raw = trim($rawPhone);
+    $digits = preg_replace('/[^0-9]/', '', $raw);
+    if (str_starts_with($raw, '+') && !str_starts_with($digits, '62')) {
+        return $digits . '@c.us';
+    }
     if (str_starts_with($digits, '0')) {
         $digits = '62' . substr($digits, 1);
     }

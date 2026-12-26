@@ -45,8 +45,8 @@ function requestRegisterOtp($conn, $input): void {
         authResponse(400, 'The email field must be a valid email address (max 50 characters).');
         return;
     }
-    if (!validateIndonesianPhone($phone_number)) {
-        authResponse(400, 'The phone_number field must be a valid Indonesian number starting with 08 or +62.');
+    if (!validatePhoneNumber($phone_number)) {
+        authResponse(400, 'The phone_number field must be a valid phone number (08…, +62… or + and the country code).');
         return;
     }
 
@@ -63,7 +63,7 @@ function requestRegisterOtp($conn, $input): void {
     // BE-CORE-06: the OTP is bound to the phone it is sent to, so register can only succeed
     // with that same number. Per-phone limit: 3 codes per hour, so one number cannot be spammed
     // no matter how many emails or IPs are used.
-    $phone_normalized = normalizeIndonesianPhone($phone_number);
+    $phone_normalized = normalizePhoneNumber($phone_number);
     $stmt = $conn->prepare(
         "SELECT COUNT(*) AS cnt FROM " . CORE_SCHEMA . ".otp_codes
          WHERE channel_target = ? AND purpose = 'register'

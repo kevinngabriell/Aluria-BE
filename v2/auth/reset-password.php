@@ -68,7 +68,7 @@ function resetPassword($conn, $input): void {
         if ($channel === 'email' && !empty($user_row['email_verified_at'])) {
             $destination = $email;
         } elseif ($channel === 'whatsapp' && !empty($user_row['phone_number'])) {
-            $destination = normalizeIndonesianPhone((string)$user_row['phone_number']);
+            $destination = normalizePhoneNumber((string)$user_row['phone_number']);
         }
     }
 

@@ -33,9 +33,9 @@ function skip_check(string $name, string $reason, int &$skipped): void {
 }
 
 // ── OTP: phone normalization (one canonical form, so send and verify agree) ──
-ok_check('phone 62 prefix becomes 0 prefix',   normalizeIndonesianPhone('+62 812-3456-7890') === '081234567890', true, $failures, $total);
-ok_check('phone 62 without plus',              normalizeIndonesianPhone('6281234567890') === '081234567890', true, $failures, $total);
-ok_check('phone 08 unchanged',                 normalizeIndonesianPhone('081234567890') === '081234567890', true, $failures, $total);
+ok_check('phone 62 prefix becomes 0 prefix',   normalizePhoneNumber('+62 812-3456-7890') === '081234567890', true, $failures, $total);
+ok_check('phone 62 without plus',              normalizePhoneNumber('6281234567890') === '081234567890', true, $failures, $total);
+ok_check('phone 08 unchanged',                 normalizePhoneNumber('081234567890') === '081234567890', true, $failures, $total);
 
 // ── OTP: generated code shape ──
 $code = generateOtpCode();

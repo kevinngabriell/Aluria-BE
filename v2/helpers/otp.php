@@ -27,13 +27,19 @@ function generateOtpCode(): string {
     return devDefaultOtp() ?? str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
 }
 
-// Canonical form of an Indonesian mobile number: digits only, national format (08...).
-// "+62 812…", "62812…" and "0812…" all become "0812…", so the same phone always matches
-// itself across send-otp and register. Call only after the phone has passed format validation.
-function normalizeIndonesianPhone(string $raw): string {
+// Canonical form of a phone number, so the same phone always matches itself across send-otp, register,
+// profile and the account checks:
+// - Indonesian: national format 08..., digits only. "+62 812…", "62812…" and "0812…" all become "0812…".
+// - International: "+" and digits, e.g. "+6598765432". The "+" is what tells it apart from the Indonesian form.
+// Call only after the phone has passed validatePhoneNumber().
+function normalizePhoneNumber(string $raw): string {
+    $raw = trim($raw);
     $digits = preg_replace('/[^0-9]/', '', $raw);
+    if (str_starts_with($raw, '+') && !str_starts_with($digits, '62')) {
+        return '+' . $digits;
+    }
     if (str_starts_with($digits, '62')) {
-        $digits = '0' . substr($digits, 2);
+        return '0' . substr($digits, 2);
     }
     return $digits;
 }
