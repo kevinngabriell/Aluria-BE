@@ -102,6 +102,8 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
             $po_id = trim((string)($item['purchase_order_id'] ?? ''));
             if ($po_id !== '') {
                 if (!isTenantRefValid($conn, 'purchase_order', $po_id, $company_id)) { jsonResponse(404, 'Purchase order not found'); return; }
+                $used_in_so = findActiveSalesOrderUsingPurchaseOrder($conn, $company_id, $po_id, $sales_order_id);
+                if ($used_in_so !== null) { jsonResponse(409, "Purchase order sudah dipakai di Sales Order $used_in_so"); return; }
                 $row['purchase_order_id'] = $po_id;
             }
         }

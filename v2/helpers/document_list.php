@@ -99,6 +99,11 @@ function documentListWhere($conn, array $spec, string $company_id, array $params
         }
     }
 
+    // Syarat tambahan dari pemanggil (mis. pemilih PO di form SO), sudah berupa SQL aman.
+    if (!empty($spec['where_extra'])) {
+        $where .= " AND " . $spec['where_extra'];
+    }
+
     if (!empty($spec['date'])) {
         $date = $spec['date'];
         $from = documentParamValue($params, 'date_from');

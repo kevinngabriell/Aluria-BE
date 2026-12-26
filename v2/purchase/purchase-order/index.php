@@ -142,7 +142,19 @@ function purchaseOrderDocSpec(): array {
 
 function getAllPurchaseOrders($conn, $company_id, $params) {
     // R2-FE-20: daftar PO (mis. di halaman supplier) boleh meminta page size sampai 100, bukan 15 diam-diam.
-    documentList($conn, purchaseOrderDocSpec(), $company_id, $params);
+    $spec = purchaseOrderDocSpec();
+    // available_for_sales=1: PO yang belum dipakai SO aktif (Rejected/Voided tidak dihitung). Dipakai pemilih PO di form SO.
+    if (!empty($params['available_for_sales'])) {
+        $s = APP_SCHEMA;
+        $spec['where_extra'] = "po.id NOT IN (
+            SELECT soi.purchase_order_id FROM $s.sales_order_item soi
+            JOIN $s.sales_order so ON so.id = soi.sales_order_id
+            JOIN $s.sales_status ss ON ss.id = so.status_id
+            WHERE soi.purchase_order_id IS NOT NULL AND soi.deleted_at IS NULL
+              AND so.company_id = '$company_id' AND so.deleted_at IS NULL
+              AND ss.status_name NOT IN ('Rejected', 'Voided'))";
+    }
+    documentList($conn, $spec, $company_id, $params);
 }
 
 function createPurchaseOrder($conn, $input, $username, $company_id) {
@@ -340,6 +352,9 @@ function getDetailPurchaseOrder($conn, $purchase_order_id, $company_id) {
         $po_item['invoiced_quantity'] = $invoiced[$key]['qty'] ?? '0';
     }
     unset($po_item);
+
+    // Sales order yang memakai PO ini sebagai sumber item (semua status), untuk ditampilkan di halaman detail.
+    $purchase_order['sales_orders'] = listSalesOrdersUsingPurchaseOrder($conn, $company_id, $purchase_order_id);
 
     jsonResponse(200, 'Purchase order found', $purchase_order);
 }

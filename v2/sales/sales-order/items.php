@@ -74,6 +74,10 @@ function createSalesOrderItem($conn, $sales_order_id, $input, $username, $compan
         return;
     }
     $purchase_order_id_sql = isset($input['purchase_order_id']) && trim($input['purchase_order_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $input['purchase_order_id']) . "'" : 'NULL';
+    if (isset($input['purchase_order_id']) && trim((string)$input['purchase_order_id']) !== '') {
+        $used_in_so = findActiveSalesOrderUsingPurchaseOrder($conn, $company_id, (string)$input['purchase_order_id'], $sales_order_id);
+        if ($used_in_so !== null) { jsonResponse(409, "Purchase order sudah dipakai di Sales Order $used_in_so"); return; }
+    }
 
     $item_id = generateUUID();
     $now     = date('Y-m-d H:i:s');
@@ -141,6 +145,10 @@ function updateSalesOrderItem($conn, $sales_order_id, $sales_order_item_id, $inp
         if (!isTenantRefValid($conn, 'purchase_order', $input['purchase_order_id'], $company_id)) {
             jsonResponse(404, 'Purchase order not found');
             return;
+        }
+        if ($input['purchase_order_id'] !== null && trim((string)$input['purchase_order_id']) !== '') {
+            $used_in_so = findActiveSalesOrderUsingPurchaseOrder($conn, $company_id, (string)$input['purchase_order_id'], $sales_order_id);
+            if ($used_in_so !== null) { jsonResponse(409, "Purchase order sudah dipakai di Sales Order $used_in_so"); return; }
         }
         $updates[] = ($input['purchase_order_id'] !== null && trim($input['purchase_order_id']) !== '')
             ? "purchase_order_id = '" . mysqli_real_escape_string($conn, $input['purchase_order_id']) . "'"

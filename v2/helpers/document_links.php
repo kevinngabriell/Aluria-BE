@@ -468,3 +468,48 @@ function loadPurchaseOrderItemsForLink($conn, string $purchase_order_id): array 
         WHERE purchase_order_id = '" . mysqli_real_escape_string($conn, $purchase_order_id) . "' AND deleted_at IS NULL");
     return $result ? mysqli_fetch_all($result, MYSQLI_ASSOC) : [];
 }
+
+/**
+ * Nomor SO aktif (belum Rejected/Voided, tidak dihapus) yang sudah memakai PO ini sebagai sumber item,
+ * atau null kalau PO ini belum dipakai. $exclude_sales_order_id: SO yang sedang diubah, tidak dihitung.
+ * Satu PO hanya boleh dipakai satu SO aktif (BE-79 tetap berlaku untuk banyak item dalam satu SO).
+ */
+function findActiveSalesOrderUsingPurchaseOrder($conn, string $company_id, string $purchase_order_id, ?string $exclude_sales_order_id = null): ?string {
+    $cid     = mysqli_real_escape_string($conn, $company_id);
+    $pid     = mysqli_real_escape_string($conn, $purchase_order_id);
+    $exclude = $exclude_sales_order_id !== null && $exclude_sales_order_id !== ''
+        ? " AND so.id <> '" . mysqli_real_escape_string($conn, $exclude_sales_order_id) . "'"
+        : '';
+    $result = mysqli_query($conn, "SELECT so.so_display_number
+        FROM " . APP_SCHEMA . ".sales_order_item soi
+        JOIN " . APP_SCHEMA . ".sales_order so ON so.id = soi.sales_order_id
+        JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = so.status_id
+        WHERE soi.purchase_order_id = '$pid' AND soi.deleted_at IS NULL
+          AND so.company_id = '$cid' AND so.deleted_at IS NULL
+          AND ss.status_name NOT IN ('Rejected', 'Voided')$exclude
+        LIMIT 1");
+    $row = $result ? mysqli_fetch_assoc($result) : null;
+    return $row ? (string)$row['so_display_number'] : null;
+}
+
+
+/**
+ * Daftar SO (semua status, termasuk Rejected/Voided) yang memakai PO ini sebagai sumber item.
+ * Dipakai halaman detail PO. Baris SO yang dihapus tidak ikut.
+ */
+function listSalesOrdersUsingPurchaseOrder($conn, string $company_id, string $purchase_order_id): array {
+    $s   = APP_SCHEMA;
+    $cid = mysqli_real_escape_string($conn, $company_id);
+    $pid = mysqli_real_escape_string($conn, $purchase_order_id);
+    $result = mysqli_query($conn, "SELECT so.id, so.so_display_number, so.so_date, ss.status_name, c.customer_name,
+            COUNT(soi.id) AS item_count
+        FROM $s.sales_order_item soi
+        JOIN $s.sales_order so ON so.id = soi.sales_order_id
+        LEFT JOIN $s.sales_status ss ON ss.id = so.status_id
+        LEFT JOIN $s.customer c ON c.id = so.customer_id AND c.company_id = so.company_id
+        WHERE soi.purchase_order_id = '$pid' AND soi.deleted_at IS NULL
+          AND so.company_id = '$cid' AND so.deleted_at IS NULL
+        GROUP BY so.id, so.so_display_number, so.so_date, ss.status_name, c.customer_name
+        ORDER BY so.so_date DESC, so.so_display_number DESC");
+    return $result ? mysqli_fetch_all($result, MYSQLI_ASSOC) : [];
+}

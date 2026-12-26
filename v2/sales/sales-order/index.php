@@ -112,6 +112,19 @@ function createSalesOrder($conn, $input, $username, $company_id) {
         return;
     }
 
+    // PO sumber yang sudah dipakai SO aktif lain tidak boleh dipakai lagi (dicek sekali per PO).
+    $checked_po_ids = [];
+    foreach ($input['items'] as $item) {
+        $po_id = trim((string)($item['purchase_order_id'] ?? ''));
+        if ($po_id === '' || isset($checked_po_ids[$po_id])) { continue; }
+        $checked_po_ids[$po_id] = true;
+        $used_in_so = findActiveSalesOrderUsingPurchaseOrder($conn, $company_id, $po_id);
+        if ($used_in_so !== null) {
+            jsonResponse(409, "Purchase order sudah dipakai di Sales Order $used_in_so");
+            return;
+        }
+    }
+
     $status_id = getSalesStatusIdByName($conn, 'Menunggu Approval');
     if (!$status_id) {
         jsonResponse(500, 'Sales status "Menunggu Approval" is not configured');
