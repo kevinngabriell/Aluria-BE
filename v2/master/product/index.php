@@ -23,9 +23,12 @@ function getAllProducts($conn, $company_id, $params) {
 
     $from = APP_SCHEMA . ".product p
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = p.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = p.updated_by";
+            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = p.updated_by
+            LEFT JOIN " . APP_SCHEMA . ".unit_of_measure uom ON uom.id = p.base_uom_id AND uom.deleted_at IS NULL";
 
+    // base_uom_name: nama satuan dasar (bukan UUID base_uom_id) supaya list menampilkan "KG", "Ton", dst.
     $result       = mysqli_query($conn, "SELECT p.*,
+            uom.uom_name AS base_uom_name,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
             FROM $from WHERE $where ORDER BY p.created_at DESC LIMIT $limit OFFSET $offset");
