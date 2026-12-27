@@ -148,6 +148,12 @@ jobs:
 
       - name: Restart WebSocket daemon (loads ws-server.php code)
         run: |
+          # The daemon is set up by hand per host. A host without it has no real-time push,
+          # which must not fail (and roll back) the whole release.
+          if ! systemctl cat notification-ws >/dev/null 2>&1; then
+            echo "::warning::notification-ws is not installed; restart skipped (see v2/docs/NOTIFICATION_CRON_WEBSOCKET_DEPLOY_GUIDE.md)"
+            exit 0
+          fi
           sudo systemctl restart notification-ws
           sudo systemctl is-active --quiet notification-ws
 
@@ -180,5 +186,5 @@ jobs:
           sudo chown -R www-data:www-data "$PROD_DIR"
           sudo find "$PROD_DIR" -name .env -type f -exec chown root:www-data {} \; -exec chmod 640 {} \;
           sudo systemctl reload php8.3-fpm
-          sudo systemctl restart notification-ws
+          if systemctl cat notification-ws >/dev/null 2>&1; then sudo systemctl restart notification-ws; fi
           echo "::warning::Rolled back to $PREV_SHA. Check migrations before retrying."
