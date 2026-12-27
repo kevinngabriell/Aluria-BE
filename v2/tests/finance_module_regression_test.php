@@ -14,12 +14,18 @@ function check_true(string $name, bool $ok, int &$failures, int &$total): void {
     echo ($ok ? 'ok:   ' : 'FAIL: ') . $name . PHP_EOL;
 }
 
+require_once __DIR__ . '/_env.php';
+
 $finance = __DIR__ . '/../finance';
 
 // Di-require sebelum ada output, karena general.php mengirim header.
 $br = file_get_contents("$finance/bank-reconciliation/index.php");
 preg_match_all("/^require_once __DIR__ \. '([^']+)';/m", $br, $m);
-foreach ($m[1] as $path) require_once "$finance/bank-reconciliation$path";
+// general.php dilewati: ia membuka koneksi database saat di-require.
+require_once __DIR__ . '/../config.php';
+foreach ($m[1] as $path) {
+    if ($path !== '/../../general.php') require_once "$finance/bank-reconciliation$path";
+}
 
 // `lines` adalah kata cadangan MySQL.
 $gj = file_get_contents("$finance/general-journal/index.php");
