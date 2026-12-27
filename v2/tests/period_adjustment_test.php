@@ -2,6 +2,7 @@
 // Rumus murni penyesuaian persediaan dan laba kotor. Jalankan: php v2/tests/period_adjustment_test.php
 // Alur lengkap dengan database ada di tests/security/PeriodAdjustmentTest.php.
 if (!defined('APP_SCHEMA')) define('APP_SCHEMA', 'test');
+require_once __DIR__ . '/_env.php';
 require_once __DIR__ . '/../helpers/inventory_adjustment.php';
 require_once __DIR__ . '/../helpers/gross_profit.php';
 require_once __DIR__ . '/../helpers/fx_subledger_revaluation.php';

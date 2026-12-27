@@ -8,6 +8,7 @@
 
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 
+require_once __DIR__ . '/_env.php';
 require_once __DIR__ . '/../helpers/otp.php';
 require_once __DIR__ . '/../helpers/dual_approval.php';
 require_once __DIR__ . '/../helpers/rate_limit.php';
