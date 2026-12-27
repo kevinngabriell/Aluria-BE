@@ -227,6 +227,9 @@ switch ($module) {
     case 'auto-reversal': // R2-BE-97: jurnal pembalik otomatis
         require __DIR__ . '/finance/auto-reversal/index.php';
         break;
+    case 'period-adjustment': // penyesuaian persediaan dan revaluasi valas akhir bulan
+        require __DIR__ . '/finance/period-adjustment/index.php';
+        break;
     case 'month-end': // R2-BE-97: checklist tutup bulan (hanya baca)
         require __DIR__ . '/reports/month-end/index.php';
         break;

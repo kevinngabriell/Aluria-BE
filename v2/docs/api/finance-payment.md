@@ -225,7 +225,7 @@ Create a new finance payment. If `supplier_id` is provided (A/P), `invoice_numbe
 | cheque_amount | number | No | — |
 | memo | string | No | — |
 | recipient | string | No | — |
-| discount_amount | number | No | Defaults to `0`. Non-negative decimal (up to 2 dp) |
+| discount_amount | number | No | Defaults to `0`. Non-negative decimal (up to 2 dp). Customer discounts post to Potongan Penjualan (contra revenue). Supplier discounts need the default payment discount account, otherwise `400` |
 
 #### Response `201 Created`
 

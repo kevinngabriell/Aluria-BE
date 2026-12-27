@@ -6,10 +6,7 @@ require_once __DIR__ . '/../../helpers/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php'; // isValidYmdDate (as_of_date)
 require_once __DIR__ . '/../../helpers/excel_export.php';
-require_once __DIR__ . '/../../helpers/finance_payment.php';
-require_once __DIR__ . '/../../helpers/fx_rate.php';
-require_once __DIR__ . '/../../helpers/invoice_due_date.php'; // BE-RPT-09: aging memakai jatuh tempo tersimpan
-require_once __DIR__ . '/../../helpers/finance_invoice_match.php'; // BE-08: pembayaran dicocokkan ke faktur per pihak
+require_once __DIR__ . '/../../helpers/ar_ap_as_of.php'; // saldo piutang/hutang per tanggal
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
@@ -35,60 +32,18 @@ function agingBucket($days) {
 }
 
 // ── Sumber data AR/AP (BE-RPT-03, BE-RPT-04) ─────────────────────────────────
+// Saldo per faktur pada tanggal as_of dari helpers/ar_ap_as_of.php (sama dengan buku besar piutang/hutang).
 // Semua filter, urutan, dan paginasi dikerjakan di SQL. Tidak ada LIMIT pada sumber data, supaya
 // total, ringkasan aging, dan halaman terakhir selalu dihitung dari semua invoice outstanding.
-// Outstanding dinyatakan dalam IDR:
-//  - AP: sisa tagihan valas × kurs invoice, sama dengan nilai hutang yang diakui di jurnal.
-//  - AR: sisa tagihan valas × kurs sales invoice (v77), sama dengan piutang yang diakui di jurnal.
-// Umur (days_overdue) dihitung di sini, bukan di PHP, supaya bucket bisa dipakai di WHERE.
-function arApSourceSql($conn, string $company_id_sql, string $as_of): string {
-    // BE-89: saldo per tanggal as_of. Pembayaran yang sudah posted pada tanggal itu tetap dihitung walau
-    // dibatalkan (voided) sesudahnya, sehingga laporan tanggal lampau tidak berubah setelah ada void.
-    $posted_as_of  = "(fp.transaction_status = 'posted' OR (fp.transaction_status = 'voided' AND DATE(fp.voided_at) > '$as_of'))";
-    $paid_as_of    = "SUM(CASE WHEN $posted_as_of THEN COALESCE(fp.paid_amount, 0) ELSE 0 END)";
-    $disc_as_of    = "SUM(CASE WHEN $posted_as_of THEN COALESCE(fp.discount_amount, 0) ELSE 0 END)";
-    // R2-BE-96: PPh yang dipotong juga melunasi tagihan.
-    $wh_as_of      = "SUM(CASE WHEN $posted_as_of THEN COALESCE(fp.withholding_tax_amount, 0) ELSE 0 END)";
-    $outstanding_as_of = "(" . FINANCE_INVOICE_DUE_SQL . " - $paid_as_of - $disc_as_of - $wh_as_of)";
-
-    $ar = "SELECT 'ar' AS type, fp.invoice_number, c.customer_name AS partner_name, c.id AS partner_id, si.invoice_date, si.id AS document_id,
-            " . "ROUND(" . $outstanding_as_of . " * COALESCE(NULLIF(MAX(si.kurs), 0), 1), 2)" . " AS outstanding,
-            " . $outstanding_as_of . " AS outstanding_valas, COALESCE(NULLIF(MAX(si.kurs), 0), 1) AS kurs,
-            COALESCE(cur_ar.currency_name, 'IDR') AS currency_code,
-            COALESCE(DATEDIFF('$as_of', " . sqlArDueDate() . "), 0) AS days_overdue
-        FROM " . APP_SCHEMA . ".finance_payment fp
-        LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
-        " . financeSalesInvoiceJoinSql($conn, $company_id_sql) . "
-        LEFT JOIN " . APP_SCHEMA . ".currency cur_ar ON cur_ar.id = si.currency_id
-        WHERE fp.company_id = ? AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
-          AND (si.invoice_date IS NULL OR si.invoice_date <= '$as_of') AND (fp.payment_date IS NULL OR fp.payment_date <= '$as_of')
-        GROUP BY fp.company_id, fp.customer_id, fp.invoice_number, c.customer_name, c.id, si.id, si.invoice_date, c.customer_top_days, si.due_date, cur_ar.currency_name
-        HAVING outstanding > 0";
-
-    $ap = "SELECT 'ap' AS type, fp.invoice_number, s.supplier_name AS partner_name, s.id AS partner_id, pi.invoice_date, pi.id AS document_id,
-            " . "ROUND(" . $outstanding_as_of . " * COALESCE(NULLIF(MAX(pi.kurs), 0), 1), 2)" . " AS outstanding,
-            " . $outstanding_as_of . " AS outstanding_valas, COALESCE(NULLIF(MAX(pi.kurs), 0), 1) AS kurs,
-            COALESCE(cur_ap.currency_name, 'IDR') AS currency_code,
-            COALESCE(DATEDIFF('$as_of', " . sqlApDueDate() . "), 0) AS days_overdue
-        FROM " . APP_SCHEMA . ".finance_payment fp
-        LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
-        LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = s.supplier_term_id
-        " . financePurchaseInvoiceJoinSql($conn, $company_id_sql) . "
-        LEFT JOIN " . APP_SCHEMA . ".purchase_order po_ap ON po_ap.id = pi.purchase_order_id
-        LEFT JOIN " . APP_SCHEMA . ".currency cur_ap ON cur_ap.id = po_ap.currency_id
-        WHERE fp.company_id = ? AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
-          AND (pi.invoice_date IS NULL OR pi.invoice_date <= '$as_of') AND (fp.payment_date IS NULL OR fp.payment_date <= '$as_of')
-        GROUP BY fp.company_id, fp.supplier_id, fp.invoice_number, s.supplier_name, s.id, pi.id, pi.invoice_date, pt.days, pi.due_date, cur_ap.currency_name
-        HAVING outstanding > 0";
-
-    // Derived table `t` dibungkus lagi supaya kolom bucket bisa dipakai di WHERE luar.
+function arApSourceSql($conn, string $company_id, string $as_of): string {
+    // Dibungkus lagi supaya kolom bucket bisa dipakai di WHERE luar.
     return "SELECT t.*, CASE
                 WHEN t.days_overdue <= 0  THEN 'current'
                 WHEN t.days_overdue <= 30 THEN '30'
                 WHEN t.days_overdue <= 60 THEN '60'
                 WHEN t.days_overdue <= 90 THEN '90'
                 ELSE '90+' END AS bucket
-        FROM (($ar) UNION ALL ($ap)) t";
+        FROM (" . arApAsOfSql($conn, $company_id, $as_of) . ") t";
 }
 
 // Filter dari query string. Mengembalikan klausa WHERE (untuk alias f) dan parameternya.
@@ -143,7 +98,7 @@ function arApSummary($conn, $company_id, ?string $as_of = null): array {
 
     $rows = dbAll($conn, "SELECT f.type, f.bucket, SUM(f.outstanding) AS total
         FROM (" . arApSourceSql($conn, $company_id, $as_of) . ") f
-        GROUP BY f.type, f.bucket", [$company_id, $company_id]);
+        GROUP BY f.type, f.bucket");
     foreach ($rows as $row) {
         if (!isset($receivables[$row['bucket']])) continue;
         $total = bcadd((string)$row['total'], '0', 2);
@@ -153,14 +108,16 @@ function arApSummary($conn, $company_id, ?string $as_of = null): array {
             $payables[$row['bucket']] = $total;
         }
     }
-    return ['receivables' => $receivables, 'payables' => $payables];
+    $fx = arApFxRevaluation($conn, $company_id, $as_of);
+    return ['receivables' => $receivables, 'payables' => $payables,
+        'fx_revaluation' => ['receivables' => $fx['ar'], 'payables' => $fx['ap']]];
 }
 
 function arApRows($conn, $company_id, string $where_sql, array $filter_params, string $limit_sql = '', ?string $as_of = null): array {
     $as_of = $as_of ?? date('Y-m-d');
     $rows = dbAll($conn, "SELECT f.* FROM (" . arApSourceSql($conn, $company_id, $as_of) . ") f $where_sql
         ORDER BY f.days_overdue DESC, f.invoice_number ASC $limit_sql",
-        [$company_id, $company_id, ...$filter_params]);
+        $filter_params);
     foreach ($rows as &$row) {
         $row['outstanding']  = bcadd((string)$row['outstanding'], '0', 2);
         $row['days_overdue'] = (int)$row['days_overdue'];
@@ -171,7 +128,7 @@ function arApRows($conn, $company_id, string $where_sql, array $filter_params, s
 function arApCount($conn, $company_id, string $where_sql, array $filter_params, ?string $as_of = null): int {
     $as_of = $as_of ?? date('Y-m-d');
     $row = dbOne($conn, "SELECT COUNT(*) AS total FROM (" . arApSourceSql($conn, $company_id, $as_of) . ") f $where_sql",
-        [$company_id, $company_id, ...$filter_params]);
+        $filter_params);
     return (int)($row['total'] ?? 0);
 }
 
@@ -271,6 +228,13 @@ function exportArApReport($conn, $company_id, $params) {
         setNumericCell($sheet, "C$row", $payables[$key], 2);
         $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
         $row++;
+    }
+    $fx = $summary['fx_revaluation'];
+    if (bccomp($fx['receivables'], '0', 2) !== 0 || bccomp($fx['payables'], '0', 2) !== 0) {
+        $sheet->setCellValue("A$row", 'Revaluasi kurs');
+        setNumericCell($sheet, "B$row", $fx['receivables'], 2);
+        setNumericCell($sheet, "C$row", $fx['payables'], 2);
+        $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     }
 
     foreach (range('A', 'H') as $col) {

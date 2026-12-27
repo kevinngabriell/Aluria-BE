@@ -75,8 +75,10 @@ Kalau ada titik baru yang menulis `finance_transaction` atau `finance_payment` d
 
 Hanya perusahaan yang ada di `cash_book_balance_state` yang memakai snapshot. Yang lain tetap memakai union, jadi perilaku sebelum rebuild tidak berubah.
 
-- `dashboard/index.php` (`computeCashPosition`): saldo per rekening (`cashBalanceAccountTotalsSql`).
-- `analytics/overview.php` (`cash_position`): jumlah snapshot untuk rekening aktif.
+- `dashboard/index.php` (`computeCashPosition`): saldo semua rekening (`cashBalanceAccounts`).
+- `analytics/overview.php` (`cash_position`): totalnya (`cashBalanceTotal`).
+
+Keduanya menghitung saldo sampai hari ini: bulan-bulan sebelumnya dari snapshot, bulan berjalan dari union sampai tanggal itu. Transaksi bertanggal setelah hari ini tidak ikut.
 
 Buku kas, arus kas, dan snapshot bulan berjalan (`buildBukuKasSnapshot`) tetap memakai union, karena sudah dibatasi periode (`buildCashBookUnion($company_id, $from, $to)`).
 

@@ -4,8 +4,24 @@ require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05/06
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
-require_once __DIR__ . '/../../helpers/fx_rate.php';                // SQL_KURS_SALES_INVOICE
-require_once __DIR__ . '/../../helpers/finance_invoice_match.php';  // salesInvoiceApprovedSql
+require_once __DIR__ . '/../../helpers/sales_revenue.php'; // omset bersih, sumber yang sama dengan laporan omset
+
+// FE-68: pencapaian tiap tahun ikut di baris, supaya halaman tidak memanggil analitik penjualan per tahun.
+// Omset bersih yang sama dengan buildSalesSummary (analytics/sales.php) dan laporan omset.
+// Tahun sebelum tahun ini: 1 Jan s.d. 31 Des. Tahun lain: 1 Jan s.d. tanggal hari ini di tahun itu.
+function salesTargetAchievedByYear($conn, $company_id, array $years): array {
+    if (!$years) return [];
+    $years = array_map('intval', $years);
+    $current_year = (int)date('Y');
+    $today_md     = date('m-d');
+    $rows = dbAll($conn, "SELECT YEAR(x.date) AS y, SUM(x.revenue) AS revenue
+        FROM " . salesRevenueLinesSql((string)$company_id, sprintf('%04d-01-01', min($years)), sprintf('%04d-12-31', max($years))) . " x
+        WHERE YEAR(x.date) < $current_year OR DATE_FORMAT(x.date, '%m-%d') <= '$today_md'
+        GROUP BY y");
+    $achieved = [];
+    foreach ($rows as $row) $achieved[(int)$row['y']] = bcadd((string)$row['revenue'], '0', 2);
+    return $achieved;
+}
 
 function getAllSalesTargets($conn, $company_id, $params) {
     $where = "st.company_id = '$company_id' AND st.deleted_at IS NULL";
@@ -33,19 +49,7 @@ function getAllSalesTargets($conn, $company_id, $params) {
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = st.created_by
             LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = st.updated_by";
 
-    // FE-68: pencapaian tiap tahun ikut di baris, supaya halaman tidak memanggil analitik penjualan per tahun.
-    // Rumusnya sama dengan buildSalesSummary (analytics/sales.php): faktur Approved, kurs IDR, dipotong 2 desimal.
-    // Tahun sebelum tahun ini: 1 Jan s.d. 31 Des. Tahun lain: 1 Jan s.d. tanggal hari ini di tahun itu.
-    $current_year = (int)date('Y');
-    $today_md     = date('m-d');
-    $achieved_sql = "COALESCE((SELECT TRUNCATE(SUM(sii.quantity * sii.unit_price * " . SQL_KURS_SALES_INVOICE . "), 2)
-            FROM " . APP_SCHEMA . ".sales_invoice si
-            JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-            WHERE si.company_id = st.company_id AND si.deleted_at IS NULL AND " . salesInvoiceApprovedSql('si') . "
-              AND si.invoice_date BETWEEN CONCAT(st.target_year, '-01-01')
-                  AND IF(st.target_year < $current_year, CONCAT(st.target_year, '-12-31'), CONCAT(st.target_year, '-$today_md'))), 0) AS achieved";
-
-    $result       = mysqli_query($conn, "SELECT st.*, $achieved_sql,
+    $result       = mysqli_query($conn, "SELECT st.*,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
             FROM $from WHERE $where ORDER BY st.created_at DESC LIMIT $limit OFFSET $offset");
@@ -54,6 +58,9 @@ function getAllSalesTargets($conn, $company_id, $params) {
 
     if ($result && mysqli_num_rows($result) > 0) {
         $data = mysqli_fetch_all($result, MYSQLI_ASSOC);
+        $achieved = salesTargetAchievedByYear($conn, $company_id, array_column($data, 'target_year'));
+        foreach ($data as &$row) $row['achieved'] = $achieved[(int)$row['target_year']] ?? '0.00';
+        unset($row);
     } else {
         $data = [];
     }

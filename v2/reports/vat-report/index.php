@@ -25,6 +25,7 @@ require_once __DIR__ . '/../../helpers/vat_detail.php'; // BE-97: rincian per do
 // Hanya jurnal dari modul ini yang masuk rekap PPN. Jurnal lain di akun PPN (setoran, kliring) tidak.
 const VAT_INVOICE_SOURCE_MODULES = [
     'sales_invoice', 'sales_invoice_void', 'sales_return', 'sales_return_void',
+    'sales_invoice_tax_correction', // koreksi faktur 11/12 yang dulu tertagih 12% (scripts/correct_sales_ppn_11_12.php)
     'purchase_invoice', 'purchase_invoice_void', 'purchase_return', 'purchase_return_void',
 ];
 
@@ -98,7 +99,9 @@ function buildVatReportData($conn, string $company_id, $params): array {
         $months[] = $m;
     }
 
-    $invoices = fetchVatInvoiceDetail($conn, $company_id, $output_id, $input_id, $date_from, $date_to);
+    $invoices   = fetchVatInvoiceDetail($conn, $company_id, $output_id, $input_id, $date_from, $date_to);
+    $dpp_output = vatSideTotals($invoices, 'output')['dpp'];
+    $dpp_input  = vatSideTotals($invoices, 'input')['dpp'];
 
     return [
         'date_from'        => $date_from,
@@ -111,6 +114,9 @@ function buildVatReportData($conn, string $company_id, $params): array {
             'ppn_keluaran' => $total_output,
             'ppn_masukan'  => $total_input,
             'selisih'      => bcsub($total_output, $total_input, 2),
+            // DPP bertanda dari rincian per dokumen: retur dan faktur void mengurangi.
+            'dpp_keluaran' => $dpp_output,
+            'dpp_masukan'  => $dpp_input,
         ],
     ];
 }
@@ -131,8 +137,6 @@ function exportVatReport($conn, string $company_id, $params): void {
 
     $row = 4;
     foreach (['output' => 'PPN Keluaran', 'input' => 'PPN Masukan'] as $side => $label) {
-        $dpp_total = '0.00';
-        $ppn_total = '0.00';
         foreach ($data['faktur'] as $f) {
             if ($f['side'] !== $side) {
                 continue;
@@ -147,13 +151,12 @@ function exportVatReport($conn, string $company_id, $params): void {
             setNumericCell($sheet, "H$row", $f['dpp'], 2);
             setNumericCell($sheet, "I$row", $f['ppn'], 2);
             $sheet->setCellValue("J$row", $f['status']);
-            $dpp_total = bcadd($dpp_total, $f['dpp'], 2);
-            $ppn_total = bcadd($ppn_total, $f['ppn'], 2);
             $row++;
         }
+        $side_total = vatSideTotals($data['faktur'], $side);
         $sheet->setCellValue("G$row", 'Total ' . $label);
-        setNumericCell($sheet, "H$row", $dpp_total, 2);
-        setNumericCell($sheet, "I$row", $ppn_total, 2);
+        setNumericCell($sheet, "H$row", $side_total['dpp'], 2);
+        setNumericCell($sheet, "I$row", $side_total['ppn'], 2);
         $sheet->getStyle("G$row:I$row")->getFont()->setBold(true);
         $row += 2;
     }

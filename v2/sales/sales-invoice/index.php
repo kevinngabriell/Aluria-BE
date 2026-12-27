@@ -248,10 +248,8 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
     $order_lines          = salesInvoiceOrderLines($conn, (string)$input['sales_order_id']);
     $order_ppn            = salesInvoiceOrderPpn($conn, $company_id, (string)$input['sales_order_id']);
     $order_tax_percentage = $order_ppn['percentage'];
-    // SO metode 11/12 (PMK 131/2024): 'item_tax' akan menagih 12% penuh, jadi faktur ini memakai 'ppn_master' (efektif 11%).
-    if (ppnBaseFactor((float)$order_tax_percentage, $order_ppn['name']) !== '1') {
-        $tax_method = 'ppn_master';
-    }
+    // SO metode 11/12 selalu 'ppn_master' (efektif 11%), apa pun pengaturan perusahaan.
+    $tax_method = salesInvoiceTaxMethodFor($tax_method, (float)$order_tax_percentage, $order_ppn['name']);
 
     $sales_invoice_id = generateUUID();
     $now              = date('Y-m-d H:i:s');
@@ -370,6 +368,14 @@ function getDetailSalesInvoice($conn, $sales_invoice_id, $company_id) {
         return;
     }
 
+    // Metode dan tarif yang benar-benar dipakai menghitung faktur ini, supaya layar sama dengan jurnalnya.
+    $so_ppn = getSalesInvoiceSoPpn($conn, $sales_invoice_id);
+    $sales_invoice['tax_method'] = getSalesInvoiceDocTaxMethod($conn, $company_id, $sales_invoice_id);
+    foreach ($sales_invoice['items'] as &$item) {
+        $item['effective_tax'] = salesInvoiceLineEffectiveTax((string)($item['tax'] ?? '0'), $sales_invoice['tax_method'], $so_ppn['percentage'], $so_ppn['name']);
+    }
+    unset($item);
+
     jsonResponse(200, 'Sales invoice found', $sales_invoice);
 }
 
@@ -479,6 +485,8 @@ function approveSalesInvoice($conn, $sales_invoice_id, $input, $username, $compa
             if (!empty($missing_accounts)) {
                 return ['code' => 422, 'message' => 'Configure default AR and sales-revenue accounts first (' . implode(', ', $missing_accounts) . ')'];
             }
+            // Sebelum status menjadi Approved: draft lama dari SO 11/12 yang tersimpan 'item_tax' pindah ke 'ppn_master'.
+            lockSalesInvoiceTaxMethod($conn, $company_id, $sales_invoice_id);
             return null;
         },
         'post'         => function (array $ctx) use ($conn, $sales_invoice_id, $company_id, $username, $notes, &$total) {
@@ -677,7 +685,7 @@ function exportSalesInvoice($conn, $sales_invoice_id, $company_id) {
         $sheet->setCellValue("B$row", $item['product_name']);
         setNumericCell($sheet, "C$row", $quantity, 0);
         $sheet->setCellValue("D$row", formatUnitPrice($unit_price));
-        $sheet->setCellValue("E$row", $tax);
+        $sheet->setCellValue("E$row", salesInvoiceLineEffectiveTax($tax, $export_method, $export_so_ppn['percentage'], $export_so_ppn['name']));
         setNumericCell($sheet, "F$row", $subtotal, 2);
 
         $sheet->getStyle("A$row:F$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);

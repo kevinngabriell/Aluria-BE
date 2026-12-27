@@ -6,7 +6,7 @@ require_once __DIR__ . '/../../helpers/posted_ledger.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
-require_once __DIR__ . '/../../helpers/landed_cost.php';
+require_once __DIR__ . '/../../helpers/gross_profit.php'; // cogsBasis
 require_once __DIR__ . '/../../helpers/period_compare.php'; // R2-BE-97
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
@@ -62,12 +62,6 @@ function fetchAccountBreakdown($conn, $company_id, $account_type, $date_from, $d
     }
     unset($row);
     return $rows;
-}
-
-// Metode HPP perusahaan (sales_company_setting.landed_cost_method). Default 'manual' kalau belum diatur.
-// D1: dibaca lewat helper yang sama dengan transaksi lain (getLandedCostMethod).
-function fetchLandedCostMethod($conn, $company_id): string {
-    return getLandedCostMethod($conn, (string)$company_id);
 }
 
 // Menyusun laporan per kelompok dan ringkasan laba kotor → laba bersih.
@@ -128,7 +122,6 @@ function getProfitLossReport($conn, $company_id, $params) {
     foreach ($expense_by_account as $account) $expense_total = bcadd($expense_total, $account['total'], 2);
 
     $statement = buildProfitLossStatement(array_merge($revenue_by_account, $expense_by_account));
-    $hpp_method = fetchLandedCostMethod($conn, $company_id);
 
     jsonResponse(200, 'Profit and loss report found', [
         'date_from'  => $date_from,
@@ -138,10 +131,9 @@ function getProfitLossReport($conn, $company_id, $params) {
         'net_profit' => bcsub($revenue_total, $expense_total, 2),
         'sections'   => $statement['sections'],
         'summary'    => $statement['summary'],
-        'hpp_method' => $hpp_method,
-        // Dengan metode manual, pembelian langsung dianggap HPP. Persediaan awal dan akhir tidak dihitung.
-        'hpp_is_purchase_based' => $hpp_method === 'manual',
-    ]);
+        // Dengan metode manual, pembelian didebit ke HPP sampai persediaannya disesuaikan di Tutup Bulan.
+        // hpp_method, inventory_adjusted_through, hpp_is_purchase_based: lihat cogsBasis().
+    ] + cogsBasis($conn, $company_id, $date_to));
 }
 
 function writeAccountBreakdownSection($sheet, $row, $title, $accounts, $total) {

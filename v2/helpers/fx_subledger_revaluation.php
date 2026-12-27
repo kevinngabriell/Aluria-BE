@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/fx_revaluation.php';
 require_once __DIR__ . '/fx_rate.php';
+require_once __DIR__ . '/ar_ap_as_of.php';
 
 // ── Revaluasi piutang dan utang valas akhir periode (PSAK 10) ────────────────
 // Berlaku untuk sisa tagihan valas yang belum lunas per tanggal akhir periode (period_end).
@@ -24,6 +25,9 @@ require_once __DIR__ . '/fx_rate.php';
 //  - Satu mata uang + sisi + periode hanya diposting sekali (fx_revaluation_subledger, unique key).
 
 const FX_SUBLEDGER_SOURCE = 'fx_revaluation_subledger';
+// Jurnal pembalik memakai source_module sendiri: uq_gj_source_active hanya mengizinkan satu jurnal aktif per
+// (source_module, source_document_id), jadi dengan modul yang sama pembaliknya selalu ditolak dan revaluasi batal.
+const FX_SUBLEDGER_REVERSAL_SOURCE = 'fx_revaluation_subledger_rev';
 
 // Penyesuaian satu sisi (akun natural) dan baris lawan ke akun selisih kurs.
 // $adjustment = kenaikan saldo akun (natural increase). Untuk aset (piutang) = arah debit.
@@ -40,76 +44,33 @@ function buildSubledgerRevaluationLines(string $account_id, string $account_type
     ];
 }
 
-// Sisa tagihan valas per invoice sampai $as_of (inklusif). Mengembalikan:
+// Sisa tagihan per invoice pada $as_of (inklusif). Mengembalikan:
 //   ['items' => [ [invoice_number, currency_id, currency_code, valas, kurs, carrying], ... ], 'errors' => [...]]
-// Hanya invoice yang sudah diakui (invoice_date <= as_of) dan sisanya > 0.
+// Sumbernya arApAsOfRows, sama dengan laporan Piutang & Hutang: invoice dan pembayaran yang baru di-void, atau
+// retur yang baru dibuat, sesudah $as_of belum mengubah sisa per tanggal itu.
 function subledgerOpenItems($conn, string $company_id, string $side, string $as_of): array {
-    $cid   = mysqli_real_escape_string($conn, $company_id);
-    $asof  = mysqli_real_escape_string($conn, $as_of);
-    $party = $side === 'ar' ? 'customer_id' : 'supplier_id';
-
-    // BE-09: saldo dikelompokkan per pihak + nomor faktur. Nomor yang kembar antar pihak tidak boleh digabung.
-    $balances = mysqli_query($conn, "SELECT fp.$party AS party_id, fp.invoice_number,
-            COALESCE(MAX(CASE WHEN fp.payment_date IS NULL THEN fp.due_amount END), MAX(fp.due_amount)) AS due,
-            SUM(CASE WHEN fp.transaction_status = 'posted' AND fp.payment_date IS NOT NULL THEN COALESCE(fp.paid_amount, 0) ELSE 0 END) AS paid,
-            SUM(CASE WHEN fp.transaction_status = 'posted' AND fp.payment_date IS NOT NULL THEN COALESCE(fp.discount_amount, 0) ELSE 0 END) AS disc,
-            SUM(CASE WHEN fp.transaction_status = 'posted' AND fp.payment_date IS NOT NULL THEN COALESCE(fp.withholding_tax_amount, 0) ELSE 0 END) AS wh
-        FROM " . APP_SCHEMA . ".finance_payment fp
-        WHERE fp.company_id = '$cid' AND fp.$party IS NOT NULL AND fp.deleted_at IS NULL
-          AND (fp.payment_date IS NULL OR fp.payment_date <= '$asof')
-        GROUP BY fp.$party, fp.invoice_number");
-    $balance_rows = $balances ? mysqli_fetch_all($balances, MYSQLI_ASSOC) : [];
-
-    if ($side === 'ar') {
-        $info_sql = "SELECT si.customer_id AS party_id, si.invoice_display_number AS invoice_number, si.invoice_date, si.kurs, si.currency_id,
-                COALESCE(cur.currency_name, 'IDR') AS currency_code
-            FROM " . APP_SCHEMA . ".sales_invoice si
-            LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = si.currency_id
-            WHERE si.company_id = '$cid' AND si.deleted_at IS NULL ORDER BY si.created_at ASC";
-    } else {
-        $info_sql = "SELECT pi.supplier_id AS party_id, pi.invoice_display_number AS invoice_number, pi.invoice_date, pi.kurs, po.currency_id,
-                COALESCE(cur.currency_name, 'IDR') AS currency_code
-            FROM " . APP_SCHEMA . ".purchase_invoice pi
-            LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id
-            LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = po.currency_id
-            WHERE pi.company_id = '$cid' AND pi.deleted_at IS NULL ORDER BY pi.created_at ASC";
-    }
-    $info = [];
-    $info_result = mysqli_query($conn, $info_sql);
-    foreach ($info_result ? mysqli_fetch_all($info_result, MYSQLI_ASSOC) : [] as $r) {
-        $key = $r['party_id'] . '|' . $r['invoice_number'];
-        if (!isset($info[$key])) $info[$key] = $r; // invoice tertua untuk pihak dan nomor itu
-    }
-
     $items  = [];
     $errors = [];
-    foreach ($balance_rows as $b) {
-        // R2-BE-96: PPh yang dipotong juga melunasi tagihan, sama dengan FINANCE_INVOICE_OUTSTANDING_SQL.
-        $valas = bcsub(bcsub(bcsub((string)$b['due'], (string)$b['paid'], 6), (string)$b['disc'], 6), (string)$b['wh'], 2);
-        if (bccomp($valas, '0', 2) <= 0) continue;
-
-        $inv = $info[$b['party_id'] . '|' . $b['invoice_number']] ?? null;
-        if ($inv === null) {
-            $errors[] = "Invoice {$b['invoice_number']} punya sisa tapi tidak ditemukan di master";
+    foreach (arApAsOfRows($conn, $company_id, $as_of, $side) as $r) {
+        if ($r['document_id'] === null) {
+            $errors[] = "Invoice {$r['invoice_number']} punya sisa tapi tidak ditemukan di master";
             continue;
         }
-        if ($inv['invoice_date'] > $as_of) continue; // belum diakui pada tanggal itu
-
-        $currency = strtoupper((string)$inv['currency_code']);
-        $is_foreign = $currency !== '' && $currency !== 'IDR';
-        if ($is_foreign && ($inv['kurs'] === null || bccomp((string)$inv['kurs'], '0', 6) <= 0)) {
-            $errors[] = "Invoice {$b['invoice_number']} ($currency) belum punya kurs; pengakuan lama perlu koreksi jurnal dulu";
+        $currency   = strtoupper(trim((string)$r['currency_code']));
+        $is_foreign = !fxIsIdrCurrency($currency);
+        // arApAsOfRows mengisi kurs kosong dengan 1. Untuk valas itu berarti invoice diakui tanpa kurs.
+        if ($is_foreign && bccomp((string)$r['kurs'], '1', 6) === 0) {
+            $errors[] = "Invoice {$r['invoice_number']} ($currency) belum punya kurs; pengakuan lama perlu koreksi jurnal dulu";
             continue;
         }
-        $kurs = $is_foreign ? bcadd((string)$inv['kurs'], '0', 6) : '1.000000';
         $items[] = [
-            'party_id'       => $b['party_id'],
-            'invoice_number' => $b['invoice_number'],
-            'currency_id'    => $inv['currency_id'],
+            'party_id'       => $r['partner_id'],
+            'invoice_number' => $r['invoice_number'],
+            'currency_id'    => $r['currency_id'],
             'currency_code'  => $is_foreign ? $currency : 'IDR',
-            'valas'          => $valas,
-            'kurs'           => $kurs,
-            'carrying'       => roundMoneyHalfUp(bcmul($valas, $kurs, 6), 2),
+            'valas'          => bcadd((string)$r['outstanding_valas'], '0', 2),
+            'kurs'           => $is_foreign ? bcadd((string)$r['kurs'], '0', 6) : '1.000000',
+            'carrying'       => bcadd((string)$r['outstanding'], '0', 2),
         ];
     }
     return ['items' => $items, 'errors' => $errors];
@@ -133,8 +94,8 @@ function computeSubledgerRevaluation($conn, string $company_id, string $side, st
         FROM " . APP_SCHEMA . ".general_journal_detail gjd
         JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
         WHERE gjd.deleted_at IS NULL AND gjd.account_code_id = ? AND gj.company_id = ?
-          AND gj.transaction_date <= ? AND gj.source_module <> ?",
-        [$account['id'], $company_id, $period_end, FX_SUBLEDGER_SOURCE]);
+          AND gj.transaction_date <= ? AND gj.source_module NOT IN (?, ?)",
+        [$account['id'], $company_id, $period_end, FX_SUBLEDGER_SOURCE, FX_SUBLEDGER_REVERSAL_SOURCE]);
     $gl_balance = bcadd((string)$gl['balance'], '0', 2);
 
     $historical = '0.00';
@@ -220,7 +181,7 @@ function postSubledgerRevaluation($conn, string $company_id, string $side, strin
                 FX_SUBLEDGER_SOURCE, $row_id, $lines, $username);
             $gj_rev = postGeneralJournalEntry($conn, $company_id, $reverse_date,
                 "Pembalikan revaluasi $label valas {$c['currency']} per $period_end",
-                FX_SUBLEDGER_SOURCE, $row_id, $rev, $username);
+                FX_SUBLEDGER_REVERSAL_SOURCE, $row_id, $rev, $username);
             dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".fx_revaluation_subledger
                 (id, company_id, side, currency_id, period_end, invoices, valas_balance, closing_rate, carrying_idr, fair_idr, adjustment_idr,
                  general_journal_id, reversal_general_journal_id, reversal_date, created_by, created_at)

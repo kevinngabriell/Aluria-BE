@@ -66,3 +66,12 @@ banyak pemanggil dan kontrak FE, dan manfaatnya kecil.
 - Sales Invoice memakai metode per perusahaan (`sales_company_setting.sales_invoice_tax_method`,
   migrasi v74): `item_tax` (default, perilaku lama) atau `ppn_master` (lewat helper). Perusahaan
   tidak dipaksa sama karena jurnal lamanya sudah diposting dengan rumus lama.
+- Pengecualian: faktur dari SO 11/12 selalu memakai `ppn_master` (efektif 11%), apa pun metode perusahaan.
+  Lihat `salesInvoiceTaxMethodFor()`. Metode dikunci di `sales_invoice.tax_method` saat approve. Faktur yang
+  sudah diposting dibaca dengan metode tersimpannya, supaya tetap sama dengan jurnalnya.
+
+## Diskon pelunasan
+
+- Diskon ke pelanggan: Dr Potongan Penjualan (role `sales_discount`, tipe `revenue`), jadi mengurangi penjualan
+  bersih. Akunnya dicari atau dibuat otomatis.
+- Diskon dari supplier: akun default `is_default_payment_discount` (tipe `expense`), wajib diatur dulu.

@@ -8,9 +8,10 @@ require_once __DIR__ . '/db.php';
 // Angka PPN per dokumen dihitung dari jurnal posted (sumber yang sama dengan rekap bulanan). DPP dan
 // nomor faktur pajak dihitung dari baris dokumen. Lihat fetchVatInvoiceDetail.
 
-// Baris dokumen per modul, dikelompokkan per id dokumen. Setiap baris punya 'dpp' dan 'ppn' (string desimal).
-//  - sales_invoice: DPP per baris mengikuti metode pajak faktur. 'ppn_master' membulatkan DPP per baris dulu;
-//    'item_tax' memakai qty x harga apa adanya. PPN = DPP x tarif (lihat ppn.php).
+// Baris dokumen per modul, dikelompokkan per id dokumen. Setiap baris punya 'dpp' dan 'ppn' (string desimal, selalu
+// positif, dalam IDR). Dokumen valas dikalikan kurs faktur, sama dengan jurnalnya; unit_price ikut dikalikan.
+//  - sales_invoice: DPP = qty x harga dibulatkan 2 desimal; PPN = total baris (salesInvoiceLineTotal) - DPP, sama
+//    dengan pemisahan di jurnal faktur (salesInvoiceItemSplits).
 //  - purchase_invoice: DPP = qty x harga dibulatkan 2 desimal (purchaseLineAmounts); PPN = kolom vat yang sudah tersimpan.
 //  - sales_return / purchase_return: amount dan ppn_amount dari baris retur.
 function fetchVatDocLines($conn, string $company_id, string $module, array $ids): array {
@@ -22,7 +23,7 @@ function fetchVatDocLines($conn, string $company_id, string $module, array $ids)
     switch ($module) {
         case 'sales_invoice':
             $rows = dbAll($conn, "SELECT sii.sales_invoice_id AS doc_id, sii.product_id, sii.product_name,
-                    sii.quantity, sii.unit_price, sii.tax AS rate, si.tax_method,
+                    sii.quantity, sii.unit_price, sii.tax AS rate, si.tax_method, si.kurs,
                     pt.ppn_percentage AS so_ppn_percentage, pt.ppn_name AS so_ppn_name
                 FROM $app.sales_invoice_item sii
                 JOIN $app.sales_invoice si ON si.id = sii.sales_invoice_id
@@ -30,14 +31,16 @@ function fetchVatDocLines($conn, string $company_id, string $module, array $ids)
                 LEFT JOIN $app.ppn_type pt ON pt.id = so.ppn_type_id
                 WHERE sii.sales_invoice_id IN ($ph) AND si.company_id = ? AND sii.deleted_at IS NULL
                 ORDER BY sii.created_at, sii.id", [...$ids, $company_id]);
+            $default_method = getSalesInvoiceTaxMethod($conn, $company_id); // faktur lama tanpa tax_method
             foreach ($rows as &$r) {
+                $r['tax_method'] = $r['tax_method'] ?: $default_method;
                 [$r['dpp'], $r['ppn']] = vatSalesLineAmounts($r);
             }
             unset($r);
             break;
         case 'purchase_invoice':
             $rows = dbAll($conn, "SELECT pii.purchase_invoice_id AS doc_id, pii.product_id, pii.product_name,
-                    pii.quantity, pii.unit_price, COALESCE(pii.vat, 0) AS ppn
+                    pii.quantity, pii.unit_price, COALESCE(pii.vat, 0) AS ppn, pi.kurs
                 FROM $app.purchase_invoice_item pii
                 JOIN $app.purchase_invoice pi ON pi.id = pii.purchase_invoice_id
                 WHERE pii.purchase_invoice_id IN ($ph) AND pi.company_id = ? AND pii.deleted_at IS NULL
@@ -49,17 +52,19 @@ function fetchVatDocLines($conn, string $company_id, string $module, array $ids)
             break;
         case 'sales_return':
             $rows = dbAll($conn, "SELECT sri.sales_return_id AS doc_id, sri.product_id, sri.product_name,
-                    sri.quantity, sri.unit_price, sri.amount AS dpp, sri.ppn_amount AS ppn
+                    sri.quantity, sri.unit_price, sri.amount AS dpp, sri.ppn_amount AS ppn, fi.kurs
                 FROM $app.sales_return_item sri
                 JOIN $app.sales_return sr ON sr.id = sri.sales_return_id
+                LEFT JOIN $app.sales_invoice fi ON fi.id = sr.sales_invoice_id
                 WHERE sri.sales_return_id IN ($ph) AND sr.company_id = ? AND sri.deleted_at IS NULL
                 ORDER BY sri.created_at, sri.id", [...$ids, $company_id]);
             break;
         case 'purchase_return':
             $rows = dbAll($conn, "SELECT pri.purchase_return_id AS doc_id, pri.product_id, pri.product_name,
-                    pri.quantity, pri.unit_price, pri.amount AS dpp, pri.ppn_amount AS ppn
+                    pri.quantity, pri.unit_price, pri.amount AS dpp, pri.ppn_amount AS ppn, fi.kurs
                 FROM $app.purchase_return_item pri
                 JOIN $app.purchase_return pr ON pr.id = pri.purchase_return_id
+                LEFT JOIN $app.purchase_invoice fi ON fi.id = pr.purchase_invoice_id
                 WHERE pri.purchase_return_id IN ($ph) AND pr.company_id = ? AND pri.deleted_at IS NULL
                 ORDER BY pri.created_at, pri.id", [...$ids, $company_id]);
             break;
@@ -69,24 +74,54 @@ function fetchVatDocLines($conn, string $company_id, string $module, array $ids)
 
     $grouped = [];
     foreach ($rows as $r) {
-        $grouped[$r['doc_id']][] = $r;
+        $grouped[$r['doc_id']][] = vatLineToIdr($r);
     }
     return $grouped;
 }
 
-// DPP dan PPN satu baris faktur penjualan, mengikuti metode pajak faktur (sama dengan salesInvoiceLineTotal).
+// DPP dan PPN satu baris faktur penjualan. Rumus total baris hanya ada di salesInvoiceLineTotal (ppn.php), termasuk
+// aturan 11/12, supaya rincian PPN tidak punya rumus kedua yang bisa berbeda dari jurnal.
 function vatSalesLineAmounts(array $r): array {
-    $gross = bcmul((string)$r['quantity'], (string)$r['unit_price'], 6);
-    $dpp   = roundMoneyHalfUp($gross, 2);
-    $rate  = (string)$r['rate'];
-    if (($r['tax_method'] ?? 'item_tax') === 'ppn_master') {
-        // Nama ppn_type SO (penanda 11/12) hanya berlaku bila tarif item sama dengan tarif SO, sama dengan salesInvoiceLineTotal.
-        $same = isset($r['so_ppn_percentage']) && abs((float)$rate - (float)$r['so_ppn_percentage']) < 0.0001;
-        $ppn  = calculatePpnAmount($dpp, (float)$rate, $same ? $r['so_ppn_name'] : null);
-    } else {
-        $ppn = roundMoneyHalfUp(bcmul($gross, bcdiv($rate, '100', 6), 6), 2);
+    $dpp   = roundMoneyHalfUp(bcmul((string)$r['quantity'], (string)$r['unit_price'], 6), 2);
+    $total = roundMoneyHalfUp(salesInvoiceLineTotal((string)$r['quantity'], (string)$r['unit_price'], (string)$r['rate'],
+        (string)$r['tax_method'], isset($r['so_ppn_percentage']) ? (float)$r['so_ppn_percentage'] : null, $r['so_ppn_name'] ?? null), 2);
+    return [$dpp, bcsub($total, $dpp, 2)];
+}
+
+// Nilai baris ke IDR memakai kurs faktur. Kurs kosong atau nol berarti IDR (kurs 1), sama dengan jurnal.
+function vatLineToIdr(array $line): array {
+    $kurs = (string)($line['kurs'] ?? '');
+    if ($kurs === '' || bccomp($kurs, '0', 6) <= 0 || bccomp($kurs, '1', 6) === 0) {
+        return $line;
     }
-    return [$dpp, $ppn];
+    $line['unit_price'] = bcmul((string)$line['unit_price'], $kurs, 6);
+    $line['dpp']        = roundMoneyHalfUp(bcmul((string)$line['dpp'], $kurs, 6), 2);
+    $line['ppn']        = roundMoneyHalfUp(bcmul((string)$line['ppn'], $kurs, 6), 2);
+    return $line;
+}
+
+// DPP bertanda untuk rekap, mengikuti arah PPN di jurnal:
+//   faktur terbit di rentang ini      : +DPP
+//   faktur void di rentang ini        : -DPP (masuk masa pajak bulan void, bukan bulan faktur)
+//   terbit dan void di rentang ini    : 0
+//   retur                             : kebalikannya (retur mengurangi DPP, pembatalan retur menambah lagi)
+// $issued dan $voided = jumlah jurnal asli dan jurnal pembalik dokumen itu di dalam rentang.
+function vatSignedDpp(string $dpp, bool $is_return, int $issued, int $voided): string {
+    $sign = ($issued - $voided) * ($is_return ? -1 : 1);
+    return bcadd(bcmul($dpp, (string)$sign, 2), '0', 2);
+}
+
+// Total DPP dan PPN bertanda untuk satu sisi ('output' | 'input') dari baris fetchVatInvoiceDetail.
+function vatSideTotals(array $rows, string $side): array {
+    $sum = ['dpp' => '0.00', 'ppn' => '0.00'];
+    foreach ($rows as $r) {
+        if ($r['side'] !== $side) {
+            continue;
+        }
+        $sum['dpp'] = bcadd($sum['dpp'], (string)$r['dpp'], 2);
+        $sum['ppn'] = bcadd($sum['ppn'], (string)$r['ppn'], 2);
+    }
+    return $sum;
 }
 
 // Jumlah DPP per dokumen dari baris dokumen.
@@ -102,8 +137,8 @@ function sumVatDocDpp(array $grouped): array {
     return $out;
 }
 
-// Header dokumen untuk rincian PPN, per modul. Retur penjualan mengambil nomor faktur pajak dari faktur asalnya.
-// Kolom yang tidak ada di modul (nomor faktur pajak pembelian) dikembalikan NULL.
+// Header dokumen untuk rincian PPN, per modul. Retur mengambil nomor faktur pajak dari faktur asalnya.
+// Kolom yang tidak ada di modul (metode pajak pembelian) dikembalikan NULL.
 function fetchVatDocInfo($conn, string $company_id, string $module, array $ids): array {
     if (!$ids) {
         return [];
@@ -122,12 +157,14 @@ function fetchVatDocInfo($conn, string $company_id, string $module, array $ids):
             LEFT JOIN $app.customer c ON c.id = sr.customer_id
             WHERE sr.id IN ($ph) AND sr.company_id = ?",
         'purchase_invoice' => "SELECT pi.id, pi.invoice_display_number AS invoice_number, pi.invoice_date,
-                NULL AS tax_invoice_number, NULL AS tax_method, s.supplier_name AS partner_name
+                pi.tax_invoice_number, NULL AS tax_method, s.supplier_name AS partner_name
             FROM $app.purchase_invoice pi LEFT JOIN $app.supplier s ON s.id = pi.supplier_id
             WHERE pi.id IN ($ph) AND pi.company_id = ?",
         'purchase_return' => "SELECT pr.id, pr.return_display_number AS invoice_number, pr.return_date AS invoice_date,
-                NULL AS tax_invoice_number, NULL AS tax_method, s.supplier_name AS partner_name
-            FROM $app.purchase_return pr LEFT JOIN $app.supplier s ON s.id = pr.supplier_id
+                fi.tax_invoice_number, NULL AS tax_method, s.supplier_name AS partner_name
+            FROM $app.purchase_return pr
+            LEFT JOIN $app.purchase_invoice fi ON fi.id = pr.purchase_invoice_id
+            LEFT JOIN $app.supplier s ON s.id = pr.supplier_id
             WHERE pr.id IN ($ph) AND pr.company_id = ?",
         default => throw new InvalidArgumentException("Modul PPN tidak dikenal: $module"),
     };
@@ -143,10 +180,13 @@ function fetchVatDocInfo($conn, string $company_id, string $module, array $ids):
 // dengan rekap bulanan (postedLedgerSubquery: posted, tanggal dalam rentang, modul faktur/retur dan pembalikannya),
 // sehingga jumlah PPN rincian selalu sama dengan total rekap. Dokumen dengan jurnal pembalik (<modul>_void) di dalam
 // rentang ditandai 'Dibatalkan'. Pembalik yang jatuh di luar rentang tidak ikut, sama seperti di rekap bulanan.
-// DPP dihitung dari baris dokumen (lihat fetchVatDocLines), bukan dari jurnal.
+// DPP dihitung dari baris dokumen (lihat fetchVatDocLines), bukan dari jurnal, dan diberi tanda yang sama dengan PPN-nya
+// (vatSignedDpp), sehingga total DPP bisa dijumlahkan langsung.
 function fetchVatInvoiceDetail($conn, string $company_id, ?string $output_id, ?string $input_id, string $date_from, string $date_to): array {
     $sources = [
-        ['module' => 'sales_invoice',    'side' => 'output', 'account' => $output_id, 'jenis' => 'Faktur'],
+        // Koreksi PPN faktur 11/12 (scripts/correct_sales_ppn_11_12.php) mengubah PPN fakturnya tanpa mengubah DPP.
+        ['module' => 'sales_invoice',    'side' => 'output', 'account' => $output_id, 'jenis' => 'Faktur',
+         'corrections' => ['sales_invoice_tax_correction']],
         ['module' => 'sales_return',     'side' => 'output', 'account' => $output_id, 'jenis' => 'Retur'],
         ['module' => 'purchase_invoice', 'side' => 'input',  'account' => $input_id,  'jenis' => 'Faktur'],
         ['module' => 'purchase_return',  'side' => 'input',  'account' => $input_id,  'jenis' => 'Retur'],
@@ -158,14 +198,17 @@ function fetchVatInvoiceDetail($conn, string $company_id, ?string $output_id, ?s
         }
         $base = $src['module'];
         $void = $base . '_void';
+        $modules      = [$base, $void, ...($src['corrections'] ?? [])];
+        $placeholders = implode(',', array_fill(0, count($modules), '?'));
         $per_doc = dbAll($conn, "SELECT gj.source_document_id, SUM(gjd.amount) AS net,
-                SUM(CASE WHEN gj.source_module = ? THEN 1 ELSE 0 END) AS void_lines
+                COUNT(DISTINCT CASE WHEN gj.source_module = ? THEN gj.id END) AS issued_count,
+                COUNT(DISTINCT CASE WHEN gj.source_module = ? THEN gj.id END) AS void_count
             FROM " . APP_SCHEMA . ".general_journal_detail gjd
             JOIN " . APP_SCHEMA . ".general_journal gj ON gj.id = gjd.general_journal_id AND gj.deleted_at IS NULL AND gj.transaction_status = 'posted'
             WHERE gjd.deleted_at IS NULL AND gjd.account_code_id = ? AND gj.company_id = ?
-              AND gj.source_module IN (?, ?) AND gj.transaction_date BETWEEN ? AND ?
+              AND gj.source_module IN ($placeholders) AND gj.transaction_date BETWEEN ? AND ?
             GROUP BY gj.source_document_id",
-            [$void, $src['account'], $company_id, $base, $void, $date_from, $date_to]);
+            [$base, $void, $src['account'], $company_id, ...$modules, $date_from, $date_to]);
         if (!$per_doc) {
             continue;
         }
@@ -175,7 +218,7 @@ function fetchVatInvoiceDetail($conn, string $company_id, ?string $output_id, ?s
 
         foreach ($per_doc as $doc) {
             $meta   = $info[$doc['source_document_id']] ?? [];
-            $voided = (int)$doc['void_lines'] > 0;
+            $voided = (int)$doc['void_count'] > 0;
             $rows[] = [
                 'side'               => $src['side'],
                 'jenis'              => $src['jenis'],
@@ -186,9 +229,10 @@ function fetchVatInvoiceDetail($conn, string $company_id, ?string $output_id, ?s
                 'invoice_date'       => $meta['invoice_date'] ?? null,
                 'partner_name'       => $meta['partner_name'] ?? '-',
                 'tax_method'         => $meta['tax_method'] ?? null,
-                'dpp'                => $dpp[$doc['source_document_id']] ?? '0.00',
+                'dpp'                => vatSignedDpp($dpp[$doc['source_document_id']] ?? '0.00', $src['jenis'] === 'Retur',
+                    (int)$doc['issued_count'], (int)$doc['void_count']),
                 'ppn'                => bcadd((string)$doc['net'], '0', 2),
-                'status'             => $voided ? 'Dibatalkan' : 'Aktif',
+                'status'             => $voided ? 'Dibatalkan' : ((int)$doc['issued_count'] === 0 ? 'Koreksi' : 'Aktif'),
             ];
         }
     }
@@ -236,7 +280,7 @@ function buildEfakturCsv($conn, string $company_id, array $data): array {
             continue; // e-Faktur hanya untuk faktur penjualan; retur dan pembelian bukan faktur keluaran
         }
         if ($f['status'] !== 'Aktif') {
-            $skipped[] = ['invoice' => $f['invoice_number'], 'reason' => 'Dibatalkan'];
+            $skipped[] = ['invoice' => $f['invoice_number'], 'reason' => $f['status'] === 'Koreksi' ? 'Koreksi PPN faktur bulan lain, buat faktur pajak pengganti' : 'Dibatalkan'];
             continue;
         }
         $digits = preg_replace('/\D/', '', (string)$f['tax_invoice_number']);

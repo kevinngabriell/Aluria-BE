@@ -2,7 +2,9 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/db.php';
 require_once __DIR__ . '/../../helpers/posted_ledger.php';
+require_once __DIR__ . '/../../helpers/ledger_balance.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
@@ -19,14 +21,31 @@ function glAccountVisibilitySql(string $company_id, string $date_to): string {
             WHERE vis.account_code_id = ac.id AND vis.transaction_date <= '$date_to'))";
 }
 
-// BE-RPT-11: kondisi mutasi untuk saldo awal (sebelum date_from).
-// Akun neraca (aset, liabilitas, ekuitas) membawa saldo dari awal waktu.
-// Akun nominal (pendapatan, beban) hanya membawa mutasi sejak 1 Januari tahun date_from, karena saldonya
-// ditutup tiap tahun. Belum ada setting tahun fiskal, jadi tahun buku = tahun kalender.
-// $account_type_expr: ekspresi SQL untuk tipe akun (kolom, atau literal '...').
-function glOpeningCondition(string $account_type_expr, string $date_column, string $date_from): string {
-    $nominal_from = substr($date_from, 0, 4) . '-01-01';
-    return "$date_column < '$date_from' AND ($account_type_expr NOT IN ('revenue', 'expense') OR $date_column >= '$nominal_from')";
+// Kondisi saldo awal (glOpeningCondition) dan aturan Laba Ditahan ada di helpers/ledger_balance.php, dipakai juga Neraca Saldo.
+
+// Baris virtual Laba Ditahan: laba (rugi) sebelum 1 Januari tahun date_from. Akun pendapatan dan beban mulai dari
+// nol tiap 1 Januari, jadi tanpa baris ini jumlah saldo akhir tidak seimbang. Null bila nol.
+function fetchLedgerRetainedEarnings($conn, string $company_id, string $date_from): ?array {
+    $rows = dbAll($conn, "SELECT ac.account_type, SUM(l.amount) AS prior_year_net
+        FROM " . postedLedgerSubquery($company_id, null, $date_from) . " l
+        JOIN " . APP_SCHEMA . ".account_code ac ON ac.id = l.account_code_id AND ac.company_id = ?
+        WHERE " . ledgerPriorYearCondition('ac.account_type', 'l.transaction_date', $date_from) . "
+        GROUP BY ac.account_type", [$company_id]);
+    $total = ledgerRetainedEarnings($rows);
+    if (bccomp($total, '0', 2) === 0) {
+        return null;
+    }
+    return [
+        'account_code_id'   => null,
+        'account_code'      => '',
+        'account_code_name' => LEDGER_RETAINED_EARNINGS_LABEL,
+        'account_type'      => 'equity',
+        'opening_balance'   => $total,
+        'period_movement'   => '0.00',
+        'closing_balance'   => $total,
+        'is_virtual'        => true,
+        'before_date'       => ledgerNominalYearStart($date_from),
+    ];
 }
 
 // Sama dengan cleanMemo() di FE: buang UUID internal dari memo jurnal dan rapikan token tipe dokumen.
@@ -71,6 +90,7 @@ function getAllGeneralLedgerAccounts($conn, $company_id, $params) {
         'date_from'  => $date_from,
         'date_to'    => $date_to,
         'data'       => $data,
+        'retained_earnings' => fetchLedgerRetainedEarnings($conn, $company_id, $date_from),
         'pagination' => [
             'total'       => $total,
             'page'        => $page,
@@ -120,8 +140,10 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
         FROM $combined
         WHERE $where
         ORDER BY transaction_date ASC, created_at ASC, id ASC LIMIT $limit OFFSET $offset");
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $combined WHERE $where");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
+    // Jumlah baris dan total mutasi seluruh periode: saldo akhir tidak boleh bergantung pada halaman yang dibuka.
+    $period_row      = dbOne($conn, "SELECT COUNT(*) AS total, COALESCE(SUM(amount), 0) AS movement FROM $combined WHERE $where");
+    $total           = (int)($period_row['total'] ?? 0);
+    $period_movement = bcadd((string)($period_row['movement'] ?? '0'), '0', 2);
 
     $preceding_balance = 0;
     if ($offset > 0) {
@@ -136,19 +158,23 @@ function getDetailGeneralLedgerAccount($conn, $account_code_id, $company_id, $pa
     }
 
     $running_balance = bcadd($opening_balance, $preceding_balance, 2);
+    $page_movement   = '0.00';
     $transactions    = mysqli_fetch_all($result, MYSQLI_ASSOC);
     foreach ($transactions as &$row) {
         $row['account_amount']  = bcadd($row['account_amount'], '0', 2);
         $running_balance       = bcadd($running_balance, $row['account_amount'], 2);
         $row['running_balance'] = $running_balance;
+        $page_movement          = bcadd($page_movement, $row['account_amount'], 2);
     }
+    unset($row);
 
     jsonResponse(200, 'General ledger account found', array_merge($account, [
         'date_from'       => $date_from,
         'date_to'         => $date_to,
         'opening_balance' => $opening_balance,
+        'period_movement' => $period_movement,
         'transactions'    => $transactions,
-        'closing_balance' => $running_balance,
+    ], ledgerPageBalances($opening_balance, $period_movement, (string)$preceding_balance, $page_movement), [
         'pagination'      => [
             'total'       => $total,
             'page'        => $page,
@@ -211,6 +237,16 @@ function exportGeneralLedgerSummary($conn, $company_id, $params) {
 
         $row++;
         $no++;
+    }
+
+    $retained = fetchLedgerRetainedEarnings($conn, $company_id, $date_from);
+    if ($retained !== null) {
+        $sheet->setCellValue("C$row", $retained['account_code_name'] . ' (laba/rugi sebelum ' . formatIndonesianDate($retained['before_date']) . ')');
+        setNumericCell($sheet, "D$row", $retained['opening_balance'], 2);
+        setNumericCell($sheet, "E$row", $retained['period_movement'], 2);
+        setNumericCell($sheet, "F$row", $retained['closing_balance'], 2);
+        $sheet->getStyle("A$row:F$row")->getFont()->setItalic(true);
+        $sheet->getStyle("A$row:F$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
     }
 
     foreach (range('A', 'F') as $col) {

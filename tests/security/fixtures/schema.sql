@@ -112,7 +112,7 @@ CREATE TABLE `app_audit_log` (
   KEY `idx_app_audit_target` (`app_id`,`target_type`,`target_id`),
   KEY `idx_app_audit_actor` (`app_id`,`actor_username`,`created_at`),
   KEY `idx_app_audit_action` (`app_id`,`action`,`created_at`)
-) ENGINE=InnoDB AUTO_INCREMENT=14 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=15 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- @statement
 CREATE TABLE `app_company` (
@@ -421,6 +421,7 @@ CREATE TABLE `app_services` (
   `features` text COMMENT 'Satu fitur per baris',
   `trial_days` smallint unsigned DEFAULT NULL COMMENT 'Hari uji coba gratis saat daftar. NULL/0 = tanpa uji coba',
   `badge` varchar(40) DEFAULT NULL COMMENT 'Label kartu harga, mis. Paling populer',
+  `tier` varchar(20) DEFAULT NULL COMMENT 'starter | pro | team (Agentra entitlement)',
   PRIMARY KEY (`service_id`),
   KEY `idx_services_app_active` (`app_id`,`is_active`,`sort_order`),
   KEY `idx_services_customer` (`customer_id`),
@@ -677,7 +678,7 @@ CREATE TABLE `app_user` (
   `identity_id` varchar(50) DEFAULT NULL,
   `username` varchar(500) NOT NULL,
   `password` varchar(500) NOT NULL,
-  `account_status` enum('pending','waiting_payment','verified','suspended','disabled','rejected') NOT NULL DEFAULT 'pending',
+  `account_status` enum('pending','waiting_payment','verified','suspended','disabled','rejected','pending_verification') NOT NULL DEFAULT 'pending',
   `approved_by_user_id` varchar(50) DEFAULT NULL,
   `approved_at` datetime DEFAULT NULL,
   `app_id` varchar(50) NOT NULL,
@@ -695,7 +696,7 @@ CREATE TABLE `app_user` (
   `email` varchar(255) DEFAULT NULL,
   `email_verified_at` datetime DEFAULT NULL,
   `signup_service_id` varchar(64) DEFAULT NULL,
-  `reset_token` varchar(64) DEFAULT NULL,
+  `reset_token` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `reset_token_expires_at` datetime DEFAULT NULL,
   `phone_e164` varchar(20) DEFAULT NULL COMMENT 'Normalized by PHP (08xx → +628xx). Used only to suggest links.',
   `email_normalized` varchar(255) DEFAULT NULL COMMENT 'LOWER(TRIM(email))',
@@ -705,6 +706,7 @@ CREATE TABLE `app_user` (
   `suspended_by_identity_id` varchar(50) DEFAULT NULL,
   `pending_company_id` varchar(50) DEFAULT NULL,
   `session_valid_after` int unsigned DEFAULT NULL,
+  `reset_token_lookup` char(64) DEFAULT NULL COMMENT 'sha256 of the raw reset token',
   PRIMARY KEY (`user_id`),
   UNIQUE KEY `uq_appuser_app_username` (`app_id`,`username`),
   KEY `idx_user_app` (`app_id`),
@@ -716,7 +718,8 @@ CREATE TABLE `app_user` (
   KEY `idx_appuser_email_norm` (`email_normalized`),
   KEY `idx_appuser_pending` (`account_status`,`created_at`),
   KEY `idx_appuser_company_status` (`company_id`,`account_status`),
-  KEY `idx_appuser_username_identity` (`username`,`identity_id`)
+  KEY `idx_appuser_username_identity` (`username`,`identity_id`),
+  KEY `idx_app_user_reset_token_lookup` (`reset_token_lookup`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- @statement
@@ -1174,7 +1177,7 @@ CREATE TABLE `log` (
   KEY `idx_log_app_module_ip_occurred` (`app_id`,`module`,`ip_address`,`occurred_at`),
   KEY `idx_log_app_module_actor_occurred` (`app_id`,`module`,`actor_username`,`occurred_at`),
   KEY `idx_log_resource_action` (`resource_id`,`action`)
-) ENGINE=InnoDB AUTO_INCREMENT=396 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=474 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- @statement
 CREATE TABLE `log_request` (
@@ -1220,7 +1223,7 @@ CREATE TABLE `log_request` (
   KEY `idx_lr_outcome_ts` (`outcome`,`timestamp`),
   KEY `idx_lr_error_ts` (`error_code`,`timestamp`),
   KEY `idx_lr_identity_ts` (`identity_id`,`timestamp`)
-) ENGINE=InnoDB AUTO_INCREMENT=63480 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=81929 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- @statement
 CREATE TABLE `master_bank` (
@@ -1333,7 +1336,7 @@ CREATE TABLE `notification_outbox` (
   PRIMARY KEY (`notification_id`),
   KEY `idx_outbox_queue` (`status`,`next_attempt_at`),
   KEY `idx_outbox_related` (`related_type`,`related_id`)
-) ENGINE=InnoDB AUTO_INCREMENT=8 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- @statement
 CREATE TABLE `otp_codes` (
@@ -1677,6 +1680,11 @@ CREATE TABLE `account_code` (
   `is_default_sales_revenue` tinyint(1) NOT NULL DEFAULT '0',
   `is_default_purchase_expense` tinyint(1) NOT NULL DEFAULT '0',
   `is_default_payment_discount` tinyint(1) NOT NULL DEFAULT '0',
+  `is_default_withholding_receivable` tinyint(1) NOT NULL DEFAULT '0',
+  `is_default_withholding_payable` tinyint(1) NOT NULL DEFAULT '0',
+  `is_default_bank_fee` tinyint(1) NOT NULL DEFAULT '0',
+  `is_default_exchange_difference` tinyint(1) NOT NULL DEFAULT '0',
+  `is_default_customer_advance` tinyint(1) NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_account_code` (`company_id`,`account_code`),
   KEY `idx_company` (`company_id`),
@@ -1778,6 +1786,101 @@ CREATE TABLE `bank_account` (
   KEY `idx_company` (`company_id`),
   KEY `idx_currency` (`currency_id`),
   KEY `fk_ba_account_code` (`account_code_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- @statement
+CREATE TABLE `bank_statement_line` (
+  `id` varchar(36) COLLATE utf8mb4_general_ci NOT NULL,
+  `company_id` varchar(36) COLLATE utf8mb4_general_ci NOT NULL,
+  `bank_account_id` varchar(36) COLLATE utf8mb4_general_ci NOT NULL,
+  `line_date` date NOT NULL,
+  `amount` decimal(18,2) NOT NULL,
+  `description` varchar(255) COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `match_status` enum('unmatched','matched','ignored') COLLATE utf8mb4_general_ci NOT NULL DEFAULT 'unmatched',
+  `matched_document_type` enum('finance_transaction','finance_payment','general_journal') COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `matched_document_id` varchar(36) COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `matched_by` varchar(255) COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `matched_at` datetime DEFAULT NULL,
+  `created_by` varchar(255) COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `created_at` datetime DEFAULT NULL,
+  `updated_at` datetime DEFAULT NULL,
+  `deleted_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_bsl_bank` (`company_id`,`bank_account_id`,`line_date`),
+  KEY `idx_bsl_doc` (`matched_document_type`,`matched_document_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- @statement
+CREATE TABLE `bank_statement_match` (
+  `id` varchar(36) COLLATE utf8mb4_general_ci NOT NULL,
+  `company_id` varchar(36) COLLATE utf8mb4_general_ci NOT NULL,
+  `statement_line_id` varchar(36) COLLATE utf8mb4_general_ci NOT NULL,
+  `bank_account_id` varchar(36) COLLATE utf8mb4_general_ci NOT NULL,
+  `document_type` enum('finance_transaction','finance_payment','general_journal') COLLATE utf8mb4_general_ci NOT NULL,
+  `document_id` varchar(36) COLLATE utf8mb4_general_ci NOT NULL,
+  `book_date` date NOT NULL,
+  `book_amount` decimal(18,2) NOT NULL,
+  `created_by` varchar(255) COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `created_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_bsm_document` (`company_id`,`bank_account_id`,`document_type`,`document_id`),
+  KEY `idx_bsm_line` (`statement_line_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- @statement
+CREATE TABLE `budget` (
+  `id` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `company_id` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `budget_year` smallint NOT NULL,
+  `budget_name` varchar(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `created_by` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_by` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  `deleted_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_budget_company_year` (`company_id`,`budget_year`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- @statement
+CREATE TABLE `budget_line` (
+  `id` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `budget_id` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `account_code_id` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `period_month` tinyint NOT NULL COMMENT '1 sampai 12',
+  `amount` decimal(20,2) NOT NULL DEFAULT '0.00',
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_budget_line` (`budget_id`,`account_code_id`,`period_month`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- @statement
+CREATE TABLE `cash_book_balance_monthly` (
+  `company_id` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `bank_account_id` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `period_month` date NOT NULL,
+  `amount` decimal(20,2) NOT NULL DEFAULT '0.00',
+  PRIMARY KEY (`company_id`,`bank_account_id`,`period_month`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- @statement
+CREATE TABLE `cash_book_balance_state` (
+  `company_id` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `built_at` datetime NOT NULL,
+  PRIMARY KEY (`company_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- @statement
+CREATE TABLE `cash_book_row_ledger` (
+  `row_id` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `company_id` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `source_kind` enum('ft','fp') COLLATE utf8mb4_general_ci NOT NULL,
+  `bank_account_id` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `period_month` date NOT NULL,
+  `amount` decimal(20,2) NOT NULL,
+  PRIMARY KEY (`row_id`),
+  KEY `idx_cbl_company_bank_period` (`company_id`,`bank_account_id`,`period_month`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 -- @statement
@@ -1909,7 +2012,7 @@ CREATE TABLE `document_center` (
 CREATE TABLE `document_sequence` (
   `id` varchar(36) COLLATE utf8mb4_general_ci NOT NULL,
   `company_id` varchar(36) COLLATE utf8mb4_general_ci NOT NULL,
-  `document_type` enum('purchase_order','sales_order','sales_delivery','sales_invoice','sales_sppb','purchase_return','sales_return','general_journal') COLLATE utf8mb4_general_ci NOT NULL,
+  `document_type` enum('purchase_order','sales_order','sales_delivery','sales_invoice','sales_sppb','purchase_return','sales_return','general_journal','finance_transaction') CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
   `type_id` varchar(64) COLLATE utf8mb4_general_ci NOT NULL DEFAULT 'none',
   `scope_key` varchar(255) COLLATE utf8mb4_general_ci NOT NULL,
   `last_sequence` int NOT NULL DEFAULT '0',
@@ -2011,7 +2114,7 @@ CREATE TABLE `finance_category` (
   `updated_by` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   `deleted_at` datetime DEFAULT NULL,
-  `voucher_kind` enum('standard','advance','bank_fee','tax_remit','transfer') COLLATE utf8mb4_general_ci NOT NULL DEFAULT 'standard',
+  `voucher_kind` enum('standard','advance','bank_fee','tax_remit','transfer','customer_advance') COLLATE utf8mb4_general_ci NOT NULL DEFAULT 'standard',
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
@@ -2055,13 +2158,18 @@ CREATE TABLE `finance_payment` (
   `void_approved_by_treasury_at` datetime DEFAULT NULL,
   `voided_by` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `voided_at` datetime DEFAULT NULL,
+  `withholding_tax_type` enum('pph23','pph4_2') COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `withholding_tax_amount` decimal(18,2) NOT NULL DEFAULT '0.00',
+  `bank_fee_amount` decimal(18,2) NOT NULL DEFAULT '0.00',
+  `advance_transaction_id` varchar(36) COLLATE utf8mb4_general_ci DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_company` (`company_id`),
   KEY `idx_customer_bank` (`customer_id`,`bank_account_id`),
   KEY `idx_supplier` (`supplier_id`),
   KEY `fk_fp_bank` (`bank_account_id`),
   KEY `idx_fp_invoice_id` (`invoice_id`),
-  KEY `idx_fp_cash_account_date` (`company_id`,`bank_account_id`,`payment_date`)
+  KEY `idx_fp_cash_account_date` (`company_id`,`bank_account_id`,`payment_date`),
+  KEY `idx_fp_advance` (`advance_transaction_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 -- @statement
@@ -2098,11 +2206,13 @@ CREATE TABLE `finance_transaction` (
   `voided_by` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `voided_at` datetime DEFAULT NULL,
   `transfer_to_bank_account_id` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `customer_id` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_company_date` (`company_id`,`transaction_date`),
   KEY `idx_bank` (`bank_account_id`),
   KEY `idx_category` (`finance_category_id`),
-  KEY `idx_ft_cash_account_date` (`company_id`,`bank_account_id`,`transaction_date`)
+  KEY `idx_ft_cash_account_date` (`company_id`,`bank_account_id`,`transaction_date`),
+  KEY `idx_ft_customer` (`customer_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 -- @statement
@@ -2177,10 +2287,13 @@ CREATE TABLE `general_journal` (
   `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   `deleted_at` datetime DEFAULT NULL,
   `deleted_flag` tinyint(1) GENERATED ALWAYS AS (if((`deleted_at` is null),0,NULL)) VIRTUAL,
+  `auto_reverse_on` date DEFAULT NULL,
+  `auto_reversed_journal_id` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_gj_source_active` (`company_id`,`source_module`,`source_document_id`,`deleted_flag`),
   KEY `idx_company_date` (`company_id`,`transaction_date`),
-  KEY `idx_source` (`source_module`,`source_document_id`)
+  KEY `idx_source` (`source_module`,`source_document_id`),
+  KEY `idx_gj_auto_reverse` (`company_id`,`auto_reverse_on`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 -- @statement
@@ -2329,6 +2442,7 @@ CREATE TABLE `origin` (
   `origin_name` varchar(255) COLLATE utf8mb4_general_ci NOT NULL,
   `region_id` varchar(50) COLLATE utf8mb4_general_ci NOT NULL,
   `is_free_trade` tinyint(1) NOT NULL DEFAULT '0',
+  `is_domestic` tinyint(1) NOT NULL DEFAULT '0',
   `created_by` varchar(50) COLLATE utf8mb4_general_ci NOT NULL,
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_by` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
@@ -2445,7 +2559,6 @@ CREATE TABLE `purchase_invoice` (
   `voided_by` varchar(255) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `void_reason` varchar(500) COLLATE utf8mb4_general_ci DEFAULT NULL,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uq_invoice_display_number` (`company_id`,`invoice_display_number`),
   UNIQUE KEY `uq_pinv_display_active` (`company_id`,`supplier_id`,`invoice_display_number`,`deleted_flag`),
   KEY `idx_company` (`company_id`),
   KEY `idx_po` (`purchase_order_id`),
@@ -2556,6 +2669,7 @@ CREATE TABLE `purchase_receive` (
   `ship_via_id` varchar(50) COLLATE utf8mb4_general_ci NOT NULL,
   `location_id` char(36) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `qc_hold` tinyint(1) NOT NULL DEFAULT '0',
+  `kurs` decimal(18,4) DEFAULT NULL,
   `status_id` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `approved_by` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `approved_at` datetime DEFAULT NULL,
@@ -2781,6 +2895,7 @@ CREATE TABLE `sales_delivery` (
   `vessel_name` varchar(255) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `etd_date` date DEFAULT NULL COMMENT 'Estimated Time of Departure',
   `eta_date` date DEFAULT NULL COMMENT 'Estimated Time of Arrival',
+  `sales_sppb_id` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `status_id` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `approved_by` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `approved_at` datetime DEFAULT NULL,
@@ -2796,7 +2911,8 @@ CREATE TABLE `sales_delivery` (
   KEY `idx_customer` (`customer_id`),
   KEY `fk_sd_status` (`status_id`),
   KEY `idx_company_status` (`company_id`,`status_id`),
-  KEY `idx_sales_delivery_company_so` (`company_id`,`sales_order_id`)
+  KEY `idx_sales_delivery_company_so` (`company_id`,`sales_order_id`),
+  KEY `idx_sales_delivery_sppb` (`sales_sppb_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 -- @statement

@@ -19,7 +19,7 @@ require_once __DIR__ . '/../helpers/notification.php';
 require_once __DIR__ . '/../helpers/permission.php';
 require_once __DIR__ . '/../helpers/finance_payment.php';
 require_once __DIR__ . '/../helpers/fx_rate.php';
-require_once __DIR__ . '/../helpers/finance_invoice_match.php'; // BE-08: join faktur per pihak, bukan nomor saja
+require_once __DIR__ . '/../helpers/ar_ap_as_of.php'; // saldo piutang/hutang per faktur
 const DIGEST_MODULE_LABELS = [
     'sales_order'         => 'Sales',
     'purchase_order'      => 'Purchase',
@@ -106,42 +106,18 @@ function documentRecipientsFor($all_recipients, $document) {
     }));
 }
 
-// Lightweight "due within N days" totals, same tables/joins as
-// v2/reports/ar-ap-report/index.php's fetchArRows()/fetchApRows() but summed
-// for a digest line instead of paginated for a report screen.
+// Total piutang/hutang yang jatuh tempo dalam $days hari ke depan, dari sumber yang sama dengan
+// laporan Piutang & Hutang (helpers/ar_ap_as_of.php), supaya angka di pesan sama dengan di halaman.
 function getArApDueSoon($conn, $company_id, $days = 3) {
-    // BE-08: faktur dicocokkan per pihak (atau invoice_id bila kolom sudah ada), supaya nomor kembar tidak tergabung.
-    $ar_result = mysqli_query($conn, "SELECT " . fxSqlArOutstandingIdrJoined() . " AS outstanding,
-            DATEDIFF(DATE_ADD(si.invoice_date, INTERVAL COALESCE(c.customer_top_days, 0) DAY), CURDATE()) AS days_until_due
-        FROM " . APP_SCHEMA . ".finance_payment fp
-        LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = fp.customer_id
-        " . financeSalesInvoiceJoinSql($conn, $company_id) . "
-        WHERE fp.company_id = '$company_id' AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
-        GROUP BY fp.customer_id, fp.invoice_number, fp.company_id, si.invoice_date, c.customer_top_days
-        HAVING outstanding > 0 AND days_until_due BETWEEN 0 AND $days");
-
-    // BE-MST-06: total dijumlahkan dengan bcmath (string), bukan float.
-    $ar_due = '0.00';
-    while ($ar_result && ($row = mysqli_fetch_assoc($ar_result))) {
-        $ar_due = bcadd($ar_due, (string)$row['outstanding'], 2);
-    }
-
-    $ap_result = mysqli_query($conn, "SELECT " . fxSqlApOutstandingIdrJoined() . " AS outstanding,
-            DATEDIFF(DATE_ADD(pi.invoice_date, INTERVAL COALESCE(pt.days, 0) DAY), CURDATE()) AS days_until_due
-        FROM " . APP_SCHEMA . ".finance_payment fp
-        LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = fp.supplier_id
-        LEFT JOIN " . APP_SCHEMA . ".payment_term pt ON pt.id = s.supplier_term_id
-        " . financePurchaseInvoiceJoinSql($conn, $company_id) . "
-        WHERE fp.company_id = '$company_id' AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
-        GROUP BY fp.supplier_id, fp.invoice_number, pi.invoice_date, pt.days
-        HAVING outstanding > 0 AND days_until_due BETWEEN 0 AND $days");
-
-    $ap_due = '0.00';
-    while ($ap_result && ($row = mysqli_fetch_assoc($ap_result))) {
-        $ap_due = bcadd($ap_due, (string)$row['outstanding'], 2);
-    }
-
-    return ['ar_due' => $ar_due, 'ap_due' => $ap_due];
+    $days = (int)$days;
+    $due  = ['ar' => '0.00', 'ap' => '0.00'];
+    // days_overdue negatif = belum jatuh tempo; 0 = jatuh tempo hari ini.
+    $rows = dbAll($conn, "SELECT f.type, SUM(f.outstanding) AS total
+        FROM (" . arApAsOfSql($conn, $company_id, date('Y-m-d')) . ") f
+        WHERE f.due_date IS NOT NULL AND f.days_overdue BETWEEN -$days AND 0
+        GROUP BY f.type");
+    foreach ($rows as $row) $due[$row['type']] = bcadd((string)$row['total'], '0', 2);
+    return ['ar_due' => $due['ar'], 'ap_due' => $due['ap']];
 }
 
 function buildDigestMessage($items, $ar_ap_summary = null) {

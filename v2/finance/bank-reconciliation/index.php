@@ -87,7 +87,7 @@ function reconcileBankStatement($conn, string $company_id, array $input): void {
 
 // ── Rekonsiliasi tersimpan (R2-BE-96) ──────────────────────────────────────────
 // Baris rekening koran disimpan di bank_statement_line, lalu dicocokkan satu per satu ke mutasi buku
-// (voucher, kaki transfer masuk, atau pelunasan). Satu mutasi buku hanya bisa dicocokkan sekali per rekening.
+// (baris Buku Kas, lihat helpers/bank_reconciliation.php). Satu mutasi buku hanya bisa dicocokkan sekali per rekening.
 //   POST  /bank-reconciliation/statement               impor baris (duplikat tanggal+jumlah+keterangan dilewati)
 //   GET   /bank-reconciliation/statement               daftar baris per rekening dan rentang tanggal
 //   PATCH /bank-reconciliation/statement/{id}/match     cocokkan ke dokumen (tanggal dan jumlah harus sama)
@@ -95,7 +95,7 @@ function reconcileBankStatement($conn, string $company_id, array $input): void {
 //   PATCH /bank-reconciliation/statement/{id}/ignore    tandai baris yang tidak perlu dicocokkan
 //   GET   /bank-reconciliation/book-items               mutasi buku satu rekening, dengan status cocok
 
-// 'general_journal' (retur tunai, jurnal manual) butuh migrasi 2026-12-27_bank_recon_journal_documents.sql untuk disimpan.
+// 'general_journal' (retur tunai, jurnal manual, jurnal void, pembalikan otomatis) butuh migrasi 2026-12-27_bank_recon_journal_documents.sql untuk disimpan.
 const STATEMENT_DOCUMENT_TYPES = ['finance_transaction', 'finance_payment', 'general_journal'];
 
 function assertStatementBankAccount($conn, string $company_id, string $bank_account_id): void {
@@ -188,44 +188,6 @@ function listBankStatementLines($conn, string $company_id, array $params): void 
     jsonResponse(200, 'Bank statement lines found', ['data' => $rows, 'counts' => $counts]);
 }
 
-// Mutasi kas satu pembayaran: penerimaan = paid − biaya bank, pengeluaran = −(paid + biaya bank).
-function financePaymentBookAmount(array $row): string {
-    $paid = bcadd((string)$row['paid_amount'], '0', 2);
-    $fee  = bcadd((string)($row['bank_fee_amount'] ?? '0'), '0', 2);
-    return !empty($row['customer_id'])
-        ? bcsub($paid, $fee, 2)
-        : bcmul(bcadd($paid, $fee, 2), '-1', 2);
-}
-
-// Tanggal dan jumlah bertanda satu dokumen dari sisi rekening yang diberikan. Null kalau dokumen tidak menyentuh rekening itu.
-function bookAmountForDocument($conn, string $company_id, string $bank_account_id, string $document_type, string $document_id): ?array {
-    if ($document_type === 'finance_transaction') {
-        $row = dbOne($conn, "SELECT ft.transaction_date AS date, ft.bank_account_id, ft.transfer_to_bank_account_id, ft.amount, fc.category_type
-            FROM " . APP_SCHEMA . ".finance_transaction ft
-            LEFT JOIN " . APP_SCHEMA . ".finance_category fc ON fc.id = ft.finance_category_id
-            WHERE ft.id = ? AND ft.company_id = ? AND ft.transaction_status = 'posted' AND ft.deleted_at IS NULL LIMIT 1",
-            [$document_id, $company_id]);
-        if (!$row) return null;
-        $date = substr((string)$row['date'], 0, 10);
-        if ($row['transfer_to_bank_account_id'] === $bank_account_id) {
-            return ['date' => $date, 'amount' => bcadd((string)$row['amount'], '0', 2)];
-        }
-        if ($row['bank_account_id'] !== $bank_account_id) return null;
-        $sign = $row['category_type'] === 'debit' ? '1' : '-1';
-        return ['date' => $date, 'amount' => bcmul(bcadd((string)$row['amount'], '0', 2), $sign, 2)];
-    }
-    if ($document_type === 'general_journal') {
-        $row = fetchBankJournalRows($conn, $company_id, $bank_account_id, null, null, $document_id)[0] ?? null;
-        return $row ? ['date' => substr((string)$row['date'], 0, 10), 'amount' => bcadd((string)$row['amount'], '0', 2)] : null;
-    }
-    $row = dbOne($conn, "SELECT fp.payment_date AS date, fp.bank_account_id, fp.customer_id, fp.paid_amount, fp.bank_fee_amount
-        FROM " . APP_SCHEMA . ".finance_payment fp
-        WHERE fp.id = ? AND fp.company_id = ? AND fp.transaction_status = 'posted' AND fp.deleted_at IS NULL LIMIT 1",
-        [$document_id, $company_id]);
-    if (!$row || $row['bank_account_id'] !== $bank_account_id) return null;
-    return ['date' => substr((string)$row['date'], 0, 10), 'amount' => financePaymentBookAmount($row)];
-}
-
 function matchBankStatementLine($conn, string $company_id, string $line_id, array $input, string $username): void {
     $line = dbOne($conn, "SELECT id, bank_account_id, line_date, amount, match_status FROM " . APP_SCHEMA . ".bank_statement_line
         WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$line_id, $company_id]);
@@ -253,7 +215,7 @@ function matchBankStatementLine($conn, string $company_id, string $line_id, arra
             jsonResponse(400, 'document_type (finance_transaction|finance_payment|general_journal) dan document_id wajib diisi untuk setiap dokumen');
             return;
         }
-        $book = bookAmountForDocument($conn, $company_id, $line['bank_account_id'], $document_type, $document_id);
+        $book = fetchBankBookDocument($conn, $company_id, $line['bank_account_id'], $document_type, $document_id);
         if ($book === null) {
             jsonResponse(422, 'Dokumen tidak ditemukan, belum posted, atau tidak menyentuh rekening ini');
             return;
@@ -296,7 +258,7 @@ function matchBankStatementLine($conn, string $company_id, string $line_id, arra
         }
         // Kolom ENUM document_type belum mengenal general_journal.
         if (str_contains($e->getMessage(), 'Data truncated')) {
-            jsonResponse(409, 'Retur dan jurnal manual belum bisa dicocokkan. Jalankan migrasi 2026-12-27_bank_recon_journal_documents.sql dulu');
+            jsonResponse(409, 'Retur, jurnal manual, dan pembalikan belum bisa dicocokkan. Jalankan migrasi 2026-12-27_bank_recon_journal_documents.sql dulu');
             return;
         }
         throw $e;
@@ -347,6 +309,10 @@ function listBankBookItems($conn, string $company_id, array $params): void {
         return;
     }
     assertStatementBankAccount($conn, $company_id, $bank_account_id);
+    // Kode ISO rekening. Di data lama currency_code berisi id internal (IDR = '604'), jadi dipakai hanya bila tiga huruf.
+    $currency = dbOne($conn, "SELECT CASE WHEN cur.currency_code REGEXP '^[A-Za-z]{3}$' THEN cur.currency_code ELSE cur.currency_name END AS code
+        FROM " . APP_SCHEMA . ".bank_account ba LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
+        WHERE ba.id = ? AND ba.company_id = ? LIMIT 1", [$bank_account_id, $company_id]);
     $book = fetchBankBookRows($conn, $company_id, $bank_account_id, $date_from, $date_to);
 
     // Dokumen yang sudah terhubung ke baris rekening koran (termasuk pecahan).
@@ -356,17 +322,14 @@ function listBankBookItems($conn, string $company_id, array $params): void {
         WHERE m.company_id = ? AND l.bank_account_id = ?", [$company_id, $bank_account_id]) as $m) {
         $matched_keys[$m['document_type'] . '|' . $m['document_id']] = true;
     }
+    $total = '0.00';
     foreach ($book as &$row) {
-        $type                 = match ($row['source']) {
-            'payment'                => 'finance_payment',
-            'voucher', 'transfer_in' => 'finance_transaction',
-            default                  => 'general_journal',
-        };
-        $row['document_type'] = $type;
-        $row['matched']       = isset($matched_keys[$type . '|' . $row['id']]);
+        $row['matched'] = isset($matched_keys[$row['document_type'] . '|' . $row['id']]);
+        $total          = bcadd($total, $row['amount'], 2);
     }
     unset($row);
-    jsonResponse(200, 'Book items found', ['data' => $book]);
+    // total = mutasi bersih periode ini, sama dengan Buku Kas (rekening valas: dalam mata uang rekening).
+    jsonResponse(200, 'Book items found', ['data' => $book, 'total' => $total, 'currency_code' => $currency['code'] ?? 'IDR']);
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────

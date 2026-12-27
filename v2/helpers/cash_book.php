@@ -63,6 +63,8 @@ const CASH_BOOK_VOID_SUFFIX = ':v';
 // jurnal manual, revaluasi kurs rekening, dan pembalikan otomatis. Rekeningnya ditentukan dari dokumen sumber
 // (jurnal manual: rekening tertua yang memakai akun itu), jadi jurnal lain yang kebetulan menyentuh akun yang
 // sama tidak ikut. row_id = id baris jurnal, source_id = id jurnal.
+// Revaluasi kurs: source_document_id = id baris fx_revaluation (jurnal lama: langsung id rekening). COLLATE wajib,
+// karena kolom tabel fx_revaluation memakai collation yang berbeda dari general_journal.
 function cashBookJournalBankSql(string $j): string {
     $app = APP_SCHEMA;
     return "CASE $j.source_module
@@ -72,7 +74,8 @@ function cashBookJournalBankSql(string $j): string {
             WHEN 'finance_payment' THEN (SELECT t.bank_account_id FROM $app.finance_payment t WHERE t.id = $j.source_document_id)
             WHEN 'sales_return' THEN (SELECT t.bank_account_id FROM $app.sales_return t WHERE t.id = $j.source_document_id AND t.refund_method = 'cash_refund')
             WHEN 'purchase_return' THEN (SELECT t.bank_account_id FROM $app.purchase_return t WHERE t.id = $j.source_document_id AND t.refund_method = 'cash_refund')
-            WHEN 'fx_revaluation' THEN $j.source_document_id
+            WHEN 'fx_revaluation' THEN COALESCE((SELECT r.bank_account_id COLLATE utf8mb4_general_ci FROM $app.fx_revaluation r
+                WHERE r.id COLLATE utf8mb4_general_ci = $j.source_document_id LIMIT 1), $j.source_document_id)
             WHEN 'manual_journal' THEN (SELECT x.id FROM $app.bank_account x WHERE x.company_id = $j.company_id AND x.account_code_id = gjd.account_code_id
                 ORDER BY x.deleted_at IS NOT NULL, x.created_at, x.id LIMIT 1)
         END";

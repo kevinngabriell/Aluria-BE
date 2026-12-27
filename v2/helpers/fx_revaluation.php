@@ -5,6 +5,7 @@ require_once __DIR__ . '/uuid.php';
 require_once __DIR__ . '/posted_ledger.php';
 require_once __DIR__ . '/sql_numeric.php';
 require_once __DIR__ . '/finance_payment.php';
+require_once __DIR__ . '/cash_balance_snapshot.php'; // cashBalanceSyncRow
 
 // ── Revaluasi kas valas akhir periode (PSAK 10, butir 3 v77) ─────────────────
 // Saldo rekening valas dinyatakan dalam mata uang rekening. Di GL, saldonya tercatat dalam IDR
@@ -41,23 +42,31 @@ function buildRevaluationLines(string $bank_account_code_id, string $adjustment,
 // Saldo valas rekening sampai $period_end (inklusif).
 // BE-91: jurnal manual di akun rekening ini ikut (foreign_amount, sudah bertanda). Kaki transfer masuk
 // (finance_transaction.transfer_to_bank_account_id, BE-96) juga ikut sebagai penambahan.
+// Dokumen yang di-void sesudah period_end masih dihitung, karena di GL jurnal aslinya sudah masuk dan
+// pembaliknya baru bertanggal hari void.
 function bankValasBalance($conn, string $company_id, string $bank_account_id, string $period_end): string {
+    $live = fn(string $doc, string $module): string => "($doc.transaction_status = 'posted' OR ($doc.transaction_status = 'voided'
+              AND EXISTS (SELECT 1 FROM " . APP_SCHEMA . ".general_journal vj WHERE vj.company_id = $doc.company_id AND vj.source_module = '$module'
+                  AND vj.source_document_id = $doc.id AND vj.transaction_status = 'posted' AND vj.deleted_at IS NULL
+                  AND vj.transaction_date > '" . mysqli_real_escape_string($conn, $period_end) . "')))";
+    $live_ft = $live('ft', 'finance_transaction_void');
+    $live_fp = $live('fp', 'finance_payment_void');
     $row = dbOne($conn, "SELECT COALESCE(SUM(s.amt), 0) AS balance FROM (
             SELECT CASE WHEN fc.category_type = 'debit' THEN ft.amount ELSE -ft.amount END AS amt
             FROM " . APP_SCHEMA . ".finance_transaction ft
             LEFT JOIN " . APP_SCHEMA . ".finance_category fc ON fc.id = ft.finance_category_id
             WHERE ft.bank_account_id = ? AND ft.company_id = ? AND ft.deleted_at IS NULL
-              AND ft.transaction_status = 'posted' AND ft.transaction_date <= ?
+              AND $live_ft AND ft.transaction_date <= ?
             UNION ALL
             SELECT ft.amount AS amt
             FROM " . APP_SCHEMA . ".finance_transaction ft
             WHERE ft.transfer_to_bank_account_id = ? AND ft.company_id = ? AND ft.deleted_at IS NULL
-              AND ft.transaction_status = 'posted' AND ft.transaction_date <= ?
+              AND $live_ft AND ft.transaction_date <= ?
             UNION ALL
             SELECT CASE WHEN fp.customer_id IS NOT NULL THEN fp.paid_amount - fp.bank_fee_amount ELSE -(fp.paid_amount + fp.bank_fee_amount) END AS amt
             FROM " . APP_SCHEMA . ".finance_payment fp
             WHERE fp.bank_account_id = ? AND fp.company_id = ? AND fp.deleted_at IS NULL
-              AND fp.transaction_status = 'posted' AND fp.paid_amount IS NOT NULL AND fp.payment_date <= ?
+              AND $live_fp AND fp.paid_amount IS NOT NULL AND fp.payment_date <= ?
             UNION ALL
             SELECT gjd.foreign_amount AS amt
             FROM " . APP_SCHEMA . ".general_journal_detail gjd
@@ -157,12 +166,17 @@ function postBankRevaluation($conn, string $company_id, string $bank_account_id,
 
     txBegin($conn);
     try {
-        $gj_id = postGeneralJournalEntry($conn, $company_id, $period_end, $memo, 'fx_revaluation', $bank_account_id, $lines, $username);
+        // source_document_id = id baris fx_revaluation, bukan id rekening: uq_gj_source_active hanya mengizinkan
+        // satu jurnal aktif per dokumen sumber, jadi id rekening gagal mulai periode kedua.
+        $row_id = generateUUID();
+        $gj_id  = postGeneralJournalEntry($conn, $company_id, $period_end, $memo, 'fx_revaluation', $row_id, $lines, $username);
         dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".fx_revaluation
             (id, company_id, bank_account_id, period_end, valas_balance, closing_rate, carrying_idr, adjustment_idr, general_journal_id, created_by, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())",
-            [generateUUID(), $company_id, $bank_account_id, $period_end, $calc['valas_balance'], $calc['closing_rate'],
+            [$row_id, $company_id, $bank_account_id, $period_end, $calc['valas_balance'], $calc['closing_rate'],
              $calc['carrying_idr'], $calc['adjustment_idr'], $gj_id, $username]);
+        // Snapshot saldo kas membaca rekening dari baris fx_revaluation, yang baru ada sesudah jurnalnya diposting.
+        cashBalanceSyncRow($conn, $company_id, $gj_id);
         txCommit($conn);
     } catch (Throwable $e) {
         txRollback($conn);

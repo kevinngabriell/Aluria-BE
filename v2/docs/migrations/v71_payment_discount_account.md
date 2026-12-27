@@ -7,6 +7,10 @@ Flag baru: `account_code.is_default_payment_discount`.
 Tanpa flag ini, pembayaran yang membawa diskon ditolak dengan 400, dan approval yang sudah punya
 diskon akan gagal dengan 409. Pembayaran tanpa diskon tidak terpengaruh.
 
+> Sejak 2026-12-27 flag ini hanya dipakai untuk diskon dari **supplier**. Diskon ke pelanggan masuk ke akun
+> Potongan Penjualan (role `sales_discount`) dan tidak membutuhkan flag ini. Jurnal lama dipindahkan dengan
+> `scripts/reclass_customer_discount.php`.
+
 Jalankan di database **app** (`aluria_{env}`), sebelum deploy kode BE-TRX-08.
 
 ```sql
@@ -47,5 +51,5 @@ WHERE id = '<account_code.id>' AND company_id = '<company_id>' AND deleted_at IS
 
 ## Catatan
 
-- Flag ini dipakai untuk piutang dan hutang sekaligus. Akun tipe `expense` dipakai karena potongan di kedua sisi (potongan penjualan dan diskon pembelian) sama-sama mengurangi beban/piutang dengan tanda yang konsisten di `postFinancePaymentSettlement()`. Kalau perusahaan ingin memisahkan keduanya, itu keputusan akuntansi terpisah.
+- (Berlaku sampai 2026-12-27, lihat catatan di atas.) Flag ini dipakai untuk piutang dan hutang sekaligus. Akun tipe `expense` dipakai karena potongan di kedua sisi (potongan penjualan dan diskon pembelian) sama-sama mengurangi beban/piutang dengan tanda yang konsisten di `postFinancePaymentSettlement()`. Kalau perusahaan ingin memisahkan keduanya, itu keputusan akuntansi terpisah.
 - Lihat juga v70 (`document_sequence`) untuk nomor dokumen; keduanya diterapkan dalam urutan v70 lalu v71.

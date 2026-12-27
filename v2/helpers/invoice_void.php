@@ -73,14 +73,27 @@ function assertNoOpenReturnsForInvoice($conn, string $kind, string $company_id, 
 }
 
 /**
- * Membalik semua jurnal posted milik satu dokumen. Mengembalikan id jurnal pembalik, atau null
- * bila dokumen tidak punya jurnal (mis. total nol).
+ * Jurnal koreksi yang menempel pada jurnal utama satu dokumen (source_document_id sama). Ikut dibalik saat
+ * dokumennya di-void, supaya sisa koreksi tidak tertinggal di buku besar. Dibuat oleh:
+ *   sales_invoice_tax_correction     : scripts/correct_sales_ppn_11_12.php
+ *   finance_payment_discount_reclass : scripts/reclass_customer_discount.php
+ */
+const JOURNAL_CORRECTION_MODULES = [
+    'sales_invoice'   => ['sales_invoice_tax_correction'],
+    'finance_payment' => ['finance_payment_discount_reclass'],
+];
+
+/**
+ * Membalik semua jurnal posted milik satu dokumen, termasuk jurnal koreksinya. Mengembalikan id jurnal
+ * pembalik, atau null bila dokumen tidak punya jurnal (mis. total nol).
  */
 function reverseJournalForDocument($conn, string $company_id, string $source_module, string $source_document_id, string $username): ?string {
+    $modules      = [$source_module, ...(JOURNAL_CORRECTION_MODULES[$source_module] ?? [])];
+    $placeholders = implode(',', array_fill(0, count($modules), '?'));
     $entries = dbAll($conn, "SELECT id FROM " . APP_SCHEMA . ".general_journal
-        WHERE company_id = ? AND source_module = ? AND source_document_id = ?
+        WHERE company_id = ? AND source_module IN ($placeholders) AND source_document_id = ?
           AND transaction_status = 'posted' AND deleted_at IS NULL",
-        [$company_id, $source_module, $source_document_id]);
+        [$company_id, ...$modules, $source_document_id]);
     if (empty($entries)) {
         return null;
     }

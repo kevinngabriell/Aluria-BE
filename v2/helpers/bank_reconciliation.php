@@ -2,13 +2,13 @@
 
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/sql_numeric.php';
-require_once __DIR__ . '/cash_book.php'; // cashBookJournalSql
+require_once __DIR__ . '/cash_book.php'; // buildCashBookUnion
 
 // ── Rekonsiliasi rekening koran sederhana (BE-96) ───────────────────────────────
-// Mencocokkan baris rekening koran (yang diunggah user) dengan mutasi pembukuan yang sudah posted:
-// voucher kas/bank (finance_transaction, termasuk kaki transfer), pelunasan (finance_payment), pengembalian kas
-// retur, dan jurnal manual di akun rekening. Dokumen voided, pembalikan otomatis, dan revaluasi kurs tidak ikut
-// karena tidak ada mutasi di bank.
+// Mencocokkan baris rekening koran (yang diunggah user) dengan mutasi Buku Kas rekening itu. Sumbernya sama
+// (buildCashBookUnion), jadi jumlah mutasi buku di sini sama dengan Buku Kas untuk rekening dan periode yang sama:
+// voucher, kaki transfer, pelunasan, pengembalian kas retur, jurnal manual, dan pembalikan otomatis. Dokumen yang
+// di-void tampil sebagai dua baris: baris asli di tanggalnya, dan baris pembalik di tanggal jurnal void.
 // Pencocokan sederhana: tanggal sama persis dan jumlah bertanda sama persis. Setiap mutasi buku hanya
 // bisa dicocokkan satu kali. Tidak ada tulisan ke database: hasilnya untuk ditinjau user.
 // Versi ini belum menangani selisih tanggal (mis. transfer bank H+1) atau pecahan (satu baris rekening
@@ -74,63 +74,101 @@ function matchBankStatement(array $statement_lines, array $book_rows): array {
     ];
 }
 
-// Mutasi pembukuan posted satu rekening dalam rentang tanggal, dengan jumlah bertanda (sisi rekening).
-// Kaki transfer masuk ikut sebagai penambahan; kaki transfer keluar lewat category_type 'credit' seperti voucher biasa.
-function fetchBankBookRows($conn, string $company_id, string $bank_account_id, string $date_from, string $date_to): array {
-    $rows = dbAll($conn, "SELECT 'voucher' AS source, ft.id, ft.transaction_date AS date,
-            CASE WHEN fc.category_type = 'debit' THEN ft.amount ELSE -ft.amount END AS amount,
-            ft.voucher_number AS reference
-        FROM " . APP_SCHEMA . ".finance_transaction ft
-        LEFT JOIN " . APP_SCHEMA . ".finance_category fc ON fc.id = ft.finance_category_id
-        WHERE ft.bank_account_id = ? AND ft.company_id = ? AND ft.deleted_at IS NULL
-          AND ft.transaction_status = 'posted' AND ft.transaction_date BETWEEN ? AND ?
-        UNION ALL
-        SELECT 'transfer_in' AS source, ft.id, ft.transaction_date AS date, ft.amount AS amount, ft.voucher_number AS reference
-        FROM " . APP_SCHEMA . ".finance_transaction ft
-        WHERE ft.transfer_to_bank_account_id = ? AND ft.company_id = ? AND ft.deleted_at IS NULL
-          AND ft.transaction_status = 'posted' AND ft.transaction_date BETWEEN ? AND ?
-        UNION ALL
-        SELECT 'payment' AS source, fp.id, fp.payment_date AS date,
-            CASE WHEN fp.customer_id IS NOT NULL THEN fp.paid_amount - fp.bank_fee_amount ELSE -(fp.paid_amount + fp.bank_fee_amount) END AS amount,
-            fp.invoice_number AS reference
-        FROM " . APP_SCHEMA . ".finance_payment fp
-        WHERE fp.bank_account_id = ? AND fp.company_id = ? AND fp.deleted_at IS NULL
-          AND fp.transaction_status = 'posted' AND fp.paid_amount IS NOT NULL
-          AND fp.payment_date BETWEEN ? AND ?
-        ORDER BY date ASC", [
-            $bank_account_id, $company_id, $date_from, $date_to,
-            $bank_account_id, $company_id, $date_from, $date_to,
-            $bank_account_id, $company_id, $date_from, $date_to,
-        ]);
-
-    $rows = array_merge($rows, fetchBankJournalRows($conn, $company_id, $bank_account_id, $date_from, $date_to));
-    usort($rows, fn($a, $b) => strcmp((string)$a['date'], (string)$b['date']));
-
-    foreach ($rows as &$row) {
-        $row['amount'] = bcadd((string)$row['amount'], '0', 2);
-    }
-    unset($row);
-    return $rows;
+// SQL baris Buku Kas dengan identitas dokumennya, untuk satu rekening (parameter bind: bank_account_id).
+// $company_id sudah di-escape. $row_id (opsional) membatasi ke satu voucher, pelunasan, atau jurnal.
+//
+// Dokumen yang dicocokkan (document_type, id):
+//   voucher / transfer_in           finance_transaction, id voucher
+//   payment                         finance_payment, id pelunasan
+//   *_void                          general_journal, id jurnal void. Baris asli dan pembaliknya dicocokkan terpisah.
+//   retur, jurnal manual, pembalikan otomatis   general_journal, id jurnal
+//
+// Jumlah: rekening IDR memakai nilai rupiah Buku Kas (pelunasan faktur valas sudah dikali kurs). Rekening valas memakai
+// mata uang rekening, sama dengan rekening korannya. Revaluasi kurs di rekening valas tidak ikut, karena
+// hanya mengubah nilai rupiahnya dan tidak ada valas yang bergerak.
+function bankBookRowsSql(string $company_id, ?string $date_from, ?string $date_to, ?string $row_id = null): string {
+    $app     = APP_SCHEMA;
+    $void    = "u.row_id LIKE '%" . CASH_BOOK_VOID_SUFFIX . "'";
+    $doc_id  = "SUBSTRING_INDEX(u.row_id, ':', 1)";
+    $module  = "COALESCE(o.source_module, g.source_module)";
+    $foreign = "COALESCE(UPPER(cur.currency_name), 'IDR') <> 'IDR'";
+    $payment = fn(string $p): string => "ABS(COALESCE($p.paid_amount, 0) + IF($p.customer_id IS NOT NULL, -1, 1) * COALESCE($p.bank_fee_amount, 0))";
+    return "SELECT CASE WHEN ft.id IS NOT NULL
+                     THEN CONCAT(IF(u.row_id LIKE '%" . CASH_BOOK_TRANSFER_IN_SUFFIX . "%', 'transfer_in', 'voucher'), IF($void, '_void', ''))
+                 WHEN fp.id IS NOT NULL THEN IF($void, 'payment_void', 'payment')
+                 ELSE g.source_module END AS source,
+            CASE WHEN $void THEN v.id ELSE COALESCE(ft.id, fp.id, g.id) END AS id,
+            CASE WHEN $void OR g.id IS NOT NULL THEN 'general_journal'
+                 WHEN ft.id IS NOT NULL THEN 'finance_transaction' ELSE 'finance_payment' END AS document_type,
+            u.transaction_date AS date, u.reference_number AS reference,
+            CASE WHEN NOT ($foreign) THEN u.signed_amount
+                 WHEN ft.id IS NOT NULL THEN SIGN(u.signed_amount) * ft.amount
+                 WHEN fp.id IS NOT NULL THEN SIGN(u.signed_amount) * {$payment('fp')}
+                 ELSE COALESCE(gjd.foreign_amount,
+                     -(SELECT SUM(od.foreign_amount) FROM $app.general_journal_detail od
+                         WHERE od.general_journal_id = o.id AND od.account_code_id = gjd.account_code_id AND od.deleted_at IS NULL),
+                     SIGN(u.signed_amount) * COALESCE(sr.total_amount, pr.total_amount, oft.amount, IF(ofp.id IS NULL, NULL, {$payment('ofp')})),
+                     u.signed_amount) END AS amount
+        FROM (" . buildCashBookUnion($company_id, $date_from, $date_to, $row_id) . ") u
+        JOIN $app.bank_account ba ON ba.id = u.bank_account_id
+        LEFT JOIN $app.currency cur ON cur.id = ba.currency_id
+        LEFT JOIN $app.finance_transaction ft ON ft.id = u.source_id
+        LEFT JOIN $app.finance_payment fp ON u.source_id IS NULL AND fp.id = $doc_id
+        LEFT JOIN $app.general_journal v ON $void AND v.company_id = ba.company_id AND v.source_document_id = $doc_id
+             AND v.source_module = IF(u.source_id IS NULL, 'finance_payment_void', 'finance_transaction_void')
+             AND v.transaction_status = 'posted' AND v.deleted_at IS NULL
+        LEFT JOIN $app.general_journal g ON g.id = u.source_id
+        LEFT JOIN $app.general_journal_detail gjd ON g.id IS NOT NULL AND gjd.id = u.row_id
+        LEFT JOIN $app.general_journal o ON g.source_module = 'auto_reversal' AND o.id = g.source_document_id
+        LEFT JOIN $app.sales_return sr ON $module = 'sales_return' AND sr.id = COALESCE(o.source_document_id, g.source_document_id)
+        LEFT JOIN $app.purchase_return pr ON $module = 'purchase_return' AND pr.id = COALESCE(o.source_document_id, g.source_document_id)
+        LEFT JOIN $app.finance_transaction oft ON o.source_module = 'finance_transaction' AND oft.id = o.source_document_id
+        LEFT JOIN $app.finance_payment ofp ON o.source_module = 'finance_payment' AND ofp.id = o.source_document_id
+        WHERE u.bank_account_id = ? AND u.signed_amount <> 0
+          AND NOT ($foreign AND COALESCE($module, '') = 'fx_revaluation')";
 }
 
-// Mutasi buku yang hanya ada sebagai jurnal (source = source_module, id = id jurnal), dalam mata uang rekening:
-// rekening IDR memakai nilai jurnal; rekening valas memakai nilai retur, atau jumlah valas jurnal manual.
-// $journal_id membatasi ke satu jurnal.
-function fetchBankJournalRows($conn, string $company_id, string $bank_account_id, ?string $date_from, ?string $date_to, ?string $journal_id = null): array {
-    $app = APP_SCHEMA;
-    return dbAll($conn, "SELECT g.source_module AS source, g.id, g.transaction_date AS date,
-            SUM(CASE WHEN COALESCE(UPPER(cur.currency_name), 'IDR') = 'IDR' THEN j.signed_amount
-                     ELSE COALESCE(gjd.foreign_amount, SIGN(j.signed_amount) * COALESCE(sr.total_amount, pr.total_amount), j.signed_amount) END) AS amount,
-            g.journal_number AS reference
-        FROM (" . cashBookJournalSql($company_id, $date_from, $date_to, $journal_id) . ") j
-        JOIN $app.general_journal g ON g.id = j.source_id
-        JOIN $app.general_journal_detail gjd ON gjd.id = j.row_id
-        JOIN $app.bank_account ba ON ba.id = j.bank_account_id
-        LEFT JOIN $app.currency cur ON cur.id = ba.currency_id
-        LEFT JOIN $app.sales_return sr ON g.source_module = 'sales_return' AND sr.id = g.source_document_id
-        LEFT JOIN $app.purchase_return pr ON g.source_module = 'purchase_return' AND pr.id = g.source_document_id
-        WHERE j.bank_account_id = ? AND g.source_module IN ('sales_return', 'purchase_return', 'manual_journal')
-        GROUP BY g.source_module, g.id, g.transaction_date, g.journal_number", [$bank_account_id]);
+// Menggabungkan baris dari dokumen yang sama (jurnal manual bisa menyentuh satu rekening di beberapa baris),
+// karena rekening koran dicocokkan per dokumen. Diurutkan menurut tanggal.
+function groupBankBookRows(array $rows): array {
+    $grouped = [];
+    foreach ($rows as $row) {
+        $key = $row['document_type'] . '|' . $row['id'];
+        if (isset($grouped[$key])) {
+            $grouped[$key]['amount'] = bcadd($grouped[$key]['amount'], (string)$row['amount'], 2);
+            continue;
+        }
+        $row['date']   = substr((string)$row['date'], 0, 10);
+        $row['amount'] = bcadd((string)$row['amount'], '0', 2);
+        $grouped[$key] = $row;
+    }
+    $grouped = array_values(array_filter($grouped, fn($row) => bccomp($row['amount'], '0', 2) !== 0));
+    usort($grouped, fn($a, $b) => strcmp($a['date'], $b['date']));
+    return $grouped;
+}
+
+// Mutasi buku satu rekening dalam rentang tanggal. Kolom: source, id, document_type, date, reference, amount (bertanda).
+function fetchBankBookRows($conn, string $company_id, string $bank_account_id, string $date_from, string $date_to): array {
+    return groupBankBookRows(dbAll($conn, bankBookRowsSql($company_id, $date_from, $date_to), [$bank_account_id]));
+}
+
+// Mutasi buku satu dokumen di rekening itu, atau null bila dokumennya tidak punya mutasi di sana.
+// Jurnal void dicari lewat dokumen yang dibatalkannya.
+function fetchBankBookDocument($conn, string $company_id, string $bank_account_id, string $document_type, string $document_id): ?array {
+    $row_id = $document_id;
+    if ($document_type === 'general_journal') {
+        $journal = dbOne($conn, "SELECT source_module, source_document_id FROM " . APP_SCHEMA . ".general_journal
+            WHERE id = ? AND company_id = ? AND transaction_status = 'posted' AND deleted_at IS NULL LIMIT 1", [$document_id, $company_id]);
+        if (!$journal) return null;
+        if (in_array($journal['source_module'], ['finance_transaction_void', 'finance_payment_void'], true)) {
+            $row_id = (string)$journal['source_document_id'];
+        }
+    }
+    $rows = groupBankBookRows(dbAll($conn, bankBookRowsSql($company_id, null, null, $row_id), [$bank_account_id]));
+    foreach ($rows as $row) {
+        if ($row['document_type'] === $document_type && $row['id'] === $document_id) return $row;
+    }
+    return null;
 }
 
 // ── Aturan pencocokan rekening koran (R2-BE-96) ───────────────────────────────

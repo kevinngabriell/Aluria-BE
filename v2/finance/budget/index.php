@@ -5,6 +5,7 @@ require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/posted_ledger.php';
+require_once __DIR__ . '/../../helpers/budget_totals.php';
 require_once __DIR__ . '/../../helpers/audit_log.php';
 require_once __DIR__ . '/../../helpers/uuid.php';
 require_once __DIR__ . '/../../helpers/excel_export.php'; // R2-BE-97: export xlsx
@@ -164,7 +165,6 @@ function budgetVsActual($conn, string $company_id, $params): array {
         ORDER BY ac.account_code ASC", [$company_id]);
 
     $rows = [];
-    $tot  = ['budget' => '0.00', 'actual' => '0.00'];
     foreach ($actual_rows as $r) {
         // amount di ledger sudah positif = menambah saldo normal akun, termasuk revenue.
         $actual = bcadd((string)$r['net'], '0', 2);
@@ -181,8 +181,6 @@ function budgetVsActual($conn, string $company_id, $params): array {
             'actual'            => $actual,
             'variance'          => bcsub($actual, $b, 2),
         ];
-        $tot['budget'] = bcadd($tot['budget'], $b, 2);
-        $tot['actual'] = bcadd($tot['actual'], $actual, 2);
     }
 
     return [
@@ -191,7 +189,7 @@ function budgetVsActual($conn, string $company_id, $params): array {
         'month_to'  => $to,
         'has_budget'=> $header !== null,
         'rows'      => $rows,
-        'totals'    => $tot + ['variance' => bcsub($tot['actual'], $tot['budget'], 2)],
+        'totals'    => budgetProfitTotals($rows), // revenue, expense, profit (pendapatan - beban)
     ];
 }
 
@@ -215,11 +213,14 @@ function exportBudgetVsActual($conn, string $company_id, $params): void {
         setNumericCell($sheet, "F$row", $r['variance'], 2);
         $row++;
     }
-    $sheet->setCellValue("C$row", 'Total');
-    setNumericCell($sheet, "D$row", $d['totals']['budget'], 2);
-    setNumericCell($sheet, "E$row", $d['totals']['actual'], 2);
-    setNumericCell($sheet, "F$row", $d['totals']['variance'], 2);
-    $sheet->getStyle("C$row:F$row")->getFont()->setBold(true);
+    foreach (['revenue' => 'Total Pendapatan', 'expense' => 'Total Beban', 'profit' => 'Laba (Rugi)'] as $key => $label) {
+        $sheet->setCellValue("C$row", $label);
+        setNumericCell($sheet, "D$row", $d['totals'][$key]['budget'], 2);
+        setNumericCell($sheet, "E$row", $d['totals'][$key]['actual'], 2);
+        setNumericCell($sheet, "F$row", $d['totals'][$key]['variance'], 2);
+        $sheet->getStyle("C$row:F$row")->getFont()->setBold(true);
+        $row++;
+    }
     foreach (range('A', 'F') as $col) {
         $sheet->getColumnDimension($col)->setAutoSize(true);
     }

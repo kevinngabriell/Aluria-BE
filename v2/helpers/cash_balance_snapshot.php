@@ -126,15 +126,35 @@ function cashBalanceRebuildIfBuilt(mysqli $conn, string $company_id): void {
     }
 }
 
-// SQL saldo per rekening dari snapshot, dengan bentuk yang sama dengan pembacaan union di dashboard.
-function cashBalanceAccountTotalsSql(string $company_id): string {
-    return "SELECT ba.id, ba.bank_name, ba.bank_number, cur.currency_code,
-                COALESCE(SUM(m.amount), 0) AS balance
-            FROM " . APP_SCHEMA . ".bank_account ba
-            LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
-            LEFT JOIN " . APP_SCHEMA . ".cash_book_balance_monthly m
-                   ON m.company_id = ba.company_id AND m.bank_account_id = ba.id
-            WHERE ba.company_id = '$company_id' AND ba.deleted_at IS NULL
-            GROUP BY ba.id, ba.bank_name, ba.bank_number, cur.currency_code
-            LIMIT 100";
+// Baris (bank_account_id, amount) yang jumlahnya = saldo kas per rekening pada $as_of, sama dengan saldo akhir Buku Kas.
+// Perusahaan yang punya snapshot membaca bulan-bulan sebelumnya dari cash_book_balance_monthly, dan hanya bulan
+// berjalan dari union. Mutasi bertanggal sesudah $as_of tidak ikut. $company_id sudah di-escape.
+function cashBalanceRowsSql(mysqli $conn, string $company_id, string $as_of): string {
+    $union = fn(?string $from): string => "SELECT u.bank_account_id, u.signed_amount AS amount
+        FROM (" . buildCashBookUnion($company_id, $from, $as_of) . ") u";
+    if (!cashBalanceIsBuilt($conn, $company_id)) return $union(null);
+    $month = substr($as_of, 0, 7) . '-01';
+    return "SELECT m.bank_account_id, m.amount FROM " . APP_SCHEMA . ".cash_book_balance_monthly m
+        WHERE m.company_id = '$company_id' AND m.period_month < '$month'
+        UNION ALL " . $union($month);
+}
+
+// Saldo semua rekening yang belum dihapus, dalam IDR. Rekening bersaldo di depan, terbesar dulu.
+// Tanpa LIMIT, supaya totalnya tidak bergantung pada banyaknya rekening. Pemanggil boleh memotong daftarnya.
+function cashBalanceAccounts(mysqli $conn, string $company_id, string $as_of): array {
+    $rows = dbAll($conn, "SELECT ba.id, ba.bank_name, ba.bank_number, cur.currency_code, COALESCE(b.balance, 0) AS balance
+        FROM " . APP_SCHEMA . ".bank_account ba
+        LEFT JOIN " . APP_SCHEMA . ".currency cur ON cur.id = ba.currency_id
+        LEFT JOIN (SELECT r.bank_account_id, SUM(r.amount) AS balance
+                   FROM (" . cashBalanceRowsSql($conn, $company_id, $as_of) . ") r GROUP BY r.bank_account_id) b
+               ON b.bank_account_id = ba.id
+        WHERE ba.company_id = '$company_id' AND ba.deleted_at IS NULL
+        ORDER BY COALESCE(b.balance, 0) = 0, b.balance DESC, ba.bank_name, ba.id");
+    foreach ($rows as &$row) $row['balance'] = bcadd((string)$row['balance'], '0', 2);
+    return $rows;
+}
+
+// Total kas semua rekening dalam IDR.
+function cashBalanceTotal(mysqli $conn, string $company_id, string $as_of): string {
+    return array_reduce(cashBalanceAccounts($conn, $company_id, $as_of), fn($sum, $row) => bcadd($sum, $row['balance'], 2), '0.00');
 }

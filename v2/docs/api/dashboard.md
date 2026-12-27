@@ -1,6 +1,6 @@
 # Dashboard API
 
-> **Last updated:** 2026-08-07 10:15:00 WIB
+> **Last updated:** 2026-12-27 WIB
 > **Base URL:** `/api/v2/dashboard`
 > **Auth:** Requires `Authorization: Bearer <access_token>`
 
@@ -49,12 +49,12 @@ Widget key (in `data.widgets`) ← `permission_key` ← what it returns.
 
 | Widget key | permission_key | Returns |
 |---|---|---|
-| `revenue_trend` | `dashboard.revenue_trend.view` | Array of `{ month, revenue }` for the last 6 months, from `sales_invoice`/`sales_invoice_item`. |
+| `revenue_trend` | `dashboard.revenue_trend.view` | Array of `{ month, revenue }` for the last 6 months. Omset, definisi sama dengan `/sales-report`. |
 | `profit_summary` | `dashboard.profit_summary.view` | `{ this_month, last_month }`, each `{ profit, revenue, margin_percent }`, from `sales_profit_item` (`price - landed_cost`). |
-| `cash_position` | `dashboard.cash_position.view` | `{ total_cash, accounts: [{ bank_account_id, bank_name, bank_number, balance }] }`. `balance` is `SUM(finance_transaction.amount)` per bank account — assumes `amount` is signed (positive = inflow, negative = outflow); flag if that's wrong. |
-| `ar_ap_summary` | `dashboard.ar_ap_summary.view` | `{ receivables, payables }`, each bucketed `{ current, "30", "60", "90", "90+" }` by days overdue. |
+| `cash_position` | `dashboard.cash_position.view` | `{ total_cash, total_accounts, accounts: [{ bank_account_id, bank_name, bank_number, currency_code, balance }] }`. Saldo Buku Kas sampai hari ini, dalam IDR. `total_cash` dan `total_accounts` mencakup semua rekening. `accounts` paling banyak 100 rekening, yang bersaldo lebih dulu. |
+| `ar_ap_summary` | `dashboard.ar_ap_summary.view` | `{ receivables, payables }`, each bucketed `{ current, "30", "60", "90", "90+" }` by days overdue. Aturan sama dengan `/ar-ap-report`. |
 | `pending_approvals` | `dashboard.pending_approvals.view` | `{ purchase_orders, sales_orders }` counts where `approved_by IS NULL`. Only these two tables have an approval column today — `sales_invoice`/`sales_delivery`/`sales_sppb` have none. |
-| `top_partners` | `dashboard.top_partners.view` | `{ top_customers, top_suppliers }`, top 5 each by invoiced value this month. |
+| `top_partners` | `dashboard.top_partners.view` | `{ top_customers, top_suppliers }`, top 5 each this month. Pelanggan menurut omset (definisi `/sales-report`), supplier menurut belanja bersih (definisi `purchase_spend` di `/analytics/overview`). |
 | `subscription_status` | `dashboard.subscription_status.view` | `{ days_remaining }` — read straight from the JWT claim, no query. |
 | `pending_users` | `dashboard.pending_users.view` | `{ total_pending }` — `app_user` count where `account_status = 'pending'`. |
 

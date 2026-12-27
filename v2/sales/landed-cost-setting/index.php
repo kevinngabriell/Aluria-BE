@@ -8,6 +8,7 @@
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/landed_cost.php';
+require_once __DIR__ . '/../../helpers/inventory_adjustment.php'; // openPerpetualInventory
 
 $authUser    = requireAuth();
 $method      = $_SERVER['REQUEST_METHOD'];
@@ -48,6 +49,8 @@ try {
         txBegin($conn);
         try {
             assertLandedCostMethodChangeAllowed($conn, $company_id, $value, $username);
+            // Dari manual ke average/fifo: akun Persediaan diisi dulu sebesar nilai stok gudang.
+            $opening = $previous === 'manual' ? openPerpetualInventory($conn, $company_id, $username) : null;
 
             $now = date('Y-m-d H:i:s');
             dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".sales_company_setting
@@ -65,7 +68,8 @@ try {
             txRollback($conn);
             throw $e;
         }
-        jsonResponse(200, 'Landed cost method updated', ['landed_cost_method' => $value, 'effective_at' => $now]);
+        jsonResponse(200, 'Landed cost method updated', ['landed_cost_method' => $value, 'effective_at' => $now,
+            'inventory_opening_journals' => count($opening['posted'] ?? [])]);
     } else {
         methodNotAllowed(['GET', 'PUT']);
         exit;

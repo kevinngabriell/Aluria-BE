@@ -10,6 +10,7 @@ require_once __DIR__ . '/../../helpers/general_journal.php';
 require_once __DIR__ . '/../../helpers/document_state.php';
 require_once __DIR__ . '/../../helpers/finance_payment.php';
 require_once __DIR__ . '/../../helpers/finance_payment_settlement.php'; // R2-BE-96: baris jurnal pelunasan (murni)
+require_once __DIR__ . '/../../helpers/tax_accounts.php'; // akun Potongan Penjualan untuk diskon pelanggan
 require_once __DIR__ . '/../../helpers/customer_advance.php'; // R2-BE-96: uang muka pelanggan
 require_once __DIR__ . '/../../helpers/finance_invoice_match.php'; // BE-09: faktur dicocokkan per pihak
 require_once __DIR__ . '/../../helpers/finance_void.php'; // BE-33: pembatalan pembayaran
@@ -379,7 +380,8 @@ function assertFinancePaymentWithholdingAndFee($conn, string $company_id, bool $
 //  - Pihak pembayaran harus sama dengan pihak di invoice. Kalau tidak diisi, diambil dari invoice.
 //  - paid harus > 0 dan payment_date wajib, supaya pembayaran selalu bisa diposting.
 //  - paid + diskon tidak boleh melewati sisa tagihan. Dicek dalam transaksi dengan kunci baris baseline.
-//  - Diskon hanya diterima kalau akun default diskon pelunasan sudah diatur.
+//  - Diskon supplier hanya diterima kalau akun default diskon pelunasan sudah diatur. Diskon pelanggan masuk
+//    akun Potongan Penjualan, yang dibuat otomatis saat posting kalau belum ada.
 // Validasi dan susun INSERT satu pembayaran. Semua pelanggaran aturan dilempar sebagai
 // FinanceRuleException (kode = HTTP status), supaya endpoint tunggal dan batch memakai jalur yang sama.
 // Tidak menulis apa pun ke DB. Pemanggil yang memegang txBegin() wajib memanggil
@@ -457,8 +459,8 @@ function prepareFinancePaymentInsert($conn, array $input, string $username, stri
         throw new FinanceRuleException(ucfirst($party_table) . ' not found', 404);
     }
 
-    if (bccomp($discount_amount, '0', 2) > 0 && !getFinancePaymentDiscountAccount($conn, $company_id)) {
-        throw new FinanceRuleException('Diskon pelunasan memerlukan akun default "Diskon pelunasan" (tipe expense). Atur akun tersebut terlebih dahulu.', 400);
+    if ($is_supplier_payment && bccomp($discount_amount, '0', 2) > 0 && !getFinancePaymentDiscountAccount($conn, $company_id)) {
+        throw new FinanceRuleException('Diskon dari supplier memerlukan akun default "Diskon pelunasan" (tipe expense). Atur akun tersebut terlebih dahulu.', 400);
     }
     assertFinancePaymentWithholdingAndFee($conn, $company_id, $is_supplier_payment, $paid_amount, $withholding_amount, $withholding_type, $bank_fee_amount, $input['bank_account_id'] ?? null);
 
@@ -798,9 +800,9 @@ function updateFinancePayment($conn, $finance_payment_id, $input, $username, $co
                 jsonResponse(400, 'paid_amount must be greater than 0');
                 return;
             }
-            if (bccomp($new_discount, '0', 2) > 0 && !getFinancePaymentDiscountAccount($conn, $company_id)) {
+            if ($current_party_column === 'supplier_id' && bccomp($new_discount, '0', 2) > 0 && !getFinancePaymentDiscountAccount($conn, $company_id)) {
                 txRollback($conn);
-                jsonResponse(400, 'Diskon pelunasan memerlukan akun default "Diskon pelunasan" (tipe expense). Atur akun tersebut terlebih dahulu.');
+                jsonResponse(400, 'Diskon dari supplier memerlukan akun default "Diskon pelunasan" (tipe expense). Atur akun tersebut terlebih dahulu.');
                 return;
             }
             assertFinancePaymentWithholdingAndFee($conn, $company_id, $current_party_column === 'supplier_id', $new_paid, $new_withholding, $new_wh_type, $new_bank_fee, $new_bank_id);
@@ -890,10 +892,10 @@ function deleteFinancePayment($conn, $finance_payment_id, $username, $company_id
 }
 
 // Posts the cash-side settlement once a payment is fully approved. Journal is always in IDR:
-//  - customer: Dr Bank (paid) + Dr Diskon pelunasan (discount) / Cr Piutang (paid + discount)
+//  - customer: Dr Bank (paid) + Dr Potongan Penjualan (discount) / Cr Piutang (paid + discount)
 //  - supplier: Dr Hutang (paid + discount) / Cr Bank (paid) + Cr Diskon pelunasan (discount)
-// The discount account is an expense-type account (is_default_payment_discount), so a debit is +amount
-// and a credit is -amount, the same convention as the other lines.
+// Customer discounts reduce sales: they go to the contra-revenue account 'sales_discount' (revenue type, so a
+// debit is -amount). Supplier discounts stay on the expense account flagged is_default_payment_discount.
 //
 // Skips (logged via gl_posting_skipped, never guesses an account) when the payment has no
 // bank_account_id, that bank has no mapped account_code_id, or the receivable/payable default is missing.
@@ -977,9 +979,11 @@ function postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $
 
     $discount_account = null;
     if ($has_discount) {
-        $discount_account = getFinancePaymentDiscountAccount($conn, $company_id);
+        $discount_account = $is_customer
+            ? ensureAccountByRole($conn, (string)$company_id, 'sales_discount', $username)
+            : getFinancePaymentDiscountAccount($conn, $company_id);
         if (!$discount_account) {
-            throw new FinanceRuleException('Akun default "Diskon pelunasan" (tipe expense) belum diatur, sehingga diskon tidak bisa diposting.', 409);
+            throw new FinanceRuleException('Akun default "Diskon pelunasan" (tipe expense) belum diatur, sehingga diskon supplier tidak bisa diposting.', 409);
         }
     }
 
@@ -1012,6 +1016,7 @@ function postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $
         'cash_is_liability'      => $cash_is_liability,
         'party_account_id'       => $party_account['id'],
         'discount_account_id'    => $discount_account['id'] ?? null,
+        'discount_account_type'  => $discount_account['account_type'] ?? null,
         'withholding_account_id' => $withholding_account['id'] ?? null,
         'bank_fee_account_id'    => $bank_fee_account['id'] ?? null,
         'fx_account_id'          => null,

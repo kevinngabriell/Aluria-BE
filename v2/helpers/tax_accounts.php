@@ -21,6 +21,9 @@ const TAX_ACCOUNT_ROLES = [
     'grni'                    => ['name' => 'PENERIMAAN BARANG BELUM DITAGIH', 'type' => 'liability', 'codes' => ['205-095-000', '205-096-000']],
     // Selisih hasil stok: penyesuaian, input stok manual, dan pembalikannya.
     'stock_adjustment'        => ['name' => 'SELISIH PERSEDIAAN',      'type' => 'expense', 'codes' => ['503-092-000', '503-093-000']],
+    // Diskon pelunasan pelanggan: kontra pendapatan (tipe revenue, saldo debit), mengurangi penjualan bersih.
+    // match_type: akun lama bernama sama tapi bertipe lain (mis. beban) tidak dipakai.
+    'sales_discount'          => ['name' => 'POTONGAN PENJUALAN',      'type' => 'revenue', 'codes' => ['401-090-000', '401-091-000', '401-092-000'], 'match_type' => true],
 ];
 
 function taxAccountSpec(string $role): array {
@@ -36,10 +39,11 @@ function taxAccountSpec(string $role): array {
  * jadi mengganti nama akun tidak membuat akun baru.
  */
 function findAccountByRole($conn, string $company_id, string $role): ?array {
-    $spec = taxAccountSpec($role);
+    $spec     = taxAccountSpec($role);
+    $type_sql = !empty($spec['match_type']) ? "AND account_type = '{$spec['type']}'" : '';
     return dbOne($conn, "SELECT id, account_code, account_code_name, account_type
         FROM " . APP_SCHEMA . ".account_code
-        WHERE company_id = ? AND is_active = 1 AND deleted_at IS NULL
+        WHERE company_id = ? AND is_active = 1 AND deleted_at IS NULL $type_sql
           AND (account_role = ? OR (account_role IS NULL AND UPPER(TRIM(account_code_name)) = ?))
         ORDER BY (account_role IS NULL) ASC, account_code ASC LIMIT 1", [$company_id, $role, $spec['name']]);
 }

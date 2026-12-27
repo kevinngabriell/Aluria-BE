@@ -6,6 +6,7 @@ require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/fx_rate.php';
+require_once __DIR__ . '/../../helpers/ledger_balance.php'; // ledgerPageBalances
 require_once __DIR__ . '/../../helpers/cash_book.php'; // BE-DSH-02: sumber buku kas bersama (dipakai juga dashboard)
 require_once __DIR__ . '/../../helpers/cache.php'; // BE-94: saldo awal per bulan
 
@@ -105,8 +106,10 @@ function getDetailCashBook($conn, $bank_account_id, $company_id, $params) {
         LEFT JOIN (" . buildCashBookDescriptionSql($company_id) . ") d ON d.finance_transaction_id = cb.source_id
         WHERE $where
         ORDER BY cb.transaction_date ASC, cb.created_at ASC, cb.row_id ASC LIMIT $limit OFFSET $offset");
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM ($union) cb WHERE $where");
-    $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
+    // Jumlah baris dan total mutasi seluruh periode: saldo akhir tidak boleh bergantung pada halaman yang dibuka.
+    $period_row      = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) AS total, COALESCE(SUM(cb.signed_amount), 0) AS movement FROM ($union) cb WHERE $where"));
+    $total           = (int)$period_row['total'];
+    $period_movement = bcadd((string)$period_row['movement'], '0', 2);
 
     $preceding_balance = 0;
     if ($offset > 0) {
@@ -121,19 +124,23 @@ function getDetailCashBook($conn, $bank_account_id, $company_id, $params) {
     }
 
     $running_balance = bcadd($opening_balance, $preceding_balance, 2);
+    $page_movement   = '0.00';
     $transactions    = mysqli_fetch_all($result, MYSQLI_ASSOC);
     foreach ($transactions as &$row) {
         $row['signed_amount']   = bcadd($row['signed_amount'], '0', 2);
         $running_balance       = bcadd($running_balance, $row['signed_amount'], 2);
         $row['running_balance'] = $running_balance;
+        $page_movement          = bcadd($page_movement, $row['signed_amount'], 2);
     }
+    unset($row);
 
     jsonResponse(200, 'Cash book found', array_merge($bank_account, [
         'date_from'       => $date_from,
         'date_to'         => $date_to,
         'opening_balance' => $opening_balance,
+        'period_movement' => $period_movement,
         'transactions'    => $transactions,
-        'closing_balance' => $running_balance,
+    ], ledgerPageBalances($opening_balance, $period_movement, (string)$preceding_balance, $page_movement), [
         'pagination'      => [
             'total'       => $total,
             'page'        => $page,

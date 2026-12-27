@@ -117,9 +117,10 @@ function isForeignCurrencyCode(?string $currency_code): bool {
     return $currency_code !== null && $currency_code !== 'IDR';
 }
 
-// Akun default diskon pelunasan, atau null kalau belum diatur / bukan tipe expense.
+// Akun default diskon pelunasan SUPPLIER, atau null kalau belum diatur / bukan tipe expense.
+// Diskon ke pelanggan tidak memakai akun ini: lihat role 'sales_discount' di helpers/tax_accounts.php.
 function getFinancePaymentDiscountAccount($conn, string $company_id): ?array {
-    return dbOne($conn, "SELECT id, account_code, account_code_name FROM " . APP_SCHEMA . ".account_code
+    return dbOne($conn, "SELECT id, account_code, account_code_name, account_type FROM " . APP_SCHEMA . ".account_code
             WHERE company_id = ? AND " . FINANCE_PAYMENT_DISCOUNT_FLAG . " = 1 AND account_type = 'expense'
               AND is_active = 1 AND deleted_at IS NULL LIMIT 1", [$company_id]);
 }

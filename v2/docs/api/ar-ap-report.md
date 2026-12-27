@@ -1,6 +1,6 @@
 # AR/AP Report API
 
-> **Last updated:** 2026-08-01 12:24:45 WIB
+> **Last updated:** 2026-12-27 WIB
 > **Base URL:** `/api/v2/ar-ap-report`
 > **Auth:** All endpoints require `Authorization: Bearer <access_token>`
 
@@ -27,6 +27,7 @@ Outstanding receivables (AR) and payables (AP), aged into buckets, with a search
 | type      | string | No       | `all`   | `ar` \| `ap` \| `all` |
 | bucket    | string | No       | —       | Filter to one aging bucket: `current` \| `30` \| `60` \| `90` \| `90+` |
 | search    | string | No       | —       | Case-insensitive match on partner name (`customer_name`/`supplier_name`) or `invoice_number` |
+| as_of     | string (date) | No | Today  | Posisi per tanggal ini (`YYYY-MM-DD`). `as_of_date` sama artinya |
 | page      | int    | No       | 1       | Page number |
 | limit     | int    | No       | 10      | Items per page (max 100) |
 
@@ -58,7 +59,8 @@ Outstanding receivables (AR) and payables (AP), aged into buckets, with a search
     },
     "summary": {
       "receivables": { "current": 5000000, "30": 3000000, "60": 15000000, "90": 0, "90+": 2000000 },
-      "payables":    { "current": 1000000, "30": 0, "60": 0, "90": 0, "90+": 0 }
+      "payables":    { "current": 1000000, "30": 0, "60": 0, "90": 0, "90+": 0 },
+      "fx_revaluation": { "receivables": "0.00", "payables": "0.00" }
     }
   }
 }
@@ -92,7 +94,7 @@ Same data as `GET /api/v2/ar-ap-report`, but unpaginated (full AR/AP list) and s
 
 #### Query parameters
 
-Same as `GET /api/v2/ar-ap-report` — `type`, `bucket`, `search`. `page`/`limit` are ignored.
+Same as `GET /api/v2/ar-ap-report` — `type`, `bucket`, `search`, `as_of`. `page`/`limit` are ignored.
 
 ---
 
@@ -109,10 +111,13 @@ Same as `GET /api/v2/ar-ap-report` — `type`, `bucket`, `search`. `page`/`limit
 
 ## Notes
 
-- Outstanding balance per invoice is `MAX(finance_payment.due_amount) - SUM(finance_payment.paid_amount)` (posted payments only), aggregated from `finance_payment` grouped by `invoice_number`; only rows with `outstanding > 0` are included.
+- **Posisi per tanggal** (`helpers/ar_ap_as_of.php`). Saldo per invoice = tagihan dikurangi pembayaran, menurut keadaan di tanggal `as_of`. Hanya baris dengan sisa di atas nol yang tampil. Totalnya sama dengan saldo akun piutang dan hutang usaha di Buku Besar pada tanggal itu, ditambah `summary.fx_revaluation`: selisih kurs dari jurnal revaluasi yang berlaku di tanggal itu. Selisih kurs tidak dibebankan ke invoice, dan dibalik di hari setelah akhir bulan.
+  - Invoice yang di-void tetap dihitung sampai sehari sebelum tanggal jurnal void-nya. Pembayaran yang di-void juga begitu.
+  - Retur nota kredit dan koreksi PPN mengurangi tagihan mulai tanggalnya sendiri.
+  - Pembayaran sudah termasuk diskon dan potongan pajak yang melunasi tagihan.
 - **Semua nilai dalam IDR** (BE-RPT-04). AP = sisa valas × kurs invoice pembelian (`purchase_invoice.kurs`, invoice tertua untuk nomor itu), dibulatkan 2 desimal. Ini sama dengan nilai hutang yang diakui di jurnal. AR = sisa valas × kurs sales invoice (`sales_invoice.kurs`, v77), sama dengan piutang yang diakui di jurnal. Invoice IDR memakai kurs 1.
 - Filter, urutan (`days_overdue DESC, invoice_number ASC`), dan paginasi dikerjakan di SQL. Tidak ada batas data sebelum filter (BE-RPT-03), jadi `pagination.total` dan `summary` selalu dihitung dari semua invoice outstanding.
-- `days_overdue` is `DATEDIFF(CURDATE(), invoice_date + payment term days)` — AR uses `customer.customer_top_days`, AP uses `supplier.supplier_term_id → payment_term.days`. Aging buckets: `current` (≤0 days), `30` (1–30), `60` (31–60), `90` (61–90), `90+` (>90).
+- `days_overdue` is `DATEDIFF(as_of, invoice_date + payment term days)` — AR uses `customer.customer_top_days`, AP uses `supplier.supplier_term_id → payment_term.days`. Aging buckets: `current` (≤0 days), `30` (1–30), `60` (31–60), `90` (61–90), `90+` (>90).
 - `summary` bucket totals always reflect the full unfiltered AR/AP data — they are not affected by `bucket` or `search`, so the totals stay stable while a user filters/searches the list.
 - `document_id` is the id of the source document, for a link from the row: `sales_invoice.id` when `type` is `ar`, `purchase_invoice.id` when `type` is `ap`. It is `null` when no invoice with that `invoice_number` exists (for example a payment recorded without an invoice document). The FE opens `/sales/invoices/:id` or `/purchase/invoices/:id` from it.
 - `partner_id`/`partner_name` is `customer_id`/`customer_name` for AR rows and `supplier_id`/`supplier_name` for AP rows — check the `type` field to know which.

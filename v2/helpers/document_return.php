@@ -530,6 +530,9 @@ function approveReturnInTransaction($conn, string $kind, string $return_id, stri
                     WHERE sales_delivery_id = ? AND product_id = ? AND deleted_at IS NULL AND $cost_col IS NOT NULL
                     ORDER BY created_at DESC LIMIT 1", [$parent['sales_delivery_id'], $r['product_id']]);
                 $unit_cost = $c['cost'] ?? null;
+            } elseif (!empty($parent['sales_delivery_id'])) {
+                // Metode manual: barang retur kembali ke stok dengan harga beli lot yang dulu dikirim.
+                $unit_cost = deliveredLotUnitCost($conn, $company_id, (string)$parent['sales_delivery_id'], (string)$r['product_id']);
             }
             if ($inventory) {
                 if ($unit_cost === null) {

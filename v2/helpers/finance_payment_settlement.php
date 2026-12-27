@@ -8,13 +8,15 @@ require_once __DIR__ . '/sql_numeric.php';
 //
 // Nilai pelunasan dalam mata uang pembayaran (string desimal):
 //   paid       : jumlah yang ditransfer antar pihak (mengurangi tagihan)
-//   discount   : diskon pelunasan (mengurangi tagihan, akun beban)
+//   discount   : diskon pelunasan (mengurangi tagihan). Pelanggan: akun kontra pendapatan "Potongan Penjualan",
+//                jadi mengurangi penjualan. Supplier: akun default diskon pelunasan (beban).
 //   withholding: PPh yang dipotong (mengurangi tagihan, akun PPh dibayar dimuka / hutang PPh)
 //   bank_fee   : biaya admin bank (TIDAK mengurangi tagihan; mengurangi saldo bank, akun beban)
 //
 // Tanda baris mengikuti postGeneralJournalEntry(): amount positif = menambah saldo normal akun.
 //   Penjualan: Cr piutang (carrying), Dr bank (paid - biaya), Dr biaya bank, Dr diskon, Dr PPh dibayar dimuka.
 //   Pembelian: Dr hutang (carrying), Cr bank (paid + biaya), Dr biaya bank, Cr diskon, Cr hutang PPh.
+// Tanda baris diskon mengikuti discount_account_type (default 'expense'), sama seperti fx_account_type.
 // carrying = (paid + diskon + PPh) × kurs invoice. Selisih terhadap nilai IDR yang diterima dibukukan ke
 // akun selisih kurs. Jumlah debet sama dengan kredit by construction.
 //
@@ -62,6 +64,10 @@ function buildFinancePaymentSettlementLines(array $p): array {
     // Yang diterima dari / dibayarkan ke pihak, dalam IDR (tanpa biaya bank).
     $settled_idr = bcadd(bcadd($paid_idr, $disc_idr, MONEY_SCALE), $wh_idr, MONEY_SCALE);
 
+    // Sisi debit diskon untuk pelanggan, sisi kredit untuk supplier, dengan tanda sesuai saldo normal akunnya.
+    $disc_debit_normal = in_array($p['discount_account_type'] ?? 'expense', ['asset', 'expense'], true);
+    $disc_amount       = $disc_debit_normal === $is_customer ? $disc_idr : bcmul($disc_idr, '-1', MONEY_SCALE);
+
     // Nilai piutang/hutang yang dilepas = (paid + diskon + PPh) × kurs invoice, sama dengan saat diakui.
     $face         = bcadd(bcadd($paid, $discount, 2), $withholding, 2);
     $carrying_idr = roundMoneyHalfUp(bcmul($face, (string)$p['invoice_kurs'], 6), MONEY_SCALE);
@@ -78,7 +84,7 @@ function buildFinancePaymentSettlementLines(array $p): array {
         $cash_amount = $cash_is_liability ? bcmul($paid_idr, '-1', MONEY_SCALE) : bcsub($paid_idr, $fee_idr, MONEY_SCALE);
         $lines[] = ['account_code_id' => $p['bank_account_code_id'], 'amount' => $cash_amount];
         if ($has_bank_fee)    $lines[] = ['account_code_id' => $p['bank_fee_account_id'],   'amount' => $fee_idr];
-        if ($has_discount)    $lines[] = ['account_code_id' => $p['discount_account_id'],   'amount' => $disc_idr];
+        if ($has_discount)    $lines[] = ['account_code_id' => $p['discount_account_id'],   'amount' => $disc_amount];
         if ($has_withholding) $lines[] = ['account_code_id' => $p['withholding_account_id'], 'amount' => $wh_idr];
         // Selisih kurs dalam arah debit: positif = rugi (piutang dilepas lebih besar dari yang diterima).
         $fx_debit = bcsub($carrying_idr, $settled_idr, MONEY_SCALE);
@@ -87,7 +93,7 @@ function buildFinancePaymentSettlementLines(array $p): array {
         $lines[] = ['account_code_id' => $p['party_account_id'], 'amount' => bcmul($carrying_idr, '-1', MONEY_SCALE)];
         $lines[] = ['account_code_id' => $p['bank_account_code_id'], 'amount' => bcmul(bcadd($paid_idr, $fee_idr, MONEY_SCALE), '-1', MONEY_SCALE)];
         if ($has_bank_fee)    $lines[] = ['account_code_id' => $p['bank_fee_account_id'],   'amount' => $fee_idr];
-        if ($has_discount)    $lines[] = ['account_code_id' => $p['discount_account_id'],   'amount' => bcmul($disc_idr, '-1', MONEY_SCALE)];
+        if ($has_discount)    $lines[] = ['account_code_id' => $p['discount_account_id'],   'amount' => $disc_amount];
         // Hutang PPh bertambah (kredit).
         if ($has_withholding) $lines[] = ['account_code_id' => $p['withholding_account_id'], 'amount' => $wh_idr];
         // Selisih kurs dalam arah debit: positif = rugi, negatif = laba.

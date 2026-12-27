@@ -22,6 +22,7 @@ Jalankan: `php v2/scripts/apply_v74_sales_company_setting.php` (idempotent).
 
 ## Nilai `sales_invoice_tax_method`
 
+- Berlaku untuk tarif selain 11/12. Sejak 2026-12-27 faktur dari SO 11/12 selalu memakai `ppn_master`.
 - `item_tax` (default, tanpa baris = default): total = qty × harga × (1 + tax%). Sama persis dengan
   perilaku sebelumnya. Jurnal yang sudah diposting tidak berubah.
 - `ppn_master`: pajak dihitung lewat `calculatePpnAmount()` dengan dasar qty × harga. Metode 11/12

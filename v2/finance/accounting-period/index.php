@@ -37,6 +37,9 @@ function setAccountingPeriodStatus($conn, array $input, string $username, string
 
     $now       = date('Y-m-d H:i:s');
     $is_closed = $status === 'closed';
+    if ($is_closed && !isAccountingPeriodClosed($conn, $company_id, "$period-01")) {
+        assertPeriodCanBeClosed($conn, $company_id, $period);
+    }
 
     dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".accounting_period
             (id, company_id, period, status, closed_by, closed_at, created_by, created_at)

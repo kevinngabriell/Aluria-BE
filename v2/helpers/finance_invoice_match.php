@@ -45,6 +45,7 @@ function financeSalesInvoiceJoinSql($conn, string $company_id): string {
             SELECT sx.company_id, sx.customer_id, sx.invoice_display_number,
                    MIN(sx.id) AS id, MIN(sx.invoice_date) AS invoice_date, MAX(sx.due_date) AS due_date,
                    MAX(sx.currency_id) AS currency_id,
+                   MAX(sx.voided_at) AS voided_at,
                    CAST(SUBSTRING_INDEX(GROUP_CONCAT(COALESCE(NULLIF(sx.kurs, 0), 1) ORDER BY sx.created_at ASC SEPARATOR ','), ',', 1) AS DECIMAL(18, 6)) AS kurs
             FROM $app.sales_invoice sx
             WHERE sx.company_id = '$company_id' AND sx.deleted_at IS NULL AND sx.customer_id IS NOT NULL
@@ -65,11 +66,21 @@ function financePurchaseInvoiceJoinSql($conn, string $company_id): string {
             SELECT px.company_id, px.supplier_id, px.invoice_display_number,
                    MIN(px.id) AS id, MIN(px.invoice_date) AS invoice_date, MAX(px.due_date) AS due_date,
                    MIN(px.purchase_order_id) AS purchase_order_id,
+                   MAX(px.voided_at) AS voided_at,
                    CAST(SUBSTRING_INDEX(GROUP_CONCAT(COALESCE(NULLIF(px.kurs, 0), 1) ORDER BY px.created_at ASC SEPARATOR ','), ',', 1) AS DECIMAL(18, 6)) AS kurs
             FROM $app.purchase_invoice px
             WHERE px.company_id = '$company_id' AND px.deleted_at IS NULL AND px.supplier_id IS NOT NULL
             GROUP BY px.company_id, px.supplier_id, px.invoice_display_number
         ) pi ON pi.company_id = fp.company_id AND pi.supplier_id = fp.supplier_id AND pi.invoice_display_number = fp.invoice_number";
+}
+
+// Jurnal pembalik void milik satu dokumen (alias $alias). Tanggal jurnal inilah tanggal pembatalan di buku besar.
+// $module tanpa suffix, mis. 'sales_invoice'. uq_gj_source_active menjamin paling banyak satu jurnal aktif per
+// dokumen, jadi join ini tidak menggandakan baris. $doc = alias tabel yang punya kolom company_id dan id.
+function voidJournalJoinSql(string $alias, string $module, string $doc, string $join_type = 'LEFT JOIN'): string {
+    return "$join_type " . APP_SCHEMA . ".general_journal $alias ON $alias.company_id = $doc.company_id
+            AND $alias.source_module = '{$module}_void' AND $alias.source_document_id = $doc.id
+            AND $alias.transaction_status = 'posted' AND $alias.deleted_at IS NULL";
 }
 
 // Sisa piutang dalam IDR untuk baris yang GROUP BY fp.customer_id, fp.invoice_number (alias si dari join di atas).

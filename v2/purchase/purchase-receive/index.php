@@ -72,8 +72,8 @@ function purchaseReceiveCurrencyCodeForDoc($conn, string $company_id, string $pu
     return $row && $row['currency_code'] !== null && $row['currency_code'] !== '' ? strtoupper((string)$row['currency_code']) : null;
 }
 
-// R2-BE-78: kurs untuk mengubah harga PO valas menjadi IDR (harga lot dan nilai persediaan). Tanpa kurs yang
-// valid dipakai 1, sehingga perilaku penerimaan IDR dan penerimaan valas tanpa kurs (metode manual) tidak berubah.
+// R2-BE-78: kurs untuk mengubah harga PO valas menjadi IDR (harga lot dan nilai persediaan). IDR memakai 1;
+// penerimaan valas tanpa kurs ditolak saat approve.
 function purchaseReceiveRate(array $receive): string {
     $kurs = $receive['kurs'] ?? null;
     return ($kurs !== null && bccomp((string)$kurs, '0', 6) > 0) ? bcadd((string)$kurs, '0', 6) : '1.000000';
@@ -242,7 +242,7 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
         return;
     }
 
-    // R2-BE-78: kurs penerimaan. IDR dipaksa 1; valas boleh kosong di sini dan wajib saat approve pada metode average/fifo.
+    // R2-BE-78: kurs penerimaan. IDR dipaksa 1; valas boleh kosong di sini dan wajib saat approve.
     $kurs_sql = fxKursSqlForCurrency(purchaseOrderCurrencyCodeForReceive($conn, $company_id, (string)$input['purchase_order_id']), $input['kurs'] ?? null);
 
     $purchase_receive_id = generateUUID();
@@ -486,10 +486,11 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
             if (empty($ctx['doc']['location_id'])) {
                 throw new BusinessRuleException('Penerimaan belum punya lokasi gudang. Isi lokasi sebelum disetujui', 409);
             }
-            // R2-BE-78: pada metode average/fifo, harga lot dan nilai persediaan harus IDR, jadi PO valas butuh kurs.
-            if (!fxIsIdrCurrency($ctx['doc']['currency_code'] ?? null) && isInventoryCostingEnabled($conn, $company_id)
+            // Harga lot dan nilai persediaan harus IDR di semua metode HPP, jadi PO valas butuh kurs. Tanpa kurs,
+            // harga lot tersimpan dalam valas dan nilai persediaan jadi salah.
+            if (!fxIsIdrCurrency($ctx['doc']['currency_code'] ?? null)
                     && (($ctx['doc']['kurs'] ?? null) === null || bccomp((string)$ctx['doc']['kurs'], '0', 6) <= 0)) {
-                throw new BusinessRuleException("Kurs penerimaan wajib diisi untuk PO {$ctx['doc']['currency_code']} pada metode persediaan average/fifo", 409);
+                throw new BusinessRuleException("Kurs penerimaan wajib diisi untuk PO {$ctx['doc']['currency_code']} sebelum disetujui", 409);
             }
             return null;
         },
