@@ -1,7 +1,7 @@
 {
     "require": {
         "php": "^8.3",
-        "phpoffice/phpspreadsheet": "^3.4",
+        "phpoffice/phpspreadsheet": "^5.13",
         "firebase/php-jwt": "^7.0",
         "workerman/workerman": "^5.1",
         "phpoffice/phpword": "^1.4",
