@@ -80,7 +80,8 @@ function previewDocumentNumber($conn, string $company_id, string $document_type,
 
 // Mengalokasikan nomor berikutnya dan menaikkan counter. WAJIB dipanggil di dalam transaksi caller:
 // baris counter dikunci sampai commit, dan rollback ikut mengembalikan counter.
-// Melewati nomor yang sudah dipakai dokumen aktif (mis. nomor manual lama), sehingga tidak bentrok.
+// Melewati nomor yang sudah dipakai dokumen mana pun, termasuk yang dihapus (unique key tetap menghitungnya),
+// mis. nomor manual, sehingga tidak bentrok.
 function allocateDocumentNumber($conn, string $company_id, string $document_type, string $type_id, string $template, int $digits, string $username): string {
     $map = DOCUMENT_NUMBER_COLUMNS[$document_type];
 
@@ -100,7 +101,7 @@ function allocateDocumentNumber($conn, string $company_id, string $document_type
         $number   = documentNumberFormat($template, (int)$sequence, $digits);
 
         $taken = dbOne($conn, "SELECT 1 FROM " . APP_SCHEMA . ".{$map['table']}
-            WHERE company_id = ? AND {$map['column']} = ? AND deleted_at IS NULL LIMIT 1",
+            WHERE company_id = ? AND {$map['column']} = ? LIMIT 1",
             [$company_id, $number]);
         if (!$taken) {
             return $number;
@@ -114,9 +115,11 @@ function allocateDocumentNumber($conn, string $company_id, string $document_type
 // sudah dipakai sejak awal, hanya {seq} yang sekarang dialokasikan dari counter.
 const DOCUMENT_NUMBER_SALES_DIGITS = 3;
 
-function salesDocumentNumberTemplate(string $company_code, string $suffix): string {
-    $roman_month  = romanMonthLabel((int)date('n'));
-    return "{seq}/$company_code-$suffix/$roman_month/" . date('Y');
+// Bulan dan tahun mengikuti tanggal dokumen (YYYY-MM-DD); null (pratinjau tanpa tanggal) = hari ini.
+function salesDocumentNumberTemplate(string $company_code, string $suffix, ?string $document_date = null): string {
+    $time         = $document_date !== null ? strtotime($document_date) : time();
+    $roman_month  = romanMonthLabel((int)date('n', $time));
+    return "{seq}/$company_code-$suffix/$roman_month/" . date('Y', $time);
 }
 
 // Kode 1062 (duplicate key) pada INSERT/UPDATE dokumen. Dipakai untuk menjawab 409, bukan 500.

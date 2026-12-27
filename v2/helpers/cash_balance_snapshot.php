@@ -39,24 +39,35 @@ function cashBalanceSyncRow(mysqli $conn, string $company_id, string $row_id): v
     $ledger_table = APP_SCHEMA . '.cash_book_row_ledger';
     $monthly_table = APP_SCHEMA . '.cash_book_balance_monthly';
 
+    // $row_id = id voucher, pelunasan, atau jurnal. Baris ledger-nya: id itu sendiri, ditambah suffix kaki masuk
+    // transfer dan pembalik void, atau (untuk jurnal) id setiap baris jurnalnya.
     // Kurangi kontribusi yang tercatat sebelumnya (bank dan bulan lama bisa berbeda dari sekarang).
-    $old = dbOne($conn, "SELECT bank_account_id, period_month, amount FROM $ledger_table WHERE row_id = ? FOR UPDATE", [$row_id]);
-    if ($old !== null) {
-        dbExec($conn, "UPDATE $monthly_table SET amount = amount - ? WHERE company_id = ? AND bank_account_id = ? AND period_month = ?",
-            [$old['amount'], $company_id, $old['bank_account_id'], $old['period_month']]);
-        dbExec($conn, "DELETE FROM $ledger_table WHERE row_id = ?", [$row_id]);
+    $ledger_ids = [];
+    foreach (['', CASH_BOOK_TRANSFER_IN_SUFFIX] as $leg) {
+        array_push($ledger_ids, $row_id . $leg, $row_id . $leg . CASH_BOOK_VOID_SUFFIX);
+    }
+    foreach (dbAll($conn, "SELECT id FROM " . APP_SCHEMA . ".general_journal_detail WHERE general_journal_id = ?", [$row_id]) as $d) {
+        $ledger_ids[] = $d['id'];
+    }
+    foreach ($ledger_ids as $ledger_id) {
+        $old = dbOne($conn, "SELECT bank_account_id, period_month, amount FROM $ledger_table WHERE row_id = ? FOR UPDATE", [$ledger_id]);
+        if ($old !== null) {
+            dbExec($conn, "UPDATE $monthly_table SET amount = amount - ? WHERE company_id = ? AND bank_account_id = ? AND period_month = ?",
+                [$old['amount'], $company_id, $old['bank_account_id'], $old['period_month']]);
+            dbExec($conn, "DELETE FROM $ledger_table WHERE row_id = ?", [$ledger_id]);
+        }
     }
 
     // Tulis kontribusi sekarang. Baris yang dihapus, berstatus selain posted, atau tanpa rekening tidak
     // muncul di union, sehingga hanya pengurangan di atas yang berlaku.
-    $current = dbOne($conn,
-        "SELECT IF(u.source_id IS NULL, 'fp', 'ft') AS source_kind, u.bank_account_id,
+    $rows = dbAll($conn,
+        "SELECT u.row_id, IF(u.source_id IS NULL, 'fp', 'ft') AS source_kind, u.bank_account_id,
                 DATE_FORMAT(u.transaction_date, '%Y-%m-01') AS period_month, u.signed_amount AS amount
          FROM (" . buildCashBookUnion($company_id, null, null, $row_id) . ") u
          WHERE u.bank_account_id IS NOT NULL");
-    if ($current !== null) {
+    foreach ($rows as $current) {
         dbExec($conn, "INSERT INTO $ledger_table (row_id, company_id, source_kind, bank_account_id, period_month, amount) VALUES (?, ?, ?, ?, ?, ?)",
-            [$row_id, $company_id, $current['source_kind'], $current['bank_account_id'], $current['period_month'], $current['amount']]);
+            [$current['row_id'], $company_id, $current['source_kind'], $current['bank_account_id'], $current['period_month'], $current['amount']]);
         dbExec($conn, "INSERT INTO $monthly_table (company_id, bank_account_id, period_month, amount) VALUES (?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE amount = amount + VALUES(amount)",
             [$company_id, $current['bank_account_id'], $current['period_month'], $current['amount']]);

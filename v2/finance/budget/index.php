@@ -18,7 +18,7 @@ require_once __DIR__ . '/../../helpers/excel_export.php'; // R2-BE-97: export xl
 //                                                 -> anggaran vs realisasi per akun untuk rentang bulan (reports.general_ledger.view)
 //
 // Realisasi memakai postedLedgerSubquery (jurnal posted). Saldo normal ditampilkan positif:
-// revenue = kredit - debit, expense = debit - kredit.
+// revenue = kredit - debit, expense = debit - kredit. Tanda ini sudah tersimpan di amount, jadi tidak dibalik.
 
 const BUDGET_ACCOUNT_TYPES = ['revenue', 'expense'];
 
@@ -166,8 +166,8 @@ function budgetVsActual($conn, string $company_id, $params): array {
     $rows = [];
     $tot  = ['budget' => '0.00', 'actual' => '0.00'];
     foreach ($actual_rows as $r) {
-        $net    = bcadd((string)$r['net'], '0', 2);
-        $actual = $r['account_type'] === 'revenue' ? bcmul($net, '-1', 2) : $net;
+        // amount di ledger sudah positif = menambah saldo normal akun, termasuk revenue.
+        $actual = bcadd((string)$r['net'], '0', 2);
         $b      = $budget[$r['account_code_id']] ?? '0.00';
         if (bccomp($b, '0', 2) === 0 && bccomp($actual, '0', 2) === 0) {
             continue;

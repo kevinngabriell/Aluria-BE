@@ -26,7 +26,7 @@
 
 ### GET `/api/v2/sales-invoice/generate-number`
 
-Generate the next `invoice_display_number` for the authenticated company. This is a read-only preview — it does not reserve or persist the number; it is not guaranteed to remain the next number if another sales invoice is created in the meantime. Call it right before submitting the `POST` request.
+Generate the next `invoice_display_number` for the authenticated company. This is a read-only preview — it does not reserve or persist the number; it is not guaranteed to remain the next number if another sales invoice is created in the meantime. Optional query `invoice_date` (YYYY-MM-DD) sets the month/year in the preview. To get an allocated number, omit `invoice_display_number` from the `POST` body.
 
 Format: `{seq}/{company_code}-INV/{roman_month}/{year}` — e.g. `001/VIK-INV/VII/2026`. `seq` is a zero-padded 3-digit counter that resets to `001` at the start of each calendar month and is scoped per company; `company_code` is the authenticated company's code (`app_company.company_code`, uppercased); the month is a Roman numeral (`I`–`XII`).
 
@@ -134,7 +134,7 @@ Create a new sales invoice together with its items. Server-side sets `status_id`
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| invoice_display_number | string | Yes | Unique display number for the invoice |
+| invoice_display_number | string | No | Manual number (max 50 chars, unique per company). Omit to let the server allocate one using the month/year of `invoice_date` |
 | customer_id | string | Yes | Customer ID |
 | sales_order_id | string | Yes | Must reference an existing, non-deleted sales order in the same company |
 | invoice_date | string (date) | Yes | — |

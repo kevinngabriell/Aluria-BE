@@ -31,7 +31,8 @@ function generateSalesInvoiceNumber($conn, $company_id) {
     }
 
     // BE-TRX-10: hanya preview. Nomor final dialokasikan server saat create (lihat createSalesInvoice).
-    $template               = salesDocumentNumberTemplate($company_code, 'INV');
+    $invoice_date           = isset($_GET['invoice_date']) ? sqlDate($_GET['invoice_date'], 'invoice_date') : null;
+    $template               = salesDocumentNumberTemplate($company_code, 'INV', $invoice_date);
     $invoice_display_number = previewDocumentNumber($conn, $company_id, 'sales_invoice', DOCUMENT_NUMBER_NO_TYPE, $template, DOCUMENT_NUMBER_SALES_DIGITS);
 
     jsonResponse(200, 'Sales invoice number generated successfully', ['invoice_display_number' => $invoice_display_number]);
@@ -159,15 +160,15 @@ function salesInvoiceOrderLines($conn, string $sales_order_id): array {
 }
 
 // D4: tarif PPN SO (dari ppn_type header SO). Item faktur wajib memakai tarif yang sama.
-function salesInvoiceOrderTaxPercentage($conn, string $company_id, string $sales_order_id): string {
-    $row = dbOne($conn, "SELECT pt.ppn_percentage FROM " . APP_SCHEMA . ".sales_order so
+function salesInvoiceOrderPpn($conn, string $company_id, string $sales_order_id): array {
+    $row = dbOne($conn, "SELECT pt.ppn_percentage, pt.ppn_name FROM " . APP_SCHEMA . ".sales_order so
         LEFT JOIN " . APP_SCHEMA . ".ppn_type pt ON pt.id = so.ppn_type_id
         WHERE so.id = ? AND so.company_id = ? AND so.deleted_at IS NULL LIMIT 1", [$sales_order_id, $company_id]);
-    return bcadd((string)($row['ppn_percentage'] ?? '0'), '0', 4);
+    return ['percentage' => bcadd((string)($row['ppn_percentage'] ?? '0'), '0', 4), 'name' => $row['ppn_name'] ?? null];
 }
 
 function createSalesInvoice($conn, $input, $username, $company_id) {
-    // BE-TRX-10: nomor invoice tidak lagi dikirim client; server mengalokasikannya saat create.
+    // BE-TRX-10: tanpa invoice_display_number dari client, server mengalokasikannya saat create.
     $required = ['customer_id', 'sales_order_id', 'invoice_date', 'ship_to_address', 'bill_to_address', 'items'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
@@ -245,7 +246,12 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
     // BE-61: metode pajak disimpan di faktur saat dibuat (lihat getSalesInvoiceDocTaxMethod).
     $tax_method           = getSalesInvoiceTaxMethod($conn, $company_id);
     $order_lines          = salesInvoiceOrderLines($conn, (string)$input['sales_order_id']);
-    $order_tax_percentage = salesInvoiceOrderTaxPercentage($conn, $company_id, (string)$input['sales_order_id']);
+    $order_ppn            = salesInvoiceOrderPpn($conn, $company_id, (string)$input['sales_order_id']);
+    $order_tax_percentage = $order_ppn['percentage'];
+    // SO metode 11/12 (PMK 131/2024): 'item_tax' akan menagih 12% penuh, jadi faktur ini memakai 'ppn_master' (efektif 11%).
+    if (ppnBaseFactor((float)$order_tax_percentage, $order_ppn['name']) !== '1') {
+        $tax_method = 'ppn_master';
+    }
 
     $sales_invoice_id = generateUUID();
     $now              = date('Y-m-d H:i:s');
@@ -256,10 +262,25 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
         return;
     }
 
+    // Nomor faktur manual (opsional), sama dengan SO: format dibatasi, dicek unik, lalu dipakai apa adanya.
+    $manual_invoice_number = trim((string)($input['invoice_display_number'] ?? ''));
+    if ($manual_invoice_number !== '') {
+        if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9\/\-._ ]{0,49}$/', $manual_invoice_number)) {
+            jsonResponse(400, 'invoice_display_number tidak valid: maks 50 karakter (huruf, angka, /, -, ., _, spasi)');
+            return;
+        }
+        // Sama dengan unique key uq_invoice_display_number, jadi baris yang sudah dihapus juga dihitung.
+        if (dbOne($conn, "SELECT 1 FROM " . APP_SCHEMA . ".sales_invoice WHERE company_id = ? AND invoice_display_number = ? LIMIT 1", [$company_id, $manual_invoice_number])) {
+            jsonResponse(409, "Nomor faktur $manual_invoice_number sudah dipakai");
+            return;
+        }
+    }
+
     $conn->begin_transaction();
     try {
-        $invoice_display_number = allocateDocumentNumber($conn, $company_id, 'sales_invoice', DOCUMENT_NUMBER_NO_TYPE,
-            salesDocumentNumberTemplate($company_code, 'INV'), DOCUMENT_NUMBER_SALES_DIGITS, $username);
+        $invoice_display_number = $manual_invoice_number !== '' ? $manual_invoice_number
+            : allocateDocumentNumber($conn, $company_id, 'sales_invoice', DOCUMENT_NUMBER_NO_TYPE,
+                salesDocumentNumberTemplate($company_code, 'INV', $invoice_date), DOCUMENT_NUMBER_SALES_DIGITS, $username);
 
         $sql = "INSERT INTO " . APP_SCHEMA . ".sales_invoice
                 (id, company_id, invoice_display_number, customer_id, sales_order_id, sales_delivery_id, invoice_date, tax_invoice_number,

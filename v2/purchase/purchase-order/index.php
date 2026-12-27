@@ -24,7 +24,7 @@ const PURCHASE_ORDER_SHIPPING_MARKS_KEY = 'purchase_order.shipping_marks_default
 // Template nomor PO dari format purchase_type (BE-TRX-10). Token perusahaan dan periode sudah diisi,
 // {seq} dibiarkan supaya dipakai sebagai scope counter (document_sequence). Null kalau gagal;
 // response error sudah dikirim.
-function purchaseOrderNumberTemplate($conn, $company_id, string $type_id): ?array {
+function purchaseOrderNumberTemplate($conn, $company_id, string $type_id, ?string $po_date = null): ?array {
     $type_id_escaped = mysqli_real_escape_string($conn, $type_id);
     $result = mysqli_query($conn, "SELECT type_name, number_format, sequence_digits FROM " . APP_SCHEMA . ".purchase_type WHERE id = '$type_id_escaped' AND deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
@@ -45,13 +45,15 @@ function purchaseOrderNumberTemplate($conn, $company_id, string $type_id): ?arra
         return null;
     }
 
-    $roman_month  = romanMonthLabel((int)date('n'));
+    // Periode nomor mengikuti po_date; null (pratinjau) = hari ini.
+    $time         = $po_date !== null ? strtotime($po_date) : time();
+    $roman_month  = romanMonthLabel((int)date('n', $time));
 
     $tokens = [
         '{company_code}' => $company_code,
         '{month}'        => $roman_month,
-        '{yyyy}'         => date('Y'),
-        '{yy}'           => date('y'),
+        '{yyyy}'         => date('Y', $time),
+        '{yy}'           => date('y', $time),
     ];
 
     return [
@@ -221,7 +223,7 @@ function createPurchaseOrder($conn, $input, $username, $company_id) {
         }
         $number_format = ['template' => null, 'digits' => null];
     } else {
-        $number_format = purchaseOrderNumberTemplate($conn, $company_id, $type_id);
+        $number_format = purchaseOrderNumberTemplate($conn, $company_id, $type_id, $po_date);
         if ($number_format === null) {
             return;
         }

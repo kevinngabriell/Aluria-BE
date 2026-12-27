@@ -630,12 +630,14 @@ function approveFinanceTransaction($conn, $finance_transaction_id, $input, $user
         // Total detail harus sama dengan amount sebelum dokumen ditandatangani/diposting.
         // Create memvalidasi ini, tapi edit detail dan amount dilakukan bertahap di draft,
         // jadi dicek ulang di sini (BE-TRX-04). Rollback membatalkan tanda tangan yang baru.
-        $sum_row = mysqli_fetch_assoc(mysqli_query($conn, "SELECT ft.amount,
+        $sum_row = mysqli_fetch_assoc(mysqli_query($conn, "SELECT ft.amount, ft.transfer_to_bank_account_id,
                 COALESCE((SELECT SUM(ftd.amount) FROM " . APP_SCHEMA . ".finance_transaction_detail ftd
                           WHERE ftd.finance_transaction_id = ft.id AND ftd.deleted_at IS NULL), 0) AS detail_total
                 FROM " . APP_SCHEMA . ".finance_transaction ft
                 WHERE ft.id = '$finance_transaction_id' LIMIT 1"));
-        if (!$sum_row || bccomp((string)$sum_row['detail_total'], (string)$sum_row['amount'], 2) !== 0) {
+        // BE-96: voucher transfer tidak punya detail; kakinya rekening asal dan tujuan.
+        if (!$sum_row || (empty($sum_row['transfer_to_bank_account_id'])
+                && bccomp((string)$sum_row['detail_total'], (string)$sum_row['amount'], 2) !== 0)) {
             txRollback($conn);
             jsonResponse(400, 'Sum of details.amount must equal amount before approval');
             return;

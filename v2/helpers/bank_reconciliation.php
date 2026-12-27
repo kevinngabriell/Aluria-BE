@@ -2,10 +2,13 @@
 
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/sql_numeric.php';
+require_once __DIR__ . '/cash_book.php'; // cashBookJournalSql
 
 // ── Rekonsiliasi rekening koran sederhana (BE-96) ───────────────────────────────
 // Mencocokkan baris rekening koran (yang diunggah user) dengan mutasi pembukuan yang sudah posted:
-// voucher kas/bank (finance_transaction, termasuk kaki transfer) dan pelunasan (finance_payment).
+// voucher kas/bank (finance_transaction, termasuk kaki transfer), pelunasan (finance_payment), pengembalian kas
+// retur, dan jurnal manual di akun rekening. Dokumen voided, pembalikan otomatis, dan revaluasi kurs tidak ikut
+// karena tidak ada mutasi di bank.
 // Pencocokan sederhana: tanggal sama persis dan jumlah bertanda sama persis. Setiap mutasi buku hanya
 // bisa dicocokkan satu kali. Tidak ada tulisan ke database: hasilnya untuk ditinjau user.
 // Versi ini belum menangani selisih tanggal (mis. transfer bank H+1) atau pecahan (satu baris rekening
@@ -100,11 +103,34 @@ function fetchBankBookRows($conn, string $company_id, string $bank_account_id, s
             $bank_account_id, $company_id, $date_from, $date_to,
         ]);
 
+    $rows = array_merge($rows, fetchBankJournalRows($conn, $company_id, $bank_account_id, $date_from, $date_to));
+    usort($rows, fn($a, $b) => strcmp((string)$a['date'], (string)$b['date']));
+
     foreach ($rows as &$row) {
         $row['amount'] = bcadd((string)$row['amount'], '0', 2);
     }
     unset($row);
     return $rows;
+}
+
+// Mutasi buku yang hanya ada sebagai jurnal (source = source_module, id = id jurnal), dalam mata uang rekening:
+// rekening IDR memakai nilai jurnal; rekening valas memakai nilai retur, atau jumlah valas jurnal manual.
+// $journal_id membatasi ke satu jurnal.
+function fetchBankJournalRows($conn, string $company_id, string $bank_account_id, ?string $date_from, ?string $date_to, ?string $journal_id = null): array {
+    $app = APP_SCHEMA;
+    return dbAll($conn, "SELECT g.source_module AS source, g.id, g.transaction_date AS date,
+            SUM(CASE WHEN COALESCE(UPPER(cur.currency_name), 'IDR') = 'IDR' THEN j.signed_amount
+                     ELSE COALESCE(gjd.foreign_amount, SIGN(j.signed_amount) * COALESCE(sr.total_amount, pr.total_amount), j.signed_amount) END) AS amount,
+            g.journal_number AS reference
+        FROM (" . cashBookJournalSql($company_id, $date_from, $date_to, $journal_id) . ") j
+        JOIN $app.general_journal g ON g.id = j.source_id
+        JOIN $app.general_journal_detail gjd ON gjd.id = j.row_id
+        JOIN $app.bank_account ba ON ba.id = j.bank_account_id
+        LEFT JOIN $app.currency cur ON cur.id = ba.currency_id
+        LEFT JOIN $app.sales_return sr ON g.source_module = 'sales_return' AND sr.id = g.source_document_id
+        LEFT JOIN $app.purchase_return pr ON g.source_module = 'purchase_return' AND pr.id = g.source_document_id
+        WHERE j.bank_account_id = ? AND g.source_module IN ('sales_return', 'purchase_return', 'manual_journal')
+        GROUP BY g.source_module, g.id, g.transaction_date, g.journal_number", [$bank_account_id]);
 }
 
 // ── Aturan pencocokan rekening koran (R2-BE-96) ───────────────────────────────

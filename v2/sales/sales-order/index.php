@@ -161,7 +161,7 @@ function createSalesOrder($conn, $input, $username, $company_id) {
     try {
         $so_display_number = $manual_so_number !== '' ? $manual_so_number
             : allocateDocumentNumber($conn, $company_id, 'sales_order', DOCUMENT_NUMBER_NO_TYPE,
-                salesDocumentNumberTemplate($company_code, 'SO'), DOCUMENT_NUMBER_SALES_DIGITS, $username);
+                salesDocumentNumberTemplate($company_code, 'SO', $so_date), DOCUMENT_NUMBER_SALES_DIGITS, $username);
 
         $sql = "INSERT INTO " . APP_SCHEMA . ".sales_order
                 (id, company_id, so_display_number, so_date, ppn_type_id, customer_id, send_to_address, send_date, status_id,

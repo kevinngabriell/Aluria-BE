@@ -226,7 +226,7 @@ function createManualJournalRequest($conn, $input, string $username, string $com
     $id  = generateUUID();
     $now = date('Y-m-d H:i:s');
     dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".general_journal_request
-            (id, company_id, transaction_date, memo, lines, status, created_by, created_at)
+            (id, company_id, transaction_date, memo, `lines`, status, created_by, created_at)
             VALUES (?, ?, ?, ?, ?, 'submitted', ?, ?)",
             [$id, $company_id, $date, $memo, json_encode($lines, JSON_UNESCAPED_UNICODE), $username, $now]);
 

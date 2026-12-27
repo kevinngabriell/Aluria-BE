@@ -134,6 +134,14 @@ function postGeneralJournalEntry($conn, $company_id, $transaction_date, $memo, $
                         [$detail_id, $general_journal_id, (string)$line['account_code_id'], $amount, $line_memo, $username, $now]);
             }
         }
+
+        // R2-BE-94: jurnal yang menambah atau membalik baris buku kas disinkronkan ke snapshot saldo di sini.
+        // Voucher dan pelunasan disinkronkan di titik tulis dokumennya; void-nya baru lengkap setelah jurnal ini.
+        $is_void = in_array($source_module, ['finance_transaction_void', 'finance_payment_void'], true);
+        if ($is_void || in_array($source_module, ['sales_return', 'purchase_return', 'manual_journal', 'fx_revaluation', 'auto_reversal'], true)) {
+            require_once __DIR__ . '/cash_balance_snapshot.php';
+            cashBalanceSyncRow($conn, (string)$company_id, (string)($is_void ? $source_document_id : $general_journal_id));
+        }
     } catch (Throwable $e) {
         txRollback($conn);
         throw $e;

@@ -28,6 +28,15 @@ function scheduleAutoReversal($conn, string $company_id, string $journal_id, str
     if ($reverse_on <= (string)$j['transaction_date']) {
         throw new InvalidArgumentException('Tanggal pembalikan harus setelah tanggal jurnal');
     }
+    // Pembalikan otomatis hanya untuk akrual. Membalik baris kas/bank akan mengubah saldo tanpa uang berpindah.
+    $cash = dbOne($conn, "SELECT ac.account_code, ac.account_code_name
+        FROM " . APP_SCHEMA . ".general_journal_detail gjd
+        JOIN " . APP_SCHEMA . ".bank_account ba ON ba.account_code_id = gjd.account_code_id AND ba.company_id = ? AND ba.deleted_at IS NULL
+        JOIN " . APP_SCHEMA . ".account_code ac ON ac.id = gjd.account_code_id
+        WHERE gjd.general_journal_id = ? AND gjd.deleted_at IS NULL LIMIT 1", [$company_id, $journal_id]);
+    if ($cash) {
+        throw new InvalidArgumentException("Jurnal ini memakai akun kas/bank ({$cash['account_code']} {$cash['account_code_name']}), jadi tidak bisa dibalik otomatis. Pembalikan otomatis hanya untuk jurnal akrual. Koreksi kas/bank lewat voucher atau pembatalan dokumennya");
+    }
     dbExec($conn, "UPDATE " . APP_SCHEMA . ".general_journal SET auto_reverse_on = ?, updated_by = ? WHERE id = ?",
         [$reverse_on, $username, $journal_id]);
 }

@@ -173,7 +173,7 @@ function createSalesDelivery($conn, $input, $username, $company_id) {
     $conn->begin_transaction();
     try {
         $do_display_number = allocateDocumentNumber($conn, $company_id, 'sales_delivery', DOCUMENT_NUMBER_NO_TYPE,
-            salesDocumentNumberTemplate($company_code, 'DO'), DOCUMENT_NUMBER_SALES_DIGITS, $username);
+            salesDocumentNumberTemplate($company_code, 'DO', $delivery_date), DOCUMENT_NUMBER_SALES_DIGITS, $username);
 
         $sql = "INSERT INTO " . APP_SCHEMA . ".sales_delivery
                 (id, company_id, do_display_number, customer_id, sales_order_id, location_id, delivery_date, bill_to_address, ship_to_address,

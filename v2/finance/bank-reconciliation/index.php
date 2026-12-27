@@ -6,6 +6,8 @@ require_once __DIR__ . '/../../helpers/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
 require_once __DIR__ . '/../../helpers/bank_reconciliation.php';
+require_once __DIR__ . '/../../helpers/general_journal.php'; // txBegin / txCommit / txRollback
+require_once __DIR__ . '/../../helpers/audit_log.php';
 
 // BE-96: rekonsiliasi rekening koran sederhana. Tidak menulis apa pun.
 //   POST /bank-reconciliation
@@ -93,7 +95,8 @@ function reconcileBankStatement($conn, string $company_id, array $input): void {
 //   PATCH /bank-reconciliation/statement/{id}/ignore    tandai baris yang tidak perlu dicocokkan
 //   GET   /bank-reconciliation/book-items               mutasi buku satu rekening, dengan status cocok
 
-const STATEMENT_DOCUMENT_TYPES = ['finance_transaction', 'finance_payment'];
+// 'general_journal' (retur tunai, jurnal manual) butuh migrasi 2026-12-27_bank_recon_journal_documents.sql untuk disimpan.
+const STATEMENT_DOCUMENT_TYPES = ['finance_transaction', 'finance_payment', 'general_journal'];
 
 function assertStatementBankAccount($conn, string $company_id, string $bank_account_id): void {
     $bank = dbOne($conn, "SELECT id FROM " . APP_SCHEMA . ".bank_account WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1",
@@ -211,6 +214,10 @@ function bookAmountForDocument($conn, string $company_id, string $bank_account_i
         $sign = $row['category_type'] === 'debit' ? '1' : '-1';
         return ['date' => $date, 'amount' => bcmul(bcadd((string)$row['amount'], '0', 2), $sign, 2)];
     }
+    if ($document_type === 'general_journal') {
+        $row = fetchBankJournalRows($conn, $company_id, $bank_account_id, null, null, $document_id)[0] ?? null;
+        return $row ? ['date' => substr((string)$row['date'], 0, 10), 'amount' => bcadd((string)$row['amount'], '0', 2)] : null;
+    }
     $row = dbOne($conn, "SELECT fp.payment_date AS date, fp.bank_account_id, fp.customer_id, fp.paid_amount, fp.bank_fee_amount
         FROM " . APP_SCHEMA . ".finance_payment fp
         WHERE fp.id = ? AND fp.company_id = ? AND fp.transaction_status = 'posted' AND fp.deleted_at IS NULL LIMIT 1",
@@ -243,7 +250,7 @@ function matchBankStatementLine($conn, string $company_id, string $line_id, arra
         $document_type = trim((string)($raw['document_type'] ?? ''));
         $document_id   = trim((string)($raw['document_id'] ?? ''));
         if (!in_array($document_type, STATEMENT_DOCUMENT_TYPES, true) || $document_id === '') {
-            jsonResponse(400, 'document_type (finance_transaction|finance_payment) dan document_id wajib diisi untuk setiap dokumen');
+            jsonResponse(400, 'document_type (finance_transaction|finance_payment|general_journal) dan document_id wajib diisi untuk setiap dokumen');
             return;
         }
         $book = bookAmountForDocument($conn, $company_id, $line['bank_account_id'], $document_type, $document_id);
@@ -261,8 +268,8 @@ function matchBankStatementLine($conn, string $company_id, string $line_id, arra
     }
     foreach ($docs as $doc) {
         $taken = dbOne($conn, "SELECT statement_line_id FROM " . APP_SCHEMA . ".bank_statement_match
-            WHERE company_id = ? AND document_type = ? AND document_id = ? AND statement_line_id <> ? LIMIT 1",
-            [$company_id, $doc['document_type'], $doc['document_id'], $line_id]);
+            WHERE company_id = ? AND bank_account_id = ? AND document_type = ? AND document_id = ? AND statement_line_id <> ? LIMIT 1",
+            [$company_id, $line['bank_account_id'], $doc['document_type'], $doc['document_id'], $line_id]);
         if ($taken) { jsonResponse(409, 'Dokumen ini sudah dicocokkan ke baris rekening koran lain'); return; }
     }
 
@@ -271,9 +278,9 @@ function matchBankStatementLine($conn, string $company_id, string $line_id, arra
     try {
         foreach ($docs as $doc) {
             dbExec($conn, "INSERT INTO " . APP_SCHEMA . ".bank_statement_match
-                (id, company_id, statement_line_id, document_type, document_id, book_date, book_amount, created_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [generateUUID(), $company_id, $line_id, $doc['document_type'], $doc['document_id'], $doc['date'], $doc['amount'], $username, $now]);
+                (id, company_id, statement_line_id, bank_account_id, document_type, document_id, book_date, book_amount, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [generateUUID(), $company_id, $line_id, $line['bank_account_id'], $doc['document_type'], $doc['document_id'], $doc['date'], $doc['amount'], $username, $now]);
         }
         dbExec($conn, "UPDATE " . APP_SCHEMA . ".bank_statement_line
             SET match_status = 'matched', matched_document_type = ?, matched_document_id = ?, matched_by = ?, matched_at = ?, updated_at = ?
@@ -285,6 +292,11 @@ function matchBankStatementLine($conn, string $company_id, string $line_id, arra
         // uq_bsm_document: dokumen yang sama dicocokkan bersamaan oleh permintaan lain.
         if (str_contains($e->getMessage(), 'Duplicate entry')) {
             jsonResponse(409, 'Dokumen ini sudah dicocokkan ke baris rekening koran lain');
+            return;
+        }
+        // Kolom ENUM document_type belum mengenal general_journal.
+        if (str_contains($e->getMessage(), 'Data truncated')) {
+            jsonResponse(409, 'Retur dan jurnal manual belum bisa dicocokkan. Jalankan migrasi 2026-12-27_bank_recon_journal_documents.sql dulu');
             return;
         }
         throw $e;
@@ -345,7 +357,11 @@ function listBankBookItems($conn, string $company_id, array $params): void {
         $matched_keys[$m['document_type'] . '|' . $m['document_id']] = true;
     }
     foreach ($book as &$row) {
-        $type                 = $row['source'] === 'payment' ? 'finance_payment' : 'finance_transaction';
+        $type                 = match ($row['source']) {
+            'payment'                => 'finance_payment',
+            'voucher', 'transfer_in' => 'finance_transaction',
+            default                  => 'general_journal',
+        };
         $row['document_type'] = $type;
         $row['matched']       = isset($matched_keys[$type . '|' . $row['id']]);
     }

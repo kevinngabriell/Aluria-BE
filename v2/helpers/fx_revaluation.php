@@ -54,7 +54,7 @@ function bankValasBalance($conn, string $company_id, string $bank_account_id, st
             WHERE ft.transfer_to_bank_account_id = ? AND ft.company_id = ? AND ft.deleted_at IS NULL
               AND ft.transaction_status = 'posted' AND ft.transaction_date <= ?
             UNION ALL
-            SELECT CASE WHEN fp.customer_id IS NOT NULL THEN fp.paid_amount ELSE -fp.paid_amount END AS amt
+            SELECT CASE WHEN fp.customer_id IS NOT NULL THEN fp.paid_amount - fp.bank_fee_amount ELSE -(fp.paid_amount + fp.bank_fee_amount) END AS amt
             FROM " . APP_SCHEMA . ".finance_payment fp
             WHERE fp.bank_account_id = ? AND fp.company_id = ? AND fp.deleted_at IS NULL
               AND fp.transaction_status = 'posted' AND fp.paid_amount IS NOT NULL AND fp.payment_date <= ?

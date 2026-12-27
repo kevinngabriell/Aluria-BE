@@ -143,12 +143,14 @@ function approveEmployee($conn, $user_id, $username, $company_id) {
     }
 
     $now = date('Y-m-d H:i:s');
+    // approved_by_user_id tidak diisi: FK-nya ke movira_core `user` (admin Movira), bukan app_user.
+    // Penyetuju tenant tercatat di updated_by dan audit log.
     // R2-BE-50: menyetujui karyawan menambah satu pengguna aktif. Batas paket dicek di transaksi yang sama.
     $conn->begin_transaction();
     try {
         assertUserLimitAvailable($conn, $company_id); // 409 bila batas paket sudah penuh (TBD, lihat helpers/plan_limits.php)
         mysqli_query($conn, "UPDATE " . CORE_SCHEMA . ".app_user
-                SET account_status = 'verified', approved_by_user_id = '$username', approved_at = '$now',
+                SET account_status = 'verified', approved_at = '$now',
                     updated_by = '$username', updated_at = '$now'
                 WHERE user_id = '$user_id' AND company_id = '$company_id'");
         insertAuditLog($conn, $company_id, 'employee', $user_id, 'approved', $username);

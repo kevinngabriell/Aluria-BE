@@ -13,9 +13,12 @@ require_once __DIR__ . '/../../helpers/fx_rate.php'; // SQL_KURS_FINANCE_PAYMENT
 // BE-GAP-01: laporan arus kas metode langsung. Sumbernya sama dengan buku kas (buildCashBookUnion),
 // jadi saldo akhir kas di sini sama dengan saldo buku kas.
 //
-// Pengelompokan yang tersedia di data sekarang:
-//  - penerimaan / pembayaran pelunasan AR dan AP (finance_payment, source_id NULL), dibedakan dari arah tanda
-//  - voucher kas/bank lainnya (finance_transaction), dibedakan dari arah tanda
+// Pengelompokan yang tersedia di data sekarang (kolom flow dari buildCashBookUnion):
+//  - penerimaan / pembayaran pelunasan AR dan AP, termasuk pengembalian kas retur dan pembalikannya
+//  - voucher kas/bank dan jurnal kas lainnya, dibedakan dari arah tanda
+//  - revaluasi kurs rekening valas (bukan arus kas, tapi mengubah saldo kas dalam IDR)
+// Transfer antar rekening sendiri bukan arus kas perusahaan: kedua kakinya (jumlahnya saling meniadakan)
+// tidak dihitung sebagai penerimaan atau pengeluaran.
 // Aliran belum dipisah menjadi operasi, investasi, dan pendanaan, karena account_code belum punya
 // klasifikasi arus kas. Keputusan ini sengaja: klasifikasi perlu ditentukan pemilik bisnis dulu.
 // Permission memakai reports.cash_book.view.
@@ -25,6 +28,7 @@ const CASH_FLOW_CATEGORIES = [
     'payment_supplier' => 'Pembayaran ke pemasok (pelunasan AP)',
     'other_receipt'    => 'Penerimaan kas lainnya (voucher)',
     'other_payment'    => 'Pengeluaran kas lainnya (voucher)',
+    'fx_revaluation'   => 'Selisih kurs revaluasi rekening valas',
 ];
 
 function buildCashFlowData($conn, string $company_id, $params): array {
@@ -44,15 +48,10 @@ function buildCashFlowData($conn, string $company_id, $params): array {
     $opening = dbOne($conn, "SELECT COALESCE(SUM(cb.signed_amount), 0) AS total
         FROM ($union) cb WHERE cb.transaction_date < ?", [$date_from]);
 
-    $lines = dbAll($conn, "SELECT CASE
-            WHEN cb.source_id IS NULL AND cb.signed_amount > 0 THEN 'receipt_customer'
-            WHEN cb.source_id IS NULL THEN 'payment_supplier'
-            WHEN cb.signed_amount > 0 THEN 'other_receipt'
-            ELSE 'other_payment' END AS category,
-            COALESCE(SUM(cb.signed_amount), 0) AS total
+    $lines = dbAll($conn, "SELECT cb.flow AS category, COALESCE(SUM(cb.signed_amount), 0) AS total
         FROM ($union) cb
-        WHERE cb.transaction_date BETWEEN ? AND ?
-        GROUP BY category", [$date_from, $date_to]);
+        WHERE cb.transaction_date BETWEEN ? AND ? AND cb.flow <> 'transfer'
+        GROUP BY cb.flow", [$date_from, $date_to]);
 
     $by_key = array_fill_keys(array_keys(CASH_FLOW_CATEGORIES), '0.00');
     foreach ($lines as $row) {

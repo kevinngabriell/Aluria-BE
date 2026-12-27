@@ -123,7 +123,7 @@ function createSalesSppb($conn, $input, $username, $company_id) {
     $conn->begin_transaction();
     try {
         $sppb_display_number = allocateDocumentNumber($conn, $company_id, 'sales_sppb', DOCUMENT_NUMBER_NO_TYPE,
-            salesDocumentNumberTemplate($company_code, 'SPPB'), DOCUMENT_NUMBER_SALES_DIGITS, $username);
+            salesDocumentNumberTemplate($company_code, 'SPPB', $sppb_date), DOCUMENT_NUMBER_SALES_DIGITS, $username);
 
         $sql = "INSERT INTO " . APP_SCHEMA . ".sales_sppb
                 (id, company_id, sppb_display_number, sales_order_id, sppb_date, customer_id, status_id, created_by, created_at)

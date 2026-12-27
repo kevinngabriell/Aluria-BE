@@ -13,7 +13,7 @@ Pembangunan dan pemeriksaan: `scripts/rebuild_cash_balance.php`
 | Tabel | Isi | Kunci |
 |---|---|---|
 | `cash_book_balance_state` | Perusahaan yang snapshot-nya sudah dibangun, dengan `built_at`. | `company_id` |
-| `cash_book_row_ledger` | Kontribusi tiap baris buku kas yang sudah dibukukan: `source_kind` (`ft` voucher / `fp` pembayaran), rekening, bulan (tanggal 1), dan `amount` signed. | `row_id` |
+| `cash_book_row_ledger` | Kontribusi tiap baris buku kas yang sudah dibukukan: `source_kind` (`ft` voucher / `fp` pembayaran), rekening, bulan (tanggal 1), dan `amount` signed. Voucher transfer punya dua baris: `row_id` = id voucher (kaki keluar) dan id voucher + `:in` (kaki masuk di rekening tujuan). Dokumen voided punya baris pembalik (suffix `:v`). Baris dari jurnal (retur tunai, jurnal manual, revaluasi, pembalikan otomatis) memakai `row_id` = id baris jurnal, `source_kind` `ft`, dan disinkronkan dari `postGeneralJournalEntry`. | `row_id` |
 | `cash_book_balance_monthly` | Jumlah kontribusi per (perusahaan, rekening, bulan). | `company_id, bank_account_id, period_month` |
 
 Tipe dan collation mengikuti tabel sumber (`varchar(50)`, `utf8mb4_general_ci`).

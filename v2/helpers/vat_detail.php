@@ -22,9 +22,12 @@ function fetchVatDocLines($conn, string $company_id, string $module, array $ids)
     switch ($module) {
         case 'sales_invoice':
             $rows = dbAll($conn, "SELECT sii.sales_invoice_id AS doc_id, sii.product_id, sii.product_name,
-                    sii.quantity, sii.unit_price, sii.tax AS rate, si.tax_method
+                    sii.quantity, sii.unit_price, sii.tax AS rate, si.tax_method,
+                    pt.ppn_percentage AS so_ppn_percentage, pt.ppn_name AS so_ppn_name
                 FROM $app.sales_invoice_item sii
                 JOIN $app.sales_invoice si ON si.id = sii.sales_invoice_id
+                LEFT JOIN $app.sales_order so ON so.id = si.sales_order_id AND so.company_id = si.company_id
+                LEFT JOIN $app.ppn_type pt ON pt.id = so.ppn_type_id
                 WHERE sii.sales_invoice_id IN ($ph) AND si.company_id = ? AND sii.deleted_at IS NULL
                 ORDER BY sii.created_at, sii.id", [...$ids, $company_id]);
             foreach ($rows as &$r) {
@@ -77,7 +80,9 @@ function vatSalesLineAmounts(array $r): array {
     $dpp   = roundMoneyHalfUp($gross, 2);
     $rate  = (string)$r['rate'];
     if (($r['tax_method'] ?? 'item_tax') === 'ppn_master') {
-        $ppn = calculatePpnAmount($dpp, (float)$rate, null);
+        // Nama ppn_type SO (penanda 11/12) hanya berlaku bila tarif item sama dengan tarif SO, sama dengan salesInvoiceLineTotal.
+        $same = isset($r['so_ppn_percentage']) && abs((float)$rate - (float)$r['so_ppn_percentage']) < 0.0001;
+        $ppn  = calculatePpnAmount($dpp, (float)$rate, $same ? $r['so_ppn_name'] : null);
     } else {
         $ppn = roundMoneyHalfUp(bcmul($gross, bcdiv($rate, '100', 6), 6), 2);
     }

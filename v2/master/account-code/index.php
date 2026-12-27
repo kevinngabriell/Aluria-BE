@@ -32,7 +32,7 @@ function getAllAccountCodes($conn, $company_id, $params) {
     $result       = mysqli_query($conn, "SELECT ac.*,
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
-            FROM $from WHERE $where ORDER BY ac.created_at DESC LIMIT $limit OFFSET $offset");
+            FROM $from WHERE $where ORDER BY ac.created_at DESC, ac.account_code ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".account_code ac WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
@@ -61,9 +61,9 @@ function getAllAccountCodes($conn, $company_id, $params) {
 }
 
 // R2-BE-96: flag diskon pelunasan, PPh, dan biaya bank juga bisa diatur di sini (sebelumnya hanya lewat DB).
-// Selisih kurs tidak ada di sini karena tipe akunnya bisa asset, expense, atau revenue.
+// Selisih kurs boleh akun revenue atau expense (satu akun dipakai untuk laba dan rugi kurs).
 const DEFAULT_ACCOUNT_FLAGS = ['is_default_receivable', 'is_default_payable', 'is_default_sales_revenue', 'is_default_purchase_expense',
-    'is_default_payment_discount', 'is_default_withholding_receivable', 'is_default_withholding_payable', 'is_default_bank_fee', 'is_default_customer_advance'];
+    'is_default_payment_discount', 'is_default_withholding_receivable', 'is_default_withholding_payable', 'is_default_bank_fee', 'is_default_customer_advance', 'is_default_exchange_difference'];
 const DEFAULT_ACCOUNT_FLAG_TYPES = [
     'is_default_receivable'              => 'asset',
     'is_default_payable'                 => 'liability',
@@ -74,6 +74,7 @@ const DEFAULT_ACCOUNT_FLAG_TYPES = [
     'is_default_withholding_payable'     => 'liability',
     'is_default_bank_fee'                => 'expense',
     'is_default_customer_advance'        => 'liability',
+    'is_default_exchange_difference'     => ['revenue', 'expense'],
 ];
 
 // Only one account per company can hold a given default-account flag (e.g. one
@@ -155,8 +156,8 @@ function createAccountCode($conn, $input, $username, $company_id) {
     $default_flag_values = [];
     foreach (DEFAULT_ACCOUNT_FLAGS as $flag) {
         $default_flag_values[$flag] = isset($input[$flag]) && !empty($input[$flag]) ? 1 : 0;
-        if ($default_flag_values[$flag] === 1 && $input['account_type'] !== DEFAULT_ACCOUNT_FLAG_TYPES[$flag]) {
-            jsonResponse(400, "$flag can only be set on an account_type=" . DEFAULT_ACCOUNT_FLAG_TYPES[$flag] . ' account');
+        if ($default_flag_values[$flag] === 1 && !in_array($input['account_type'], (array)DEFAULT_ACCOUNT_FLAG_TYPES[$flag], true)) {
+            jsonResponse(400, "$flag can only be set on an account_type=" . implode('/', (array)DEFAULT_ACCOUNT_FLAG_TYPES[$flag]) . ' account');
             return;
         }
     }
@@ -318,8 +319,8 @@ function updateAccountCode($conn, $account_code_id, $input, $username, $company_
         foreach (DEFAULT_ACCOUNT_FLAGS as $flag) {
             if (isset($input[$flag])) {
                 $value = !empty($input[$flag]) ? 1 : 0;
-                if ($value === 1 && $resulting_account_type !== DEFAULT_ACCOUNT_FLAG_TYPES[$flag]) {
-                    throw new AccountCodeRuleException(400, "$flag can only be set on an account_type=" . DEFAULT_ACCOUNT_FLAG_TYPES[$flag] . ' account');
+                if ($value === 1 && !in_array($resulting_account_type, (array)DEFAULT_ACCOUNT_FLAG_TYPES[$flag], true)) {
+                    throw new AccountCodeRuleException(400, "$flag can only be set on an account_type=" . implode('/', (array)DEFAULT_ACCOUNT_FLAG_TYPES[$flag]) . ' account');
                 }
                 $updates[] = "$flag = $value";
                 if ($value === 1) {
@@ -331,7 +332,7 @@ function updateAccountCode($conn, $account_code_id, $input, $username, $company_
         // BE-MST-04: saat tipe berubah, default flag yang tidak cocok dengan tipe baru dilepas.
         if ($type_changed) {
             foreach (DEFAULT_ACCOUNT_FLAG_TYPES as $flag => $required_type) {
-                if (!isset($input[$flag]) && $required_type !== $resulting_account_type) {
+                if (!isset($input[$flag]) && !in_array($resulting_account_type, (array)$required_type, true)) {
                     $updates[] = "$flag = 0";
                 }
             }
