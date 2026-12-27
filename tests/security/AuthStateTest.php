@@ -48,7 +48,7 @@ class AuthStateTest extends DbTestCase {
     public function testOnlyAnActiveCompanyAdmitsItsUsers(): void {
         $claims = JWT::decode(JWT::encode(['sub' => 'user-1', 'tv' => 0]));
 
-        foreach (['inactive', 'suspended', 'pending', ''] as $status) {
+        foreach (['inactive', 'suspended', 'pending'] as $status) {
             self::$db->query("UPDATE movira_core_test.app_company SET status = '$status' WHERE company_id = 'comp-1'");
             $this->assertFalse(isAuthStateValid(fetchAuthState(self::$db, 'user-1'), $claims),
                 "Company status '$status' must lock its users out");

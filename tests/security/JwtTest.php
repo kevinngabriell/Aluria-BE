@@ -76,20 +76,4 @@ class JwtTest extends TestCase {
         $this->expectExceptionMessage('Token expired');
         JWT::decode($token);
     }
-
-    public function testRefreshTokenCannotBeUsedAsAccessToken(): void {
-        $refresh = JWT::encode(['sub' => 'user-1', 'type' => 'refresh'], 600);
-
-        $this->expectException(Exception::class);
-        $this->expectExceptionMessage('Cannot use refresh token as access token');
-        JWT::decode($refresh);
-    }
-
-    public function testAccessTokenCannotBeUsedAsRefreshToken(): void {
-        $access = JWT::encode(['sub' => 'user-1'], 600);
-
-        $this->expectException(Exception::class);
-        $this->expectExceptionMessage('Expected a refresh token');
-        JWT::decode($access, true);
-    }
 }

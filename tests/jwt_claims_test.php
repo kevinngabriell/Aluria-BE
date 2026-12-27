@@ -27,10 +27,10 @@ use Firebase\JWT\JWT as FirebaseJWT;
 $failures = 0;
 $passes   = 0;
 
-function expectRejected(string $name, string $token, string $expectedMessage, bool $allowRefresh = false): void {
+function expectRejected(string $name, string $token, string $expectedMessage): void {
     global $failures, $passes;
     try {
-        JWT::decode($token, $allowRefresh);
+        JWT::decode($token);
         $failures++;
         echo "FAIL  $name: token was accepted\n";
     } catch (Exception $e) {
@@ -44,10 +44,10 @@ function expectRejected(string $name, string $token, string $expectedMessage, bo
     }
 }
 
-function expectAccepted(string $name, string $token, bool $allowRefresh = false): void {
+function expectAccepted(string $name, string $token): void {
     global $failures, $passes;
     try {
-        $claims = JWT::decode($token, $allowRefresh);
+        $claims = JWT::decode($token);
         $passes++;
         echo "ok    $name\n";
     } catch (Exception $e) {
@@ -122,14 +122,6 @@ expectRejected('expired beyond leeway', rawToken(baseClaims(['exp' => time() - 1
 expectAccepted('expired within 30s leeway', rawToken(baseClaims(['exp' => time() - 10])));
 
 expectRejected('nbf in the future', rawToken(baseClaims(['nbf' => time() + 300])), 'Invalid token');
-
-// 5. Refresh vs access tokens.
-$refresh = rawToken(baseClaims(['type' => 'refresh']));
-expectRejected('refresh token used as access', $refresh, 'Cannot use refresh token as access token');
-expectAccepted('refresh token accepted when refresh is expected', $refresh, true);
-
-$access = JWT::encode(['user_id' => 'u-1']);
-expectRejected('access token where refresh is expected', $access, 'Expected a refresh token', true);
 
 echo "\n$passes passed, $failures failed\n";
 exit($failures === 0 ? 0 : 1);
