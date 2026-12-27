@@ -29,6 +29,7 @@ List all sales targets belonging to the authenticated company.
 | page      | int  | No       | 1       | Page number |
 | limit     | int  | No       | 10      | Items per page (max 100) |
 | target_year | int | No      | —       | Filter by target year |
+| years_only | 0/1 | No      | 0       | `1` = return only the company's target years as `data: [2026, 2025, ...]` (desc), no pagination. Used for the duplicate-year check. |
 
 _(No `search` parameter exists for this module.)_
 

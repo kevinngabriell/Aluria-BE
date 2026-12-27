@@ -18,6 +18,7 @@
 | DELETE | `/api/v2/sales-delivery/{id}` | Delete a sales delivery |
 | PATCH  | `/api/v2/sales-delivery/{id}/approve` | Approve a sales delivery |
 | PATCH  | `/api/v2/sales-delivery/{id}/reject` | Reject a sales delivery |
+| PUT    | `/api/v2/sales-delivery/{id}/revision` | Revise a rejected sales delivery atomically (header, items, status Draft) |
 | PATCH  | `/api/v2/sales-delivery/{id}/revise` | Move a rejected sales delivery back to Draft |
 | GET    | `/api/v2/sales-delivery/{id}/export` | Download the sales delivery (surat jalan) as an `.xlsx` file |
 
@@ -464,6 +465,68 @@ Reject a sales delivery. Server-side sets `status_id` to the `Rejected` sales st
   "data": []
 }
 ```
+
+---
+
+### PUT `/api/v2/sales-delivery/{id}/revision`
+
+Revise a rejected sales delivery in one atomic request: correct the delivery date, ship-to address, and item quantities and notes, then move it from `Rejected` back to `Draft`. Everything is written in a single database transaction. If any step fails, nothing is saved and the document stays `Rejected`.
+
+Use this instead of the separate `PUT` update → `PATCH .../revise` sequence. `PUT` is only allowed in `Draft`, so that sequence always fails for a `Rejected` document.
+
+Requires permission `sales_delivery.approve`. Every active item must appear in `items`; an active item left out is rejected with `400`. Note: `PUT /api/v2/sales-delivery/{id}` does not process `items`; use this endpoint to change item quantities or notes on a rejected delivery.
+
+#### Path parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| id | string | The sales delivery ID |
+
+#### Request body (`application/json`)
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| delivery_date | string | Yes | `YYYY-MM-DD` |
+| ship_to_address | string | Yes | Must not be empty |
+
+| notes | string | No | Optional note recorded on the audit log entry |
+| items | array | Yes | Non-empty list of items to update |
+
+Each entry of `items`:
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| id | string | Yes | Item ID. Unique within the request, must belong to this delivery |
+| quantity | string or number | Yes | Must be greater than 0. Cannot exceed what remains on the sales order (BE-TRX-16) |
+| product_name | string | No | Must not be empty if sent |
+| notes | string | No | Item note; empty value clears it |
+
+
+#### Response `200 OK`
+
+```json
+{
+  "status_code": 200,
+  "status_message": "Sales delivery revised successfully",
+  "data": []
+}
+```
+
+#### Response `400 Bad Request`
+
+Returned before any write for invalid input, and inside the transaction when an active item is missing from `items`. Nothing is saved.
+
+#### Response `404 Not Found`
+
+The sales delivery or one of its items was not found. Nothing is saved.
+
+#### Response `409 Conflict`
+
+The current status is not `Rejected`. Nothing is saved.
+
+#### Response `500 Internal Server Error`
+
+Unexpected database error, or the `Draft` status is not configured. Nothing is saved.
 
 ---
 

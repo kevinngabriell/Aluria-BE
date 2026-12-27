@@ -50,6 +50,17 @@ Per-account opening balance, period movement, and closing balance for the authen
         "closing_balance": 500000000
       }
     ],
+    "retained_earnings": {
+      "account_code_id": null,
+      "account_code": "",
+      "account_code_name": "Laba Ditahan",
+      "account_type": "equity",
+      "opening_balance": -356539013.43,
+      "period_movement": 0,
+      "closing_balance": -356539013.43,
+      "is_virtual": true,
+      "before_date": "2026-01-01"
+    },
     "pagination": {
       "total": 32,
       "page": 1,
@@ -135,13 +146,17 @@ Transaction-level detail for a single account within a date range, including a r
       {
         "id": "f6a7b8c9-d0e1-4f5a-3b4c-5d6e7f8a9b0c",
         "transaction_date": "2026-07-03",
-        "voucher_number": "V-2026-0301",
+        "reference_number": "JU-ABC-202607-00012",
+        "document_number": null,
         "memo": "Customer payment received",
         "account_amount": 20000000,
         "running_balance": 500000000
       }
     ],
+    "period_movement": 20000000,
     "closing_balance": 500000000,
+    "page_opening_balance": 480000000,
+    "page_closing_balance": 500000000,
     "pagination": {
       "total": 1,
       "page": 1,
@@ -178,7 +193,13 @@ Transaction-level detail for a single account within a date range, including a r
 
 ## Notes
 
-- `opening_balance` is `SUM(finance_transaction_detail.amount)` for all detail lines posted against this account strictly before `date_from`; `closing_balance` = `opening_balance + period_movement` (list endpoint) or the final `running_balance` after the last listed transaction (detail endpoint) — both represent the same figure.
-- **Each row in `transactions` is a `finance_transaction_detail` line, not a `finance_transaction` header** — a single finance transaction with multiple `account_code`s in its `details` (see the `finance-transaction` module doc) now contributes one row per matching detail line here, not one row per transaction. `id` is the detail line's own ID; `transaction_date`, `voucher_number`, and `memo` are still resolved from the parent header.
+- `opening_balance` is `SUM(finance_transaction_detail.amount)` for all detail lines posted against this account strictly before `date_from`; `closing_balance` = `opening_balance + period_movement` on both the list and the detail endpoint. It is the closing balance of the whole period, so it is the same on every page.
+- Revenue and expense accounts restart at zero every 1 January: their `opening_balance` only counts lines from 1 January of the `date_from` year. Asset, liability, and equity accounts carry their full history.
+- `retained_earnings` (list endpoint) is a virtual row, not a real account: the profit or loss made before 1 January of the `date_from` year. It is sent on every page, is not counted in `pagination.total`, and is `null` when the amount is zero. The summary export adds it as the last row.
+- `page_opening_balance` and `page_closing_balance` (detail endpoint) are the running balance before the first row and after the last row of the requested page. On the last page `page_closing_balance` equals `closing_balance`.
+- **Each row in `transactions` is a `finance_transaction_detail` line, not a `finance_transaction` header** — a single finance transaction with multiple `account_code`s in its `details` (see the `finance-transaction` module doc) now contributes one row per matching detail line here, not one row per transaction. `id` is the detail line's own ID; `transaction_date`, `reference_number`, and `memo` are still resolved from the parent header.
+- `reference_number` is the voucher number of a cash/bank transaction (`finance_transaction.voucher_number`) or the journal number of a general journal entry (`general_journal.journal_number`, `JU-…`).
+- `document_number` is the display number of the source document when the journal comes from a sales or purchase invoice (`sales_invoice.invoice_display_number` / `purchase_invoice.invoice_display_number`), and `null` otherwise. The export adds it as the "No Dokumen" column. `source_module` (`sales_invoice`, `purchase_invoice`, `general_journal`, or null for cash/bank) and `source_document_id` (the source document's UUID) let the FE link to the document.
+- `memo` is returned as stored. The export strips internal UUIDs and turns `sales_invoice`/`purchase_invoice` tokens into readable text, the same way the FE does.
 - The detail endpoint's `transactions` are ordered oldest to newest (`transaction_date ASC, created_at ASC`) so `running_balance` accumulates correctly; pagination applies to this transaction list, not to the opening/closing balance calculation (those are computed from the full unpaginated history/period).
 - This is a read-only reporting endpoint — no `POST`/`PUT`/`DELETE`. It generalizes the dashboard's fixed all-time `buku_besar_summary` widget (`GET /api/v2/dashboard`) into a date-range report with pagination and a per-account transaction drill-down.

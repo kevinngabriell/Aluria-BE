@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/sales_revenue.php'; // omset: faktur, dikurangi void dan retur, dalam IDR
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 require_once __DIR__ . '/../../helpers/report_dates.php';
@@ -10,35 +11,38 @@ use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 
+// Keterangan di file export. Halaman omset memakai kalimat yang sama dari i18n.
+const SALES_REVENUE_NOTE = 'Omset adalah nilai faktur sebelum PPN, dikurangi pembatalan dan retur di bulan terjadinya. '
+    . 'Diskon pelunasan tidak mengurangi omset, tetapi mengurangi penjualan bersih di Laba Rugi.';
+
 function fetchSalesReportData($conn, $company_id, $date_from, $date_to) {
-    $summary_result = mysqli_query($conn, "SELECT
-            COALESCE(SUM(sii.quantity * sii.unit_price), 0) AS total_omset,
-            COUNT(DISTINCT si.id) AS total_invoices
-        FROM " . APP_SCHEMA . ".sales_invoice si
-        JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
-          AND si.invoice_date BETWEEN '$date_from' AND '$date_to'");
-    $summary = mysqli_fetch_assoc($summary_result);
-    $summary['total_omset']    = bcadd($summary['total_omset'], '0', 2);
-    $summary['total_invoices'] = (int)$summary['total_invoices'];
+    // Faktur di tanggal faktur, void dan retur sebagai pengurang di tanggalnya sendiri (helpers/sales_revenue.php).
+    $lines = salesRevenueLinesSql($company_id, $date_from, $date_to) . ' x';
 
-    $trend_result = mysqli_query($conn, "SELECT DATE_FORMAT(si.invoice_date, '%Y-%m') AS ym,
-            SUM(sii.quantity * sii.unit_price) AS revenue
-        FROM " . APP_SCHEMA . ".sales_invoice si
-        JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
-          AND si.invoice_date BETWEEN '$date_from' AND '$date_to'
-        GROUP BY ym ORDER BY ym ASC LIMIT 100");
-    $monthly_trend = mysqli_fetch_all($trend_result, MYSQLI_ASSOC);
-    foreach ($monthly_trend as &$row) $row['revenue'] = bcadd($row['revenue'], '0', 2);
+    $row = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COALESCE(SUM(x.revenue), 0) AS total_omset,
+            COALESCE(SUM(CASE WHEN x.kind = 'invoice' THEN x.revenue ELSE 0 END), 0) AS invoice_omset,
+            COALESCE(SUM(CASE WHEN x.kind = 'void' THEN x.revenue ELSE 0 END), 0) AS void_omset,
+            COALESCE(SUM(CASE WHEN x.kind = 'return' THEN x.revenue ELSE 0 END), 0) AS return_omset,
+            COUNT(DISTINCT CASE WHEN x.kind = 'invoice' THEN x.document_id END) AS total_invoices,
+            COUNT(DISTINCT CASE WHEN x.kind = 'void' THEN x.document_id END) AS voided_invoices,
+            COUNT(DISTINCT CASE WHEN x.kind = 'return' THEN x.document_id END) AS total_returns
+        FROM $lines"));
+    // total_omset = invoice_omset + void_omset + return_omset. Void dan retur bernilai negatif.
+    // total_invoices = faktur yang terbit di periode ini, termasuk yang kemudian di-void.
+    $summary = [];
+    foreach (['total_omset', 'invoice_omset', 'void_omset', 'return_omset'] as $key) $summary[$key] = bcadd((string)$row[$key], '0', 2);
+    foreach (['total_invoices', 'voided_invoices', 'total_returns'] as $key) $summary[$key] = (int)$row[$key];
 
-    $top_products_result = mysqli_query($conn, "SELECT sii.product_name,
-            SUM(sii.quantity) AS quantity, SUM(sii.quantity * sii.unit_price) AS revenue
-        FROM " . APP_SCHEMA . ".sales_invoice si
-        JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
-          AND si.invoice_date BETWEEN '$date_from' AND '$date_to'
-        GROUP BY sii.product_name ORDER BY revenue DESC LIMIT 10");
+    $monthly_trend = [];
+    foreach (salesRevenueByMonth($conn, $company_id, $date_from, $date_to) as $ym => $revenue) {
+        $monthly_trend[] = ['ym' => $ym, 'revenue' => $revenue];
+    }
+
+    // BE-93: dikelompokkan per product_id (nama bisa berubah antar faktur), bukan per nama.
+    $top_products_result = mysqli_query($conn, "SELECT x.product_id, MAX(x.product_name) AS product_name,
+            SUM(x.quantity) AS quantity, SUM(x.revenue) AS revenue
+        FROM $lines
+        GROUP BY x.product_id ORDER BY revenue DESC LIMIT 10");
     $top_products = mysqli_fetch_all($top_products_result, MYSQLI_ASSOC);
     foreach ($top_products as &$row) {
         $row['quantity'] = (float)$row['quantity'];
@@ -46,12 +50,9 @@ function fetchSalesReportData($conn, $company_id, $date_from, $date_to) {
     }
 
     $top_customers_result = mysqli_query($conn, "SELECT c.id AS customer_id, c.customer_name,
-            SUM(sii.quantity * sii.unit_price) AS total
-        FROM " . APP_SCHEMA . ".sales_invoice si
-        JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        JOIN " . APP_SCHEMA . ".customer c ON c.id = si.customer_id
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
-          AND si.invoice_date BETWEEN '$date_from' AND '$date_to'
+            SUM(x.revenue) AS total
+        FROM $lines
+        JOIN " . APP_SCHEMA . ".customer c ON c.id = x.customer_id
         GROUP BY c.id, c.customer_name ORDER BY total DESC LIMIT 10");
     $top_customers = mysqli_fetch_all($top_customers_result, MYSQLI_ASSOC);
     foreach ($top_customers as &$row) $row['total'] = bcadd($row['total'], '0', 2);
@@ -80,6 +81,7 @@ function getSalesReport($conn, $company_id, $params) {
 function exportSalesReport($conn, $company_id, $params) {
     // Export returns binary .xlsx content — bypasses jsonResponse()
     [$date_from, $date_to] = resolveReportDateRange($params);
+    enforceExportDateRange($date_from, $date_to);
     $date_from = mysqli_real_escape_string($conn, $date_from);
     $date_to   = mysqli_real_escape_string($conn, $date_to);
 
@@ -95,12 +97,27 @@ function exportSalesReport($conn, $company_id, $params) {
     $sheet->setCellValue('A2', 'Periode: ' . formatIndonesianDate($date_from) . ' - ' . formatIndonesianDate($date_to));
     $sheet->mergeCells('A2:D2');
 
-    $sheet->setCellValue('A4', 'Total Omset');
-    $sheet->setCellValue('B4', number_format($report['summary']['total_omset'], 2));
-    $sheet->setCellValue('A5', 'Total Invoice');
-    $sheet->setCellValue('B5', $report['summary']['total_invoices']);
+    $summary = $report['summary'];
+    $row     = 4;
+    foreach ([
+        ['Faktur terbit', $summary['invoice_omset']],
+        ['Pembatalan faktur', $summary['void_omset']],
+        ['Retur penjualan', $summary['return_omset']],
+        ['Total Omset', $summary['total_omset']],
+    ] as [$label, $value]) {
+        $sheet->setCellValue("A$row", $label);
+        setNumericCell($sheet, "B$row", $value, 2);
+        $row++;
+    }
+    $sheet->getStyle('A7:B7')->getFont()->setBold(true);
+    $sheet->setCellValue('A8', 'Jumlah faktur terbit');
+    $sheet->setCellValue('B8', $summary['total_invoices']);
+    $sheet->setCellValue('A9', 'Jumlah faktur dibatalkan');
+    $sheet->setCellValue('B9', $summary['voided_invoices']);
+    $sheet->setCellValue('A10', SALES_REVENUE_NOTE);
+    $sheet->getStyle('A10')->getFont()->setItalic(true);
 
-    $row = 7;
+    $row = 12;
     $sheet->setCellValue("A$row", 'TREN BULANAN');
     $sheet->getStyle("A$row")->getFont()->setBold(true);
     $row++;
@@ -111,7 +128,7 @@ function exportSalesReport($conn, $company_id, $params) {
     $row++;
     foreach ($report['monthly_trend'] as $item) {
         $sheet->setCellValue("A$row", $item['ym']);
-        $sheet->setCellValue("B$row", number_format($item['revenue'], 2));
+        setNumericCell($sheet, "B$row", $item['revenue'], 2);
         $sheet->getStyle("A$row:B$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
         $row++;
     }
@@ -127,8 +144,8 @@ function exportSalesReport($conn, $company_id, $params) {
     $row++;
     foreach ($report['top_products'] as $item) {
         $sheet->setCellValue("A$row", $item['product_name']);
-        $sheet->setCellValue("B$row", number_format($item['quantity'], 0));
-        $sheet->setCellValue("C$row", number_format($item['revenue'], 2));
+        setNumericCell($sheet, "B$row", $item['quantity'], 0);
+        setNumericCell($sheet, "C$row", $item['revenue'], 2);
         $sheet->getStyle("A$row:C$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
         $row++;
     }
@@ -144,7 +161,7 @@ function exportSalesReport($conn, $company_id, $params) {
     $row++;
     foreach ($report['top_customers'] as $item) {
         $sheet->setCellValue("A$row", $item['customer_name']);
-        $sheet->setCellValue("B$row", number_format($item['total'], 2));
+        setNumericCell($sheet, "B$row", $item['total'], 2);
         $sheet->getStyle("A$row:B$row")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
         $row++;
     }
@@ -181,7 +198,7 @@ try {
         return;
     }
 
-    if ($action === 'export') {
+    if (route_action() === 'export') {
         exportSalesReport($conn, $company_id, $_GET);
     } else {
         getSalesReport($conn, $company_id, $_GET);

@@ -1,13 +1,15 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllSalaryCategories($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -20,13 +22,11 @@ function getAllSalaryCategories($conn, $params) {
         $where .= " AND sc.category_type = '$category_type'";
     }
 
-    $from = APP_SCHEMA . ".salary_category sc
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sc.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sc.updated_by";
+    $from = APP_SCHEMA . ".salary_category sc";
 
     $result       = mysqli_query($conn, "SELECT sc.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY sc.category_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".salary_category sc WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -41,6 +41,7 @@ function getAllSalaryCategories($conn, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -49,6 +50,8 @@ function getAllSalaryCategories($conn, $params) {
 }
 
 function createSalaryCategory($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'salary_category', $input);
     $required = ['category_name', 'category_type'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -77,22 +80,17 @@ function createSalaryCategory($conn, $input, $username) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".salary_category (id, category_name, category_type, created_by, created_at)
             VALUES ('$salary_category_id', '$category_name', '$category_type', '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Salary category created successfully', ['salary_category_id' => $salary_category_id]);
-    } else {
-        jsonResponse(500, 'Failed to create salary category', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Salary category created successfully', ['salary_category_id' => $salary_category_id]);
 }
 
 function getDetailSalaryCategory($conn, $salary_category_id) {
     $salary_category_id = mysqli_real_escape_string($conn, $salary_category_id);
 
-    $from   = APP_SCHEMA . ".salary_category sc
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sc.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sc.updated_by";
+    $from   = APP_SCHEMA . ".salary_category sc";
     $result = mysqli_query($conn, "SELECT sc.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE sc.id = '$salary_category_id' AND sc.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Salary category not found');
@@ -103,6 +101,8 @@ function getDetailSalaryCategory($conn, $salary_category_id) {
 }
 
 function updateSalaryCategory($conn, $salary_category_id, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'salary_category', $input);
     $salary_category_id = mysqli_real_escape_string($conn, $salary_category_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".salary_category WHERE id = '$salary_category_id' AND deleted_at IS NULL LIMIT 1");
@@ -137,11 +137,8 @@ function updateSalaryCategory($conn, $salary_category_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".salary_category SET " . implode(', ', $updates) . " WHERE id = '$salary_category_id'")) {
-        jsonResponse(200, 'Salary category updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update salary category', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".salary_category SET " . implode(', ', $updates) . " WHERE id = '$salary_category_id'");
+    jsonResponse(200, 'Salary category updated successfully');
 }
 
 function deleteSalaryCategory($conn, $salary_category_id, $username) {
@@ -155,19 +152,17 @@ function deleteSalaryCategory($conn, $salary_category_id, $username) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".salary_category SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$salary_category_id'")) {
-        jsonResponse(200, 'Salary category deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete salary category', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".salary_category SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$salary_category_id'");
+    jsonResponse(200, 'Salary category deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.salary_category.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -175,7 +170,7 @@ if (!$company_id) {
     exit;
 }
 
-$salary_category_id = !empty($action) ? $action : null;
+$salary_category_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -188,14 +183,14 @@ try {
                 getDetailSalaryCategory($conn, $salary_category_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.salary_category.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updateSalaryCategory($conn, $salary_category_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.salary_category.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deleteSalaryCategory($conn, $salary_category_id, $username);
@@ -209,7 +204,7 @@ try {
                 getAllSalaryCategories($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.salary_category.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

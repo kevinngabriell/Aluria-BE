@@ -1,13 +1,15 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllPaymentMethods($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -16,13 +18,11 @@ function getAllPaymentMethods($conn, $params) {
         $where .= " AND pm.method_name LIKE '%$search%'";
     }
 
-    $from = APP_SCHEMA . ".payment_method pm
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pm.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pm.updated_by";
+    $from = APP_SCHEMA . ".payment_method pm";
 
     $result       = mysqli_query($conn, "SELECT pm.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY pm.method_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".payment_method pm WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -37,6 +37,7 @@ function getAllPaymentMethods($conn, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -45,6 +46,8 @@ function getAllPaymentMethods($conn, $params) {
 }
 
 function createPaymentMethod($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'payment_method', $input);
     $required = ['method_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -67,22 +70,17 @@ function createPaymentMethod($conn, $input, $username) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".payment_method (id, method_name, created_by, created_at)
             VALUES ('$payment_method_id', '$method_name', '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Payment method created successfully', ['payment_method_id' => $payment_method_id]);
-    } else {
-        jsonResponse(500, 'Failed to create payment method', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Payment method created successfully', ['payment_method_id' => $payment_method_id]);
 }
 
 function getDetailPaymentMethod($conn, $payment_method_id) {
     $payment_method_id = mysqli_real_escape_string($conn, $payment_method_id);
 
-    $from   = APP_SCHEMA . ".payment_method pm
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pm.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pm.updated_by";
+    $from   = APP_SCHEMA . ".payment_method pm";
     $result = mysqli_query($conn, "SELECT pm.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE pm.id = '$payment_method_id' AND pm.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Payment method not found');
@@ -93,6 +91,8 @@ function getDetailPaymentMethod($conn, $payment_method_id) {
 }
 
 function updatePaymentMethod($conn, $payment_method_id, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'payment_method', $input);
     $payment_method_id = mysqli_real_escape_string($conn, $payment_method_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".payment_method WHERE id = '$payment_method_id' AND deleted_at IS NULL LIMIT 1");
@@ -118,11 +118,8 @@ function updatePaymentMethod($conn, $payment_method_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".payment_method SET " . implode(', ', $updates) . " WHERE id = '$payment_method_id'")) {
-        jsonResponse(200, 'Payment method updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update payment method', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".payment_method SET " . implode(', ', $updates) . " WHERE id = '$payment_method_id'");
+    jsonResponse(200, 'Payment method updated successfully');
 }
 
 function deletePaymentMethod($conn, $payment_method_id, $username) {
@@ -136,19 +133,17 @@ function deletePaymentMethod($conn, $payment_method_id, $username) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".payment_method SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$payment_method_id'")) {
-        jsonResponse(200, 'Payment method deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete payment method', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".payment_method SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$payment_method_id'");
+    jsonResponse(200, 'Payment method deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.payment_method.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -156,7 +151,7 @@ if (!$company_id) {
     exit;
 }
 
-$payment_method_id = !empty($action) ? $action : null;
+$payment_method_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -169,14 +164,14 @@ try {
                 getDetailPaymentMethod($conn, $payment_method_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.payment_method.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updatePaymentMethod($conn, $payment_method_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.payment_method.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deletePaymentMethod($conn, $payment_method_id, $username);
@@ -190,7 +185,7 @@ try {
                 getAllPaymentMethods($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.payment_method.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

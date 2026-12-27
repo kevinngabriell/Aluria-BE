@@ -1,12 +1,10 @@
 <?php
 
+require_once __DIR__ . '/../helpers/purchase_spend.php'; // belanja: faktur dikurangi void dan retur, menurut tanggalnya
+
+// BE-RPT-04: semua nilai belanja dalam IDR (kurs faktur) dan sebelum PPN.
 function buildPurchaseSummary($conn, $company_id, $ytd_from, $ytd_to, $default_from, $default_to) {
-    $ytd_result = mysqli_query($conn, "SELECT COALESCE(SUM(pii.quantity * pii.unit_price), 0) AS total
-        FROM " . APP_SCHEMA . ".purchase_invoice pi
-        JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
-          AND pi.invoice_date BETWEEN '$ytd_from' AND '$ytd_to'");
-    $total_purchase_ytd = bcadd(mysqli_fetch_assoc($ytd_result)['total'], '0', 2);
+    $total_purchase_ytd = purchaseSpendTotal($conn, $company_id, $ytd_from, $ytd_to);
 
     // Cycle time — POs whose first receipt landed in the window, mean
     // days between po_date and that first purchase_receive.
@@ -22,14 +20,11 @@ function buildPurchaseSummary($conn, $company_id, $ytd_from, $ytd_to, $default_f
     $avg_cycle_time_days   = $avg_days !== null ? round((float)$avg_days, 1) : 0;
 
     $import_result = mysqli_query($conn, "SELECT
-            COALESCE(SUM(CASE WHEN LOWER(pty.type_name) LIKE '%import%' THEN pii.quantity * pii.unit_price ELSE 0 END), 0) AS import_total,
-            COALESCE(SUM(pii.quantity * pii.unit_price), 0) AS grand_total
-        FROM " . APP_SCHEMA . ".purchase_invoice pi
-        JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
-        LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id
-        LEFT JOIN " . APP_SCHEMA . ".purchase_type pty ON pty.id = po.type_id
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
-          AND pi.invoice_date BETWEEN '$default_from' AND '$default_to'");
+            COALESCE(SUM(CASE WHEN LOWER(pty.type_name) LIKE '%import%' THEN x.amount ELSE 0 END), 0) AS import_total,
+            COALESCE(SUM(x.amount), 0) AS grand_total
+        FROM " . purchaseSpendLinesSql($company_id, $default_from, $default_to) . " x
+        LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = x.purchase_order_id
+        LEFT JOIN " . APP_SCHEMA . ".purchase_type pty ON pty.id = po.type_id");
     $import_row           = mysqli_fetch_assoc($import_result);
     $import_total          = bcadd($import_row['import_total'], '0', 2);
     $grand_total            = bcadd($import_row['grand_total'], '0', 2);
@@ -48,15 +43,12 @@ function buildPurchaseMonthly($conn, $company_id, $monthly_from, $monthly_to) {
         $months[$ym] = ['month' => $ym, 'total_import' => '0.00', 'total_local' => '0.00'];
     }
 
-    $result = mysqli_query($conn, "SELECT DATE_FORMAT(pi.invoice_date, '%Y-%m') AS ym,
-            SUM(CASE WHEN LOWER(pty.type_name) LIKE '%import%' THEN pii.quantity * pii.unit_price ELSE 0 END) AS total_import,
-            SUM(CASE WHEN LOWER(pty.type_name) LIKE '%local%' THEN pii.quantity * pii.unit_price ELSE 0 END) AS total_local
-        FROM " . APP_SCHEMA . ".purchase_invoice pi
-        JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
-        LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = pi.purchase_order_id
+    $result = mysqli_query($conn, "SELECT DATE_FORMAT(x.date, '%Y-%m') AS ym,
+            SUM(CASE WHEN LOWER(pty.type_name) LIKE '%import%' THEN x.amount ELSE 0 END) AS total_import,
+            SUM(CASE WHEN LOWER(pty.type_name) LIKE '%local%' THEN x.amount ELSE 0 END) AS total_local
+        FROM " . purchaseSpendLinesSql($company_id, $monthly_from, $monthly_to) . " x
+        LEFT JOIN " . APP_SCHEMA . ".purchase_order po ON po.id = x.purchase_order_id
         LEFT JOIN " . APP_SCHEMA . ".purchase_type pty ON pty.id = po.type_id
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
-          AND pi.invoice_date BETWEEN '$monthly_from' AND '$monthly_to'
         GROUP BY ym LIMIT 100");
     while ($row = mysqli_fetch_assoc($result)) {
         if (isset($months[$row['ym']])) {
@@ -70,13 +62,10 @@ function buildPurchaseMonthly($conn, $company_id, $monthly_from, $monthly_to) {
 
 function buildPurchaseSupplierOrigin($conn, $company_id, $default_from, $default_to) {
     $result = mysqli_query($conn, "SELECT o.origin_name AS country,
-            SUM(pii.quantity * pii.unit_price) AS total
-        FROM " . APP_SCHEMA . ".purchase_invoice pi
-        JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
-        LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pi.supplier_id
+            SUM(x.amount) AS total
+        FROM " . purchaseSpendLinesSql($company_id, $default_from, $default_to) . " x
+        LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = x.supplier_id
         LEFT JOIN " . APP_SCHEMA . ".origin o ON o.id = s.supplier_origin_id
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
-          AND pi.invoice_date BETWEEN '$default_from' AND '$default_to'
         GROUP BY o.id, o.origin_name ORDER BY total DESC LIMIT 100");
 
     $rows = mysqli_fetch_all($result, MYSQLI_ASSOC);
@@ -86,13 +75,10 @@ function buildPurchaseSupplierOrigin($conn, $company_id, $default_from, $default
 }
 
 function buildPurchaseTopProducts($conn, $company_id, $default_from, $default_to) {
-    $result = mysqli_query($conn, "SELECT pii.product_name,
-            SUM(pii.quantity * pii.unit_price) AS total_purchase
-        FROM " . APP_SCHEMA . ".purchase_invoice pi
-        JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
-          AND pi.invoice_date BETWEEN '$default_from' AND '$default_to'
-        GROUP BY pii.product_name ORDER BY total_purchase DESC LIMIT 10");
+    $result = mysqli_query($conn, "SELECT MAX(x.product_name) AS product_name,
+            SUM(x.amount) AS total_purchase
+        FROM " . purchaseSpendLinesSql($company_id, $default_from, $default_to) . " x
+        GROUP BY COALESCE(x.product_id, x.product_name) ORDER BY total_purchase DESC LIMIT 10");
 
     $rows = mysqli_fetch_all($result, MYSQLI_ASSOC);
     foreach ($rows as &$row) $row['total_purchase'] = bcadd($row['total_purchase'], '0', 2);
@@ -102,12 +88,9 @@ function buildPurchaseTopProducts($conn, $company_id, $default_from, $default_to
 
 function buildPurchaseTopSuppliers($conn, $company_id, $default_from, $default_to) {
     $result = mysqli_query($conn, "SELECT s.supplier_name,
-            SUM(pii.quantity * pii.unit_price) AS total
-        FROM " . APP_SCHEMA . ".purchase_invoice pi
-        JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
-        LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = pi.supplier_id
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
-          AND pi.invoice_date BETWEEN '$default_from' AND '$default_to'
+            SUM(x.amount) AS total
+        FROM " . purchaseSpendLinesSql($company_id, $default_from, $default_to) . " x
+        LEFT JOIN " . APP_SCHEMA . ".supplier s ON s.id = x.supplier_id
         GROUP BY s.id, s.supplier_name ORDER BY total DESC LIMIT 10");
 
     $rows = mysqli_fetch_all($result, MYSQLI_ASSOC);
@@ -128,11 +111,12 @@ function getPurchaseAnalytics($conn, $company_id, $params) {
     $default_from = mysqli_real_escape_string($conn, $default_from);
     $default_to   = mysqli_real_escape_string($conn, $default_to);
 
-    jsonResponse(200, 'Purchase analytics found', [
+    // BE-94: mengembalikan data (bukan jsonResponse) supaya analytics/index.php bisa menyimpannya di cache.
+    return [
         'summary'         => buildPurchaseSummary($conn, $company_id, $ytd_from, $ytd_to, $default_from, $default_to),
         'monthly'         => buildPurchaseMonthly($conn, $company_id, $monthly_from, $monthly_to),
         'supplier_origin' => buildPurchaseSupplierOrigin($conn, $company_id, $default_from, $default_to),
         'top_products'    => buildPurchaseTopProducts($conn, $company_id, $default_from, $default_to),
         'top_suppliers'   => buildPurchaseTopSuppliers($conn, $company_id, $default_from, $default_to),
-    ]);
+    ];
 }

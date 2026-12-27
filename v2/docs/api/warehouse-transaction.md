@@ -30,6 +30,9 @@ List all warehouse transactions belonging to the authenticated company.
 | limit            | int    | No       | 10      | Items per page (max 100) |
 | transaction_type | string | No       | —       | Filter by `transaction_type`. Must be one of: `stock_in`, `stock_out`, `adjustment`, `transfer` — invalid values are silently ignored (no filter applied) |
 | customer_id      | string | No       | —       | Filter by `customer_id` |
+| product_id       | string | No       | —       | Hanya transaksi yang memuat item dengan `product_id` ini (FE-PAGE-05) |
+| include_items    | string | No       | —       | `1` = setiap transaksi menyertakan `items` (sudah difilter per produk bila `product_id` diisi), sehingga tidak perlu GET detail per transaksi |
+| limit            | string | No       | 15      | Angka (maks 15 per halaman) atau `all` (maks 5000; `pagination.truncated` = true bila terpotong) |
 
 #### Response `200 OK`
 

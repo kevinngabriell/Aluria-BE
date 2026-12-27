@@ -4,9 +4,10 @@
 > **Base URL:** `/api/v2/company`
 > **Auth:** All endpoints require `Authorization: Bearer <access_token>`
 
-Minimal, read-only. Returns the caller's own company — specifically `company_code`, which an employee
-needs to self-register via `/account/register` (there is no in-app "invite" flow; the owner shares this
-code manually). Full company-profile editing is a separate, not-yet-built concern.
+Minimal, read-only. Returns the caller's own company — `company_code`, which an employee needs to
+self-register via `/account/register` (there is no in-app "invite" flow; the owner shares this code
+manually), plus `company_name` and `company_address` for printed documents. Full company-profile
+editing is a separate, not-yet-built concern.
 
 ---
 
@@ -14,7 +15,7 @@ code manually). Full company-profile editing is a separate, not-yet-built concer
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/v2/company` | Get the caller's own company (`company_code`, `company_name`) |
+| GET | `/api/v2/company` | Get the caller's own company (`company_code`, `company_name`, `company_address`) |
 
 ---
 
@@ -28,7 +29,8 @@ code manually). Full company-profile editing is a separate, not-yet-built concer
   "status_message": "Company found",
   "data": {
     "company_code": "PTTEST1A2B",
-    "company_name": "PT Test"
+    "company_name": "PT Test",
+    "company_address": "Jl. Contoh No. 1, Jakarta"
   }
 }
 ```

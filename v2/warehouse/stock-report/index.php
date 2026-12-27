@@ -292,7 +292,7 @@ try {
         return;
     }
 
-    if ($action === 'export') {
+    if (route_action() === 'export') {
         exportStockReport($conn, $company_id, $_GET);
     } else {
         getStockReport($conn, $company_id, $_GET);

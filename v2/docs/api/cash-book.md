@@ -141,7 +141,10 @@ Transaction-level detail for a single bank account within a date range, includin
         "running_balance": -16044221.80
       }
     ],
+    "period_movement": 2500000,
     "closing_balance": -16044221.80,
+    "page_opening_balance": -18544221.80,
+    "page_closing_balance": -16044221.80,
     "pagination": {
       "total": 1,
       "page": 1,
@@ -178,8 +181,10 @@ Transaction-level detail for a single bank account within a date range, includin
 
 ## Notes
 
+- Voucher `finance_transaction` dalam IDR (v77): `amount` dikali `exchange_rate` voucher, dibulatkan 2 desimal, sama dengan baris bank di jurnal. Rekening IDR selalu memakai kurs 1, walaupun ada nilai `exchange_rate` yang tersimpan. Voucher lama tanpa kurs memakai 1 sampai di-backfill.
 - `signed_amount` is positive for cash in (debit) and negative for cash out (credit). For `finance_transaction` rows, direction comes from the linked [`finance_category.category_type`](finance-category.md) (`debit` or `credit`). For `finance_payment` rows, direction comes from which party settled: `customer_id` set → debit (cash received), `supplier_id` set → credit (cash paid out). Only `finance_payment` rows with a `bank_account_id` are included.
 - `reference_number` is `voucher_number` for `finance_transaction` rows and `invoice_number` for `finance_payment` rows. `description` is only populated for `finance_transaction` rows — always `null` for `finance_payment` rows. Since a `finance_transaction` can now split across multiple `account_code`s via its `details` (see the `finance-transaction` module doc), `description` is the comma-separated list of every account code name on that transaction's detail lines, e.g. `"Office Supplies Expense, Utilities Expense"` — not a single account name.
-- `opening_balance` is the sum of `signed_amount` for all transactions strictly before `date_from`; `closing_balance` = `opening_balance + period_movement` (list endpoint) or the final `running_balance` after the last listed transaction (detail endpoint) — both represent the same figure.
+- `opening_balance` is the sum of `signed_amount` for all transactions strictly before `date_from`; `closing_balance` = `opening_balance + period_movement` on both the list and the detail endpoint. It is the closing balance of the whole period, so it is the same on every page.
+- `page_opening_balance` and `page_closing_balance` (detail endpoint) are the running balance before the first row and after the last row of the requested page. On the last page `page_closing_balance` equals `closing_balance`.
 - The detail endpoint's `transactions` are ordered oldest to newest (`transaction_date ASC, created_at ASC`) so `running_balance` accumulates correctly; pagination applies to this transaction list, not to the opening/closing balance calculation (those are computed from the full unpaginated history/period).
 - This is a read-only reporting endpoint — no `POST`/`PUT`/`DELETE`. It is the v2 equivalent of v1's `getbukukas.php` / `BukuKasdocument.php` / `exportbukukas.php`, now including the `/export` Excel download.

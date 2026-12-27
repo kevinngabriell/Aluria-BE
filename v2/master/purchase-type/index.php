@@ -1,13 +1,15 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllPurchaseTypes($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -16,13 +18,11 @@ function getAllPurchaseTypes($conn, $params) {
         $where .= " AND pt.type_name LIKE '%$search%'";
     }
 
-    $from = APP_SCHEMA . ".purchase_type pt
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pt.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pt.updated_by";
+    $from = APP_SCHEMA . ".purchase_type pt";
 
     $result       = mysqli_query($conn, "SELECT pt.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY pt.type_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".purchase_type pt WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -40,6 +40,7 @@ function getAllPurchaseTypes($conn, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -48,6 +49,8 @@ function getAllPurchaseTypes($conn, $params) {
 }
 
 function createPurchaseType($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'purchase_type', $input);
     $required = ['type_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -87,22 +90,17 @@ function createPurchaseType($conn, $input, $username) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".purchase_type (id, type_name, vat_applicable, number_format, sequence_digits, created_by, created_at)
             VALUES ('$purchase_type_id', '$type_name', $vat_applicable, $number_format_sql, $sequence_digits, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Purchase type created successfully', ['purchase_type_id' => $purchase_type_id]);
-    } else {
-        jsonResponse(500, 'Failed to create purchase type', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Purchase type created successfully', ['purchase_type_id' => $purchase_type_id]);
 }
 
 function getDetailPurchaseType($conn, $purchase_type_id) {
     $purchase_type_id = mysqli_real_escape_string($conn, $purchase_type_id);
 
-    $from   = APP_SCHEMA . ".purchase_type pt
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pt.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = pt.updated_by";
+    $from   = APP_SCHEMA . ".purchase_type pt";
     $result = mysqli_query($conn, "SELECT pt.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE pt.id = '$purchase_type_id' AND pt.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Purchase type not found');
@@ -116,6 +114,8 @@ function getDetailPurchaseType($conn, $purchase_type_id) {
 }
 
 function updatePurchaseType($conn, $purchase_type_id, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'purchase_type', $input);
     $purchase_type_id = mysqli_real_escape_string($conn, $purchase_type_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_type WHERE id = '$purchase_type_id' AND deleted_at IS NULL LIMIT 1");
@@ -165,11 +165,8 @@ function updatePurchaseType($conn, $purchase_type_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_type SET " . implode(', ', $updates) . " WHERE id = '$purchase_type_id'")) {
-        jsonResponse(200, 'Purchase type updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update purchase type', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_type SET " . implode(', ', $updates) . " WHERE id = '$purchase_type_id'");
+    jsonResponse(200, 'Purchase type updated successfully');
 }
 
 function deletePurchaseType($conn, $purchase_type_id, $username) {
@@ -183,19 +180,17 @@ function deletePurchaseType($conn, $purchase_type_id, $username) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_type SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$purchase_type_id'")) {
-        jsonResponse(200, 'Purchase type deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete purchase type', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_type SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$purchase_type_id'");
+    jsonResponse(200, 'Purchase type deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.purchase_type.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -203,7 +198,7 @@ if (!$company_id) {
     exit;
 }
 
-$purchase_type_id = !empty($action) ? $action : null;
+$purchase_type_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -216,14 +211,14 @@ try {
                 getDetailPurchaseType($conn, $purchase_type_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.purchase_type.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updatePurchaseType($conn, $purchase_type_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.purchase_type.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deletePurchaseType($conn, $purchase_type_id, $username);
@@ -237,7 +232,7 @@ try {
                 getAllPurchaseTypes($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.purchase_type.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

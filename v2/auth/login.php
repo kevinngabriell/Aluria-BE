@@ -4,10 +4,16 @@ require_once __DIR__ . '/../helpers/auth_response.php';
 require_once __DIR__ . '/../helpers/rate_limit.php';
 require_once __DIR__ . '/../helpers/auth_log.php';
 require_once __DIR__ . '/../helpers/subscription.php';
+require_once __DIR__ . '/../helpers/email_verification.php';
+require_once __DIR__ . '/../helpers/login_guard.php';
+require_once __DIR__ . '/../helpers/password_timing.php';
+require_once __DIR__ . '/../helpers/whatsapp.php';
+require_once __DIR__ . '/../helpers/account_security.php';
+require_once __DIR__ . '/../helpers/login_notice.php';
+require_once __DIR__ . '/../helpers/session.php';
+require_once __DIR__ . '/../helpers/login_session.php';
+require_once __DIR__ . '/../helpers/owner_mfa.php';
 
-header('X-Content-Type-Options: nosniff');
-header('X-Frame-Options: DENY');
-header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
 function loginUser($conn, $input): void {
     // 1. Required field validation
@@ -24,50 +30,40 @@ function loginUser($conn, $input): void {
     $email    = strtolower(strip_tags(trim($input['email'])));
     $password = $input['password'];
 
-    // 3. IP rate limit — 20 requests per minute
+    // Registration caps the email at 50 characters (validateEmailAddress), so a longer one matches no account.
+    // Rejected before any DB work, so an oversized value is never written to the log (R2-BE-26).
+    if (strlen($email) > 50) {
+        authResponse(400, 'The email field must be a valid email address (max 50 characters).');
+        return;
+    }
+
+    // 3. IP rate limit — 20 requests per minute. Counted before any work, so a parallel burst cannot pass (R2-BE-26).
     $ip = getUserIP();
-    if (checkRateLimitByIP($conn, $ip, 'login', 20, 1)) {
+    if (consumeRateLimit($conn, 'login:ip:' . $ip, 20, 1)) {
         writeAuthLog($conn, 'login_failed', null, $email);
         authResponse(429, 'Too many login attempts. Please try again later.', 'RATE_002');
         return;
     }
 
-    // 4. Email rate limit — 5 failed per 15 minutes
-    if (checkRateLimitByEmail($conn, $email, 'login_failed', 5, 15)) {
+    // 4. Lockout per account + IP pair — 5 attempts per 15 minutes (R2-BE-42). The attempt is counted before
+    // the password is checked (R2-BE-26). A correct password gives the unit back (step 7). Another IP cannot
+    // lock the owner out of this account, and a password reset clears the count.
+    $pair_scope = loginPairScope($email, $ip);
+    if (consumeRateLimit($conn, $pair_scope, LOGIN_PAIR_MAX_FAILURES, LOGIN_PAIR_WINDOW_MINUTES)) {
+        // Tell the owner their account is being attacked (once per cooldown). The reply is the same
+        // whether or not the email exists, so this does not reveal accounts.
+        notifyAccountLockout($conn, $email, substr($ip, 0, 45));
         authResponse(429, 'Too many login attempts. Please try again in 15 minutes.', 'RATE_001');
         return;
     }
 
-    // 5. Look up user with company and subscription data
-    $stmt = $conn->prepare(
-        "SELECT u.user_id, u.username, u.email, u.first_name, u.last_name, u.password,
-                u.account_status, u.app_role_id, u.company_id, u.position_id, u.language,
-                c.company_name, c.status AS company_status,
-                p.position_name,
-                GREATEST(COALESCE(DATEDIFF(s.next_billing_date, NOW()), 0), 0) AS days_remaining
-         FROM " . CORE_SCHEMA . ".app_user u
-         JOIN " . CORE_SCHEMA . ".app_company c ON c.company_id = u.company_id
-         LEFT JOIN " . CORE_SCHEMA . ".app_position p ON p.position_id = u.position_id
-         LEFT JOIN " . CORE_SCHEMA . ".app_subscription s
-               ON s.app_company_id = u.company_id
-              AND s.app_id = u.app_id
-              AND s.subscription_status = 'active'
-         WHERE u.email = ? AND u.app_id = '" . APP_ID . "'
-         LIMIT 1"
-    );
+    // 5. Look up user with company and subscription data (shared with the owner OTP step, helpers/login_session.php)
+    $row = fetchLoginUser($conn, 'email', $email);
 
-    if (!$stmt) {
-        authResponse(500, 'An unexpected error occurred. Please try again.');
-        return;
-    }
-
-    $stmt->bind_param('s', $email);
-    $stmt->execute();
-    $row = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-
-    // 6. User not found — same message as wrong password (prevent enumeration)
+    // 6. User not found — same message as wrong password (prevent enumeration).
+    // The dummy verify takes as long as a real one, so timing does not reveal the email (BE-CORE-22).
     if (!$row) {
+        password_verify($password, DUMMY_BCRYPT_HASH);
         writeAuthLog($conn, 'login_failed', null, $email);
         authResponse(401, 'Invalid email or password', 'AUTH_001');
         return;
@@ -79,90 +75,40 @@ function loginUser($conn, $input): void {
         authResponse(401, 'Invalid email or password', 'AUTH_001');
         return;
     }
+    // Correct password: give back the unit taken in step 4, so only wrong guesses count toward the lock.
+    releaseRateLimit($conn, $pair_scope, LOGIN_PAIR_WINDOW_MINUTES);
 
-    // 8. Account status check
-    $account_status = $row['account_status'];
-    if ($account_status === 'pending') {
-        authResponse(401, 'Account is not verified yet', 'AUTH_002');
-        return;
-    }
-    if ($account_status === 'waiting_payment') {
-        authResponse(401, 'Account is pending payment verification', 'AUTH_003');
-        return;
-    }
-    if ($account_status === 'suspended') {
-        authResponse(403, 'Account has been suspended. Contact your administrator.', 'AUTH_004');
-        return;
-    }
-    if ($account_status === 'disabled') {
-        authResponse(403, 'Account has been disabled.', 'AUTH_005');
-        return;
-    }
-    if ($account_status !== 'verified') {
-        authResponse(403, 'Account is not active.', null);
+    // 7b–9b. Email verified, account/company status, trial (shared with SSO, see helpers/login_guard.php)
+    $block = loginBlockReason($conn, $row);
+    if ($block !== null) {
+        if ($block['log_event'] !== null) {
+            writeAuthLog($conn, $block['log_event'], $row['user_id'], $email);
+        }
+        authResponse($block['http'], $block['message'], $block['error_code']);
         return;
     }
 
-    // 9. Company status check
-    if ($row['company_status'] === 'inactive') {
-        authResponse(403, 'Your company account is not active.', 'AUTH_006');
+    // 10. Owner: second factor (D16). Nothing is signed in until the code is checked in
+    // auth/verify-login-otp.php. The token is not in this answer.
+    if (OWNER_MFA_ENABLED && isOwnerMfaRole($row['role_name'] ?? null)) {
+        $challenge = startOwnerMfaChallenge($conn, $row, $ip);
+        if ($challenge === null) {
+            authResponse(503, 'Could not send the verification code. Please try again later.', 'MFA_004');
+            return;
+        }
+        writeAuthLog($conn, 'login_mfa_sent', $row['user_id'], $email);
+        authResponse(200, 'Verification code sent. Enter it to finish signing in.', null, [
+            'mfa_required'     => true,
+            'mfa_challenge_id' => $challenge['challenge_id'],
+            'channel'          => $challenge['channel'],
+            'destination'      => $challenge['destination'],
+            'expires_in'       => $challenge['expires_in'],
+        ]);
         return;
     }
 
-    // 9b. Free trial over and not paid: block until the owner pays (see POST /subscription/owner-checkout).
-    if (isTrialLapsed($conn, $row['company_id'])) {
-        writeAuthLog($conn, 'login_trial_expired', $row['user_id'], $email);
-        authResponse(403, 'The free trial has ended. The account owner must pay to continue.', 'AUTH_007');
-        return;
-    }
-
-    // 10. Build JWT payload — 8 hours TTL per Aluria spec
-    $days_remaining = (int)$row['days_remaining'];
-    $claims         = [
-        'user_id'        => $row['user_id'],
-        'username'       => $row['username'],
-        'email'          => $row['email'],
-        'first_name'     => $row['first_name'],
-        'last_name'      => $row['last_name'],
-        'app_id'         => APP_ID,
-        'app_role_id'    => $row['app_role_id'],
-        'company_id'     => $row['company_id'],
-        'position_id'    => $row['position_id'],
-        'days_remaining' => $days_remaining,
-        'language'       => $row['language'] ?? 'id',
-    ];
-
-    $token = JWT::encode($claims, JWT::ACCESS_TTL);
-
-    // 11. Update last-login timestamp
-    $now  = date('Y-m-d H:i:s');
-    $stmt = $conn->prepare("UPDATE " . CORE_SCHEMA . ".app_user SET updated_at = ? WHERE user_id = ?");
-    if ($stmt) {
-        $stmt->bind_param('ss', $now, $row['user_id']);
-        $stmt->execute();
-        $stmt->close();
-    }
-
-    // 12. Audit log
-    writeAuthLog($conn, 'login_success', $row['user_id'], $email);
-
-    authResponse(200, 'Login successful', null, [
-        'token'   => $token,
-        'user'    => [
-            'user_id'       => $row['user_id'],
-            'first_name'    => $row['first_name'],
-            'last_name'     => $row['last_name'],
-            'email'         => $row['email'],
-            'position_id'   => $row['position_id'],
-            'position_name' => $row['position_name'],
-            'language'      => $row['language'] ?? 'id',
-        ],
-        'company' => [
-            'company_id'     => $row['company_id'],
-            'company_name'   => $row['company_name'],
-            'days_remaining' => $days_remaining,
-        ],
-    ]);
+    // 11–12. Session, httpOnly token cookie (D12), last login and audit (helpers/login_session.php).
+    completeLogin($conn, $row, $email, $ip, $_SERVER['HTTP_USER_AGENT'] ?? '');
 }
 
 try {

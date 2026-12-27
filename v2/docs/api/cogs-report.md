@@ -1,6 +1,6 @@
 # COGS Report API
 
-> **Last updated:** 2026-08-01 12:24:45 WIB
+> **Last updated:** 2026-12-27 WIB
 > **Base URL:** `/api/v2/cogs-report`
 > **Auth:** All endpoints require `Authorization: Bearer <access_token>`
 
@@ -23,8 +23,8 @@ Cost of goods sold and gross profit per product for the authenticated company ov
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| date_from | string (date) | No | First day of the current month | Filters `sales_profit.created_at >=` this date, start of day (`YYYY-MM-DD`) |
-| date_to   | string (date) | No | Today | Filters `sales_profit.created_at <=` this date, end of day (`YYYY-MM-DD`) |
+| date_from | string (date) | No | First day of the current month | Start of the period, inclusive (`YYYY-MM-DD`) |
+| date_to   | string (date) | No | Today | End of the period, inclusive (`YYYY-MM-DD`) |
 | page      | int | No | 1  | Page number |
 | limit     | int | No | 10 | Items per page (max 100) |
 
@@ -40,10 +40,12 @@ Cost of goods sold and gross profit per product for the authenticated company ov
     "data": [
       {
         "product_name": "Steel Rod 12mm",
+        "product_id": "915ac109-…",
         "quantity_sold": 500,
-        "revenue": 27500000,
-        "cogs": 25000000,
-        "gross_profit": 2500000,
+        "quantity_shipped": 500,
+        "revenue": "27500000.00",
+        "cogs": "25000000.00",
+        "gross_profit": "2500000.00",
         "margin_percent": 9.09
       }
     ],
@@ -54,10 +56,17 @@ Cost of goods sold and gross profit per product for the authenticated company ov
       "total_pages": 2
     },
     "summary": {
-      "total_revenue": 125000000,
-      "total_cogs": 100000000,
-      "total_gross_profit": 25000000,
+      "total_revenue": "125000000.00",
+      "total_cogs": "100000000.00",
+      "total_gross_profit": "25000000.00",
       "overall_margin_percent": 20.0
+    },
+    "ledger": {
+      "cogs": "100000000.00",
+      "difference": "0.00",
+      "hpp_method": "manual",
+      "inventory_adjusted_through": "2026-07-11",
+      "hpp_is_purchase_based": false
     }
   }
 }
@@ -88,8 +97,10 @@ Same as `GET /api/v2/cogs-report` — `date_from`, `date_to`. `page`/`limit` are
 
 ## Notes
 
-- Sourced from `sales_profit` + `sales_profit_item`, grouped by `sales_profit_item.product_name` (items have no `product_id` foreign key in this schema, so products are matched by name text).
-- `revenue = SUM(price * quantity)`, `cogs = SUM(landed_cost * quantity)`, `gross_profit = revenue - cogs`, `margin_percent = round(gross_profit / revenue * 100, 2)` (`0` if revenue is `0`).
+- `revenue` is invoiced sales before VAT in IDR: approved invoices on their invoice date, minus voids on the void date and approved returns on the return date. It is the same source as `GET /sales-report`.
+- `cogs` is the cost of goods that left the warehouse: deliveries, minus voided deliveries and sales returns, each on its stock movement date. Method `average`/`fifo` uses the cost locked at shipment; method `manual` uses the purchase cost of the shipped lots.
+- `quantity_sold` is the invoiced quantity and `quantity_shipped` the shipped quantity. They differ when goods are shipped and invoiced in different periods.
+- `ledger.cogs` is COGS in Profit & Loss for the same period, and `ledger.difference` is `ledger.cogs - summary.total_cogs`. With method `manual` the difference is zero once inventory is adjusted (see `period-adjustment.md`).
+- `sales_profit` documents are not used.
 - `summary` totals reflect the full unpaginated result set for the date range, not just the current page.
-- Filtered on `sales_profit.created_at` (record creation time) — `sales_profit` has no separate transaction/invoice date field, so this is the same field the dashboard's `profit_summary` widget already filters on.
 - This is a read-only reporting endpoint — no `POST`/`PUT`/`DELETE`.

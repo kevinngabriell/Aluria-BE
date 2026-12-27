@@ -23,7 +23,7 @@ Returns the role(s) that currently grant a given `permission_key`. Intended for 
 
 | Parameter | Type | Description |
 |---|---|---|
-| `permission_key` | string | The permission key to look up, e.g. `sales.so.create` |
+| `permission_key` | string | The permission key to look up, e.g. `sales_order.create` |
 
 #### Response `200 OK`
 
@@ -32,7 +32,7 @@ Returns the role(s) that currently grant a given `permission_key`. Intended for 
   "status_code": 200,
   "status_message": "Roles retrieved successfully",
   "data": {
-    "permission_key": "sales.so.create",
+    "permission_key": "sales_order.create",
     "label": "Create Sales Order",
     "roles": ["Business Owner", "Admin Sales"]
   }
@@ -71,12 +71,12 @@ Batch variant — resolves several `permission_key`s in a single round-trip. Unk
   "data": {
     "permissions": [
       {
-        "permission_key": "sales.so.create",
+        "permission_key": "sales_order.create",
         "label": "Create Sales Order",
         "roles": ["Business Owner", "Admin Sales"]
       },
       {
-        "permission_key": "sales.so.approve",
+        "permission_key": "sales_order.approve",
         "label": "Approve Sales Order",
         "roles": ["Business Owner"]
       }

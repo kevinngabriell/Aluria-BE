@@ -4,14 +4,58 @@ require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../connection/db.php';
 require_once __DIR__ . '/../helpers/notification.php';
 
-// module → [display table, id column doesn't vary, endpoint URL segment]
-const APPROVAL_MODULE_ENDPOINTS = [
-    'sales_order'         => 'sales-order',
-    'purchase_order'      => 'purchase-order',
-    'purchase_invoice'    => 'purchase-invoice',
-    'purchase_receive'    => 'purchase-receive',
-    'finance_transaction' => 'finance-transaction',
-    'finance_payment'     => 'finance-payment',
+// BE-NTF-03: setiap modul yang bisa di-approve lewat link. 'perm' = key yang dicek di case approve/reject
+// router modul (null = router tidak mengecek, fungsi approve yang memutuskan). 'finance' = fungsi menerima app_role_id.
+const APPROVAL_DISPATCH = [
+    'sales_order' => [
+        'file' => 'sales/sales-order/index.php', 'perm' => 'sales_order.approve', 'finance' => false,
+        'approve' => 'approveSalesOrder', 'reject' => 'rejectSalesOrder',
+    ],
+    'purchase_order' => [
+        'file' => 'purchase/purchase-order/index.php', 'perm' => 'purchase_order.approve', 'finance' => false,
+        'approve' => 'approvePurchaseOrder', 'reject' => 'rejectPurchaseOrder',
+    ],
+    'purchase_invoice' => [
+        'file' => 'purchase/purchase-invoice/index.php', 'perm' => 'purchase_invoice.approve', 'finance' => false,
+        'approve' => 'approvePurchaseInvoice', 'reject' => 'rejectPurchaseInvoice',
+    ],
+    'purchase_receive' => [
+        'file' => 'purchase/purchase-receive/index.php', 'perm' => 'purchase_receive.approve', 'finance' => false,
+        'approve' => 'approvePurchaseReceive', 'reject' => 'rejectPurchaseReceive',
+    ],
+    // R2-BE-112: dokumen penjualan dan retur. Retur hanya punya approve (tidak ada reject di modulnya).
+    'sales_invoice' => [
+        'file' => 'sales/sales-invoice/index.php', 'perm' => 'sales_invoice.approve', 'finance' => false,
+        'approve' => 'approveSalesInvoice', 'reject' => 'rejectSalesInvoice',
+    ],
+    'sales_delivery' => [
+        'file' => 'sales/sales-delivery/index.php', 'perm' => 'sales_delivery.approve', 'finance' => false,
+        'approve' => 'approveSalesDelivery', 'reject' => 'rejectSalesDelivery',
+    ],
+    'sales_sppb' => [
+        'file' => 'sales/sales-sppb/index.php', 'perm' => 'sales_sppb.approve', 'finance' => false,
+        'approve' => 'approveSalesSppb', 'reject' => 'rejectSalesSppb',
+    ],
+    'sales_profit' => [
+        'file' => 'sales/sales-profit/index.php', 'perm' => 'sales_profit.approve', 'finance' => false,
+        'approve' => 'approveSalesProfit', 'reject' => 'rejectSalesProfit',
+    ],
+    'sales_return' => [
+        'file' => 'sales/sales-return/index.php', 'perm' => 'sales_return.approve', 'finance' => false,
+        'approve' => 'approveSalesReturnFromLink', 'reject' => null,
+    ],
+    'purchase_return' => [
+        'file' => 'purchase/purchase-return/index.php', 'perm' => 'purchase_return.approve', 'finance' => false,
+        'approve' => 'approvePurchaseReturnFromLink', 'reject' => null,
+    ],
+    'finance_transaction' => [
+        'file' => 'finance/finance-transaction/index.php', 'perm' => null, 'finance' => true,
+        'approve' => 'approveFinanceTransaction', 'reject' => 'rejectFinanceTransaction',
+    ],
+    'finance_payment' => [
+        'file' => 'finance/finance-payment/index.php', 'perm' => null, 'finance' => true,
+        'approve' => 'approveFinancePayment', 'reject' => 'rejectFinancePayment',
+    ],
 ];
 
 function getApprovalToken($conn, $token, $company_id, $username) {
@@ -36,6 +80,73 @@ function getApprovalToken($conn, $token, $company_id, $username) {
     }
 
     return $row;
+}
+
+// R2-BE-112: nama pihak, total baris, jumlah item, dan 5 item pertama untuk halaman approval (dan WhatsApp).
+// Total SO = qty x harga satuan (sebelum pajak, SO tidak menyimpan total per baris). Total PO = kolom total per baris.
+function approvalPartyAndItems($conn, string $module, string $document_id, string $company_id): array {
+    $doc_sql = mysqli_real_escape_string($conn, $document_id);
+    $cid_sql = mysqli_real_escape_string($conn, $company_id);
+    $shape = approvalDocumentShape($module);
+    if ($shape === null) {
+        return ['party_name' => null, 'item_count' => 0, 'items_total' => null, 'items' => []];
+    }
+    $schema = APP_SCHEMA;
+    $items_table = $shape['items'];
+    $fk          = $shape['fk'];
+
+    $party_sql = str_replace(['{schema}', '{doc}', '{cid}'], [$schema, $doc_sql, $cid_sql], $shape['party']);
+    $party_result = mysqli_query($conn, $party_sql);
+    $party_row = $party_result ? mysqli_fetch_assoc($party_result) : null;
+
+    $total_expr = $shape['total'] !== null ? "COALESCE({$shape['total']}, 0) AS items_total" : 'NULL AS items_total';
+    $totals_result = mysqli_query($conn, "SELECT COUNT(*) AS item_count, $total_expr
+        FROM $schema.$items_table i WHERE i.$fk = '$doc_sql' AND i.deleted_at IS NULL");
+    $totals = $totals_result ? mysqli_fetch_assoc($totals_result) : ['item_count' => 0, 'items_total' => null];
+
+    $price_expr = $shape['price'] ?? 'NULL';
+    $items_result = mysqli_query($conn, "SELECT i.product_name, i.quantity, $price_expr AS unit_price
+        FROM $schema.$items_table i WHERE i.$fk = '$doc_sql' AND i.deleted_at IS NULL
+        ORDER BY i.created_at ASC LIMIT 5");
+
+    return [
+        'party_name'  => $party_row['party_name'] ?? null,
+        'item_count'  => (int)$totals['item_count'],
+        'items_total' => $totals['items_total'] !== null ? bcadd((string)$totals['items_total'], '0', 2) : null,
+        'items'       => $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [],
+    ];
+}
+
+/**
+ * R2-BE-112: bentuk tiap dokumen untuk halaman approval dan pesan WhatsApp.
+ *   party  : SELECT nama pihak (kolom party_name). Token {schema}, {doc}, {cid} diganti sebelum dipakai.
+ *   items  : tabel item; fk : kolom induk di tabel item.
+ *   total  : ekspresi jumlah nilai item (null bila item tidak punya nilai, mis. surat jalan).
+ *   price  : ekspresi harga satuan per item (null = tidak ada).
+ * Total SO sebelum pajak (SO tidak menyimpan total per baris). Total PO = kolom total per baris.
+ */
+function approvalDocumentShape(string $module): ?array {
+    $customer = "SELECT c.customer_name AS party_name FROM {schema}.%s d LEFT JOIN {schema}.customer c ON c.id = d.customer_id WHERE d.id = '{doc}' AND d.company_id = '{cid}' LIMIT 1";
+    $supplier = "SELECT s.supplier_name AS party_name FROM {schema}.%s d LEFT JOIN {schema}.supplier s ON s.id = d.supplier_id WHERE d.id = '{doc}' AND d.company_id = '{cid}' LIMIT 1";
+    return match ($module) {
+        'sales_order' => ['party' => sprintf($customer, 'sales_order'), 'items' => 'sales_order_item', 'fk' => 'sales_order_id',
+            'total' => 'SUM(i.quantity * i.unit_price)', 'price' => 'i.unit_price'],
+        'purchase_order' => ['party' => sprintf($supplier, 'purchase_order'), 'items' => 'purchase_order_item', 'fk' => 'purchase_order_id',
+            'total' => 'SUM(i.total)', 'price' => 'i.unit_price'],
+        'sales_invoice' => ['party' => sprintf($customer, 'sales_invoice'), 'items' => 'sales_invoice_item', 'fk' => 'sales_invoice_id',
+            'total' => 'SUM(i.quantity * i.unit_price)', 'price' => 'i.unit_price'],
+        'sales_delivery' => ['party' => sprintf($customer, 'sales_delivery'), 'items' => 'sales_delivery_item', 'fk' => 'sales_delivery_id',
+            'total' => null, 'price' => null],
+        'sales_sppb' => ['party' => sprintf($customer, 'sales_sppb'), 'items' => 'sales_sppb_item', 'fk' => 'sales_sppb_id',
+            'total' => null, 'price' => null],
+        'sales_profit' => ['party' => sprintf($customer, 'sales_profit'), 'items' => 'sales_profit_item', 'fk' => 'sales_profit_id',
+            'total' => 'SUM(i.quantity * i.price)', 'price' => 'i.price'],
+        'sales_return' => ['party' => sprintf($customer, 'sales_return'), 'items' => 'sales_return_item', 'fk' => 'sales_return_id',
+            'total' => 'SUM(i.amount)', 'price' => 'i.unit_price'],
+        'purchase_return' => ['party' => sprintf($supplier, 'purchase_return'), 'items' => 'purchase_return_item', 'fk' => 'purchase_return_id',
+            'total' => 'SUM(i.amount)', 'price' => 'i.unit_price'],
+        default => null,
+    };
 }
 
 function getApprovalDocumentSummary($conn, $source_module, $source_document_id, $company_id) {
@@ -85,6 +196,50 @@ function getApprovalDocumentSummary($conn, $source_module, $source_document_id, 
                     FROM " . APP_SCHEMA . ".finance_payment fp
                     WHERE fp.id = '$source_document_id' AND fp.company_id = '$company_id' AND fp.deleted_at IS NULL LIMIT 1");
             break;
+        // R2-BE-112: dokumen penjualan lain dan retur.
+        case 'sales_invoice':
+            $result = mysqli_query($conn, "SELECT si.id, si.invoice_display_number AS document_number, si.invoice_date AS document_date,
+                    ss.status_name, si.created_by, si.created_at
+                    FROM " . APP_SCHEMA . ".sales_invoice si
+                    LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = si.status_id
+                    WHERE si.id = '$source_document_id' AND si.company_id = '$company_id' AND si.deleted_at IS NULL LIMIT 1");
+            break;
+        case 'sales_delivery':
+            $result = mysqli_query($conn, "SELECT sd.id, sd.do_display_number AS document_number, sd.delivery_date AS document_date,
+                    ss.status_name, sd.created_by, sd.created_at
+                    FROM " . APP_SCHEMA . ".sales_delivery sd
+                    LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sd.status_id
+                    WHERE sd.id = '$source_document_id' AND sd.company_id = '$company_id' AND sd.deleted_at IS NULL LIMIT 1");
+            break;
+        case 'sales_sppb':
+            $result = mysqli_query($conn, "SELECT sp.id, sp.sppb_display_number AS document_number, sp.sppb_date AS document_date,
+                    ss.status_name, sp.created_by, sp.created_at
+                    FROM " . APP_SCHEMA . ".sales_sppb sp
+                    LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sp.status_id
+                    WHERE sp.id = '$source_document_id' AND sp.company_id = '$company_id' AND sp.deleted_at IS NULL LIMIT 1");
+            break;
+        case 'sales_profit':
+            $result = mysqli_query($conn, "SELECT spf.id, so.so_display_number AS document_number, DATE(spf.created_at) AS document_date,
+                    ss.status_name, spf.created_by, spf.created_at
+                    FROM " . APP_SCHEMA . ".sales_profit spf
+                    LEFT JOIN " . APP_SCHEMA . ".sales_order so ON so.id = spf.sales_order_id
+                    LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = spf.status_id
+                    WHERE spf.id = '$source_document_id' AND spf.company_id = '$company_id' AND spf.deleted_at IS NULL LIMIT 1");
+            break;
+        case 'sales_return':
+            $result = mysqli_query($conn, "SELECT sr.id, sr.return_display_number AS document_number, sr.return_date AS document_date,
+                    ss.status_name, sr.created_by, sr.created_at
+                    FROM " . APP_SCHEMA . ".sales_return sr
+                    LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sr.status_id
+                    WHERE sr.id = '$source_document_id' AND sr.company_id = '$company_id' AND sr.deleted_at IS NULL LIMIT 1");
+            break;
+        case 'purchase_return':
+            $result = mysqli_query($conn, "SELECT pr.id, pr.return_display_number AS document_number, pr.return_date AS document_date,
+                    ps.status_name, pr.created_by, pr.created_at
+                    FROM " . APP_SCHEMA . ".purchase_return pr
+                    LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = pr.status_id
+                    WHERE pr.id = '$source_document_id' AND pr.company_id = '$company_id' AND pr.deleted_at IS NULL LIMIT 1");
+            break;
         default:
             return null;
     }
@@ -93,6 +248,11 @@ function getApprovalDocumentSummary($conn, $source_module, $source_document_id, 
 
     $document = mysqli_fetch_assoc($result);
     $document['created_by_name'] = resolveDisplayName($conn, $document['created_by']);
+
+    // R2-BE-112: penyetuju perlu tahu pihak, total, dan isi dokumen tanpa membuka aplikasi.
+    if (approvalDocumentShape($source_module) !== null) {
+        $document = array_merge($document, approvalPartyAndItems($conn, $source_module, $source_document_id, $company_id));
+    }
 
     if (in_array($source_module, ['finance_transaction', 'finance_payment'], true)) {
         $owner_signed    = $document['approved_by_owner_id'] !== null;
@@ -135,46 +295,93 @@ function viewApproval($conn, $token, $company_id, $username) {
     ]);
 }
 
-// Approve/reject re-uses the exact same endpoint the normal UI calls
-// (Aluria-Notification-Module-Spec.md §4.4 point 6) via an internal HTTP
-// call carrying the caller's own bearer token — so audit trail/history stays
-// identical to approving through the form, with zero duplicated logic.
-function executeApproval($conn, $token, $sub_action, $input, $company_id, $username) {
+// BE-NTF-03: klaim token secara atomik SEBELUM endpoint approval dipanggil. Hanya satu request yang
+// bisa mengklaim (UPDATE ... WHERE used_at IS NULL, lalu cek affected_rows). Dua klik cepat atau dua
+// tab tidak bisa sama-sama mengeksekusi approval. Klaim dilepas lagi kalau approval gagal.
+function claimApprovalToken($conn, $token, $company_id, $username): bool {
+    $token_sql = mysqli_real_escape_string($conn, $token);
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".approval_action_token SET used_at = NOW()
+            WHERE id = '$token_sql' AND company_id = '$company_id' AND target_user_id = '$username'
+              AND used_at IS NULL AND deleted_at IS NULL AND expires_at > NOW()");
+    return mysqli_affected_rows($conn) === 1;
+}
+
+function releaseApprovalToken($conn, $token): void {
+    $token_sql = mysqli_real_escape_string($conn, $token);
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".approval_action_token SET used_at = NULL
+            WHERE id = '$token_sql'");
+}
+
+// BE-NTF-03: approve/reject dipanggil langsung di proses ini, tanpa HTTP ke diri sendiri (dulu curl ke
+// /api/v2/<modul>). Modul dimuat sebagai library (router-nya di-skip), lalu fungsi approve/reject-nya
+// dipanggil. Respons modul ditangkap sebagai InternalResponseSignal, jadi audit, notifikasi, dan kode
+// status tetap sama seperti jalur form.
+function runApprovalInternal(array $spec, string $sub_action, string $document_id, array $input, $conn,
+                             string $company_id, string $username, $app_role_id): array {
+    $GLOBALS['aluria_internal_call'] = true;
+    try {
+        require_once __DIR__ . '/../' . $spec['file'];
+
+        try {
+            if ($spec['perm'] !== null && !userHasPermission($conn, $app_role_id, $spec['perm'])) {
+                jsonResponse(403, "You do not have permission to $sub_action this record");
+            }
+            $fn = $spec[$sub_action] ?? null;
+            if (empty($fn)) {
+                jsonResponse(409, 'Aksi ini tidak tersedia untuk dokumen ini');
+            }
+            if ($spec['finance']) {
+                $fn($conn, $document_id, $input, $username, $app_role_id, $company_id);
+            } else {
+                $fn($conn, $document_id, $input, $username, $company_id);
+            }
+        } catch (Exception $e) {
+            handleModuleException($e);
+        }
+
+        jsonResponse(500, 'Approval produced no response');
+        return ['code' => 500, 'message' => 'Approval produced no response', 'data' => null];
+    } catch (InternalResponseSignal $signal) {
+        // Setiap jalur error di modul sudah rollback sebelum membalas. Ini jaring pengaman supaya
+        // klaim token dan invalidasi di bawah tidak ikut berada di transaksi yang masih terbuka.
+        if ($signal->status >= 400) {
+            mysqli_rollback($conn);
+        }
+        return ['code' => $signal->status, 'message' => $signal->responseMessage, 'data' => $signal->payload];
+    } finally {
+        $GLOBALS['aluria_internal_call'] = false;
+    }
+}
+
+function executeApproval($conn, $token, $sub_action, $input, $company_id, $username, $app_role_id) {
     $token_row = getApprovalToken($conn, $token, $company_id, $username);
 
-    $endpoint_segment = APPROVAL_MODULE_ENDPOINTS[$token_row['source_module']] ?? null;
-    if (!$endpoint_segment) {
+    $spec = APPROVAL_DISPATCH[$token_row['source_module']] ?? null;
+    if (!$spec) {
         jsonResponse(500, 'Unsupported source_module on this token');
         return;
     }
 
-    $url = "http://127.0.0.1/api/v2/$endpoint_segment/{$token_row['source_document_id']}/$sub_action";
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST  => 'PATCH',
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_HTTPHEADER     => [
-            'Content-Type: application/json',
-            'Authorization: ' . ($_SERVER['HTTP_AUTHORIZATION'] ?? ''),
-        ],
-        CURLOPT_POSTFIELDS => json_encode(['notes' => $input['notes'] ?? $input['reason'] ?? null]),
-        CURLOPT_TIMEOUT    => 15,
-    ]);
-    $response  = curl_exec($ch);
-    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    $decoded = json_decode($response, true);
-
-    if ($http_code >= 200 && $http_code < 300) {
-        $now = date('Y-m-d H:i:s');
-        mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".approval_action_token SET used_at = '$now'
-                WHERE id = '" . mysqli_real_escape_string($conn, $token) . "'");
-        invalidateApprovalTokens($conn, $token_row['source_module'], $token_row['source_document_id'], $token);
+    if (!claimApprovalToken($conn, $token, $company_id, $username)) {
+        jsonResponse(409, 'This approval link has already been used');
+        return;
     }
 
-    jsonResponse($http_code ?: 500, $decoded['status_message'] ?? 'Failed to reach approval endpoint', $decoded['data'] ?? []);
+    // approval_otp ikut diteruskan supaya MFA step-up (helpers/approval_step_up.php) bisa diselesaikan dari link.
+    $result = runApprovalInternal($spec, $sub_action, $token_row['source_document_id'], [
+        'notes'        => $input['notes'] ?? $input['reason'] ?? null,
+        'approval_otp' => $input['approval_otp'] ?? null,
+    ], $conn, $company_id, $username, $app_role_id);
+
+    if ($result['code'] >= 200 && $result['code'] < 300) {
+        // Token sudah terklaim di atas. Token lain untuk dokumen yang sama ikut ditutup.
+        invalidateApprovalTokens($conn, $token_row['source_module'], $token_row['source_document_id'], $token);
+    } else {
+        // Approval tidak terjadi, jadi klaim dilepas. Pengguna bisa mencoba lagi dengan link yang sama.
+        releaseApprovalToken($conn, $token);
+    }
+
+    jsonResponse($result['code'] ?: 500, $result['message'], $result['data'] ?? []);
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -182,15 +389,16 @@ function executeApproval($conn, $token, $sub_action, $input, $company_id, $usern
 $authUser   = requireAuth();
 $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
-$username   = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username   = currentActorId($authUser);
+$app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
     exit;
 }
 
-$token      = !empty($action) ? $action : null;
-$sub_action = $parts[4] ?? '';
+$token      = !empty(route_action()) ? route_action() : null;
+$sub_action = route_param(4);
 
 if (!$token) {
     jsonResponse(404, 'Route not found');
@@ -209,7 +417,7 @@ try {
     } elseif (in_array($sub_action, ['approve', 'reject'], true)) {
         if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
         $input = json_decode(file_get_contents('php://input'), true) ?? [];
-        executeApproval($conn, $token, $sub_action, $input, $company_id, $username);
+        executeApproval($conn, $token, $sub_action, $input, $company_id, $username, $app_role_id);
 
     } else {
         jsonResponse(404, 'Route not found');

@@ -1,13 +1,16 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/inline_image.php'; // BE-MST-08
 
 function getAllCompanySettingMenus($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -37,6 +40,7 @@ function getAllCompanySettingMenus($conn, $company_id, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -45,6 +49,8 @@ function getAllCompanySettingMenus($conn, $company_id, $params) {
 }
 
 function createCompanySettingMenu($conn, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'company_setting_menu', $input);
     $required = ['setting_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -61,11 +67,12 @@ function createCompanySettingMenu($conn, $input, $username, $company_id) {
 
     $setting_image = null;
     if (isset($input['setting_image']) && trim((string)$input['setting_image']) !== '') {
-        $setting_image = base64_decode($input['setting_image'], true);
-        if ($setting_image === false) {
-            jsonResponse(400, 'setting_image must be a valid base64 encoded string');
+        $image = decodeInlineImage($input['setting_image'], 'setting_image');
+        if (isset($image['error'])) {
+            jsonResponse($image['code'], $image['error']);
             return;
         }
+        $setting_image = $image['data'];
     }
 
     $company_setting_menu_id = generateUUID();
@@ -75,20 +82,12 @@ function createCompanySettingMenu($conn, $input, $username, $company_id) {
         "INSERT INTO " . APP_SCHEMA . ".company_setting_menu (id, company_id, setting_image, setting_name, setting_caption, created_by, created_at)
          VALUES (?, ?, ?, ?, " . $setting_caption_sql . ", ?, ?)"
     );
-    if (!$stmt) {
-        jsonResponse(500, 'Failed to create company setting menu', safeDbError($conn));
-        return;
-    }
 
     $stmt->bind_param('sssss', $company_setting_menu_id, $company_id, $setting_image, $setting_name, $username, $now);
 
-    if ($stmt->execute()) {
-        $stmt->close();
-        jsonResponse(201, 'Company setting menu created successfully', ['company_setting_menu_id' => $company_setting_menu_id]);
-    } else {
-        $stmt->close();
-        jsonResponse(500, 'Failed to create company setting menu', safeDbError($conn));
-    }
+    $stmt->execute();
+    $stmt->close();
+    jsonResponse(201, 'Company setting menu created successfully', ['company_setting_menu_id' => $company_setting_menu_id]);
 }
 
 function getDetailCompanySettingMenu($conn, $company_setting_menu_id, $company_id) {
@@ -115,6 +114,8 @@ function getDetailCompanySettingMenu($conn, $company_setting_menu_id, $company_i
 }
 
 function updateCompanySettingMenu($conn, $company_setting_menu_id, $input, $username, $company_id) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'company_setting_menu', $input);
     $company_setting_menu_id = mysqli_real_escape_string($conn, $company_setting_menu_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".company_setting_menu WHERE id = '$company_setting_menu_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
@@ -128,11 +129,12 @@ function updateCompanySettingMenu($conn, $company_setting_menu_id, $input, $user
     if (array_key_exists('setting_image', $input)) {
         $setting_image = null;
         if ($input['setting_image'] !== null && trim((string)$input['setting_image']) !== '') {
-            $setting_image = base64_decode($input['setting_image'], true);
-            if ($setting_image === false) {
-                jsonResponse(400, 'setting_image must be a valid base64 encoded string');
+            $image = decodeInlineImage($input['setting_image'], 'setting_image');
+            if (isset($image['error'])) {
+                jsonResponse($image['code'], $image['error']);
                 return;
             }
+            $setting_image = $image['data'];
         }
 
         $setting_name_sql = isset($input['setting_name'])
@@ -155,20 +157,12 @@ function updateCompanySettingMenu($conn, $company_setting_menu_id, $input, $user
              SET setting_image = ?, setting_name = $setting_name_sql, setting_caption = $setting_caption_sql, updated_by = ?, updated_at = ?
              WHERE id = ? AND company_id = ?"
         );
-        if (!$stmt) {
-            jsonResponse(500, 'Failed to update company setting menu', safeDbError($conn));
-            return;
-        }
 
         $stmt->bind_param('sssss', $setting_image, $username, $now, $company_setting_menu_id, $company_id);
 
-        if ($stmt->execute()) {
-            $stmt->close();
-            jsonResponse(200, 'Company setting menu updated successfully');
-        } else {
-            $stmt->close();
-            jsonResponse(500, 'Failed to update company setting menu', safeDbError($conn));
-        }
+        $stmt->execute();
+        $stmt->close();
+        jsonResponse(200, 'Company setting menu updated successfully');
         return;
     }
 
@@ -195,11 +189,8 @@ function updateCompanySettingMenu($conn, $company_setting_menu_id, $input, $user
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".company_setting_menu SET " . implode(', ', $updates) . " WHERE id = '$company_setting_menu_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Company setting menu updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update company setting menu', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".company_setting_menu SET " . implode(', ', $updates) . " WHERE id = '$company_setting_menu_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Company setting menu updated successfully');
 }
 
 function deleteCompanySettingMenu($conn, $company_setting_menu_id, $username, $company_id) {
@@ -213,11 +204,8 @@ function deleteCompanySettingMenu($conn, $company_setting_menu_id, $username, $c
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".company_setting_menu SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$company_setting_menu_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Company setting menu deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete company setting menu', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".company_setting_menu SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$company_setting_menu_id' AND company_id = '$company_id'");
+    jsonResponse(200, 'Company setting menu deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -225,7 +213,7 @@ function deleteCompanySettingMenu($conn, $company_setting_menu_id, $username, $c
 $authUser    = requireAuth();
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -233,13 +221,16 @@ if (!$company_id) {
     exit;
 }
 
-$company_setting_menu_id = !empty($action) ? $action : null;
-$sub_action              = $parts[4] ?? '';
+$company_setting_menu_id = !empty(route_action()) ? route_action() : null;
+$sub_action              = route_param(4);
 
 try {
     $conn = getConn();
     $company_id = mysqli_real_escape_string($conn, $company_id);
     $username = mysqli_real_escape_string($conn, $username);
+
+    // GET (list, detail, details) needs master.company_setting.view. Writes keep master.company_setting.manage below.
+    requireMasterView($conn, $app_role_id, 'master.company_setting.view', $method);
 
     if ($company_setting_menu_id && $sub_action === 'details') {
         require __DIR__ . '/details.php';

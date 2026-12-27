@@ -5,10 +5,66 @@ require_once __DIR__ . '/../connection/db.php';
 require_once __DIR__ . '/../helpers/notification.php';
 require_once __DIR__ . '/../helpers/audit_log.php';
 require_once __DIR__ . '/../helpers/permission.php';
+require_once __DIR__ . '/../helpers/national_holiday_import.php';
 
 const NOTIFICATION_WORKING_DAYS_KEY               = 'notification.working_days';
 const NOTIFICATION_VALID_DAYS                     = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
 const NOTIFICATION_USER_SETTING_MANAGE_PERMISSION = 'notification.user_setting.manage';
+// Holiday nasional (company_id IS NULL) berlaku untuk semua tenant, jadi hanya admin platform yang boleh
+// membuat atau menghapusnya. Key yang sama dipakai master global (BE-NTF-05, MED-24).
+const NOTIFICATION_PLATFORM_HOLIDAY_PERMISSION = 'platform.master.manage';
+
+function isValidHolidayDate($value): bool {
+    if (!is_string($value)) return false;
+    // Round-trip check: createFromFormat rolls invalid dates such as 2026-02-30 over, so the formatted result differs.
+    $date = DateTime::createFromFormat('Y-m-d', $value);
+    return $date !== false && $date->format('Y-m-d') === $value;
+}
+
+// Impor libur nasional + cuti bersama sebagai data global (company_id NULL). Hanya admin platform.
+// Body: { "year": 2027, "holidays": [ { "holiday_date": "2027-01-01", "label": "Libur Nasional: ..." } ] }
+function importNationalHolidaysEndpoint($conn, $input, $username, $app_role_id) {
+    if (!userHasPermission($conn, $app_role_id, NOTIFICATION_PLATFORM_HOLIDAY_PERMISSION)) {
+        jsonResponse(403, 'Impor libur nasional hanya bisa dilakukan oleh admin platform');
+        return;
+    }
+    $year     = isset($input['year']) ? (int)$input['year'] : 0;
+    $holidays = $input['holidays'] ?? null;
+    if ($year < 2000 || $year > 2200) {
+        jsonResponse(400, 'year must be a valid 4-digit year');
+        return;
+    }
+    if (!is_array($holidays) || count($holidays) === 0) {
+        jsonResponse(400, 'holidays must be a non-empty array');
+        return;
+    }
+    $rows = [];
+    foreach ($holidays as $h) {
+        if (!is_array($h)) {
+            jsonResponse(400, 'each holiday must be an object with holiday_date and label');
+            return;
+        }
+        $rows[] = [
+            'holiday_date' => isset($h['holiday_date']) && is_string($h['holiday_date']) ? $h['holiday_date'] : '',
+            'label'        => isset($h['label']) && is_string($h['label']) ? $h['label'] : '',
+        ];
+    }
+    try {
+        $result = importNationalHolidays($conn, $year, $rows, $username);
+    } catch (InvalidArgumentException $e) {
+        jsonResponse(400, $e->getMessage());
+        return;
+    }
+    jsonResponse(201, 'National holidays imported', ['inserted' => $result['inserted'], 'skipped' => $result['skipped']]);
+}
+
+// Daftar tahun yang punya hari libur untuk company ini (termasuk libur nasional), terbaru dulu.
+function getPublicHolidayYears($conn, $company_id) {
+    $result = mysqli_query($conn, "SELECT DISTINCT YEAR(holiday_date) AS year FROM " . APP_SCHEMA . ".public_holiday
+            WHERE (company_id = '$company_id' OR company_id IS NULL) AND deleted_at IS NULL ORDER BY year DESC");
+    $years = $result ? array_map(fn($row) => (int)$row['year'], mysqli_fetch_all($result, MYSQLI_ASSOC)) : [];
+    jsonResponse(200, 'Public holiday years found', $years);
+}
 
 function getAllPublicHolidays($conn, $company_id, $params) {
     $where = "(company_id = '$company_id' OR company_id IS NULL) AND deleted_at IS NULL";
@@ -21,7 +77,7 @@ function getAllPublicHolidays($conn, $company_id, $params) {
     jsonResponse(200, 'Public holidays found', $result ? mysqli_fetch_all($result, MYSQLI_ASSOC) : []);
 }
 
-function createPublicHoliday($conn, $input, $username, $company_id) {
+function createPublicHoliday($conn, $input, $username, $company_id, $app_role_id) {
     $required = ['holiday_date', 'label'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || trim($input[$field]) === '') {
@@ -29,10 +85,20 @@ function createPublicHoliday($conn, $input, $username, $company_id) {
             return;
         }
     }
+    if (!isValidHolidayDate($input['holiday_date'])) {
+        jsonResponse(400, 'holiday_date must be a valid date in YYYY-MM-DD format');
+        return;
+    }
+
+    // Default is company-specific. Only an explicit company_specific=false (national holiday) needs platform rights.
+    $company_scope = !array_key_exists('company_specific', $input) || !empty($input['company_specific']);
+    if (!$company_scope && !userHasPermission($conn, $app_role_id, NOTIFICATION_PLATFORM_HOLIDAY_PERMISSION)) {
+        jsonResponse(403, 'Holiday nasional hanya bisa dibuat oleh admin platform');
+        return;
+    }
 
     $holiday_date = mysqli_real_escape_string($conn, $input['holiday_date']);
     $label        = mysqli_real_escape_string($conn, trim($input['label']));
-    $company_scope = !empty($input['company_specific']);
 
     $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".public_holiday
             WHERE holiday_date = '$holiday_date' AND " . ($company_scope ? "company_id = '$company_id'" : 'company_id IS NULL') . " AND deleted_at IS NULL LIMIT 1");
@@ -45,32 +111,32 @@ function createPublicHoliday($conn, $input, $username, $company_id) {
     $now            = date('Y-m-d H:i:s');
     $company_id_sql = $company_scope ? "'$company_id'" : 'NULL';
 
-    if (mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".public_holiday (id, company_id, holiday_date, label, created_by, created_at)
-            VALUES ('$id', $company_id_sql, '$holiday_date', '$label', '$username', '$now')")) {
-        insertAuditLog($conn, $company_id, 'public_holiday', $id, 'created', $username);
-        jsonResponse(201, 'Public holiday created successfully', ['id' => $id]);
-    } else {
-        jsonResponse(500, 'Failed to create public holiday', safeDbError($conn));
-    }
+    mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".public_holiday (id, company_id, holiday_date, label, created_by, created_at)
+            VALUES ('$id', $company_id_sql, '$holiday_date', '$label', '$username', '$now')");
+    insertAuditLog($conn, $company_id, 'public_holiday', $id, 'created', $username);
+    jsonResponse(201, 'Public holiday created successfully', ['id' => $id]);
 }
 
-function deletePublicHoliday($conn, $holiday_id, $username, $company_id) {
+function deletePublicHoliday($conn, $holiday_id, $username, $company_id, $app_role_id) {
     $holiday_id = mysqli_real_escape_string($conn, $holiday_id);
 
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".public_holiday
+    $check = mysqli_query($conn, "SELECT company_id FROM " . APP_SCHEMA . ".public_holiday
             WHERE id = '$holiday_id' AND (company_id = '$company_id' OR company_id IS NULL) AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
+    $row = $check ? mysqli_fetch_assoc($check) : null;
+    if (!$row) {
         jsonResponse(404, 'Public holiday not found');
+        return;
+    }
+    // A tenant may delete only its own holidays. A national one (company_id NULL) needs platform rights.
+    if ($row['company_id'] === null && !userHasPermission($conn, $app_role_id, NOTIFICATION_PLATFORM_HOLIDAY_PERMISSION)) {
+        jsonResponse(403, 'Holiday nasional hanya bisa dihapus oleh admin platform');
         return;
     }
 
     $now = date('Y-m-d H:i:s');
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".public_holiday SET deleted_at = '$now' WHERE id = '$holiday_id'")) {
-        insertAuditLog($conn, $company_id, 'public_holiday', $holiday_id, 'deleted', $username);
-        jsonResponse(200, 'Public holiday deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete public holiday', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".public_holiday SET deleted_at = '$now' WHERE id = '$holiday_id'");
+    insertAuditLog($conn, $company_id, 'public_holiday', $holiday_id, 'deleted', $username);
+    jsonResponse(200, 'Public holiday deleted successfully');
 }
 
 function getWorkingDays($conn, $company_id) {
@@ -143,7 +209,7 @@ function updateWhatsAppOptOut($conn, $target_user_id, $input, $username, $compan
 $authUser    = requireAuth();
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -151,8 +217,8 @@ if (!$company_id) {
     exit;
 }
 
-$setting    = !empty($action) ? $action : null;
-$sub_action = $parts[4] ?? null;
+$setting    = !empty(route_action()) ? route_action() : null;
+$sub_action = route_param_or_null(4);
 
 try {
     $conn = getConn();
@@ -162,21 +228,28 @@ try {
     if ($setting === 'public-holidays') {
         switch ($method) {
             case 'GET':
+                if ($sub_action === 'years') {
+                    getPublicHolidayYears($conn, $company_id);
+                }
                 getAllPublicHolidays($conn, $company_id, $_GET);
                 break;
             case 'POST':
+                $input = json_decode(file_get_contents('php://input'), true) ?? [];
+                if ($sub_action === 'national-import') {
+                    importNationalHolidaysEndpoint($conn, $input, $username, $app_role_id);
+                    break;
+                }
                 if (!userHasPermission($conn, $app_role_id, 'notification.settings.manage')) {
                     jsonResponse(403, 'You do not have permission to manage notification settings');
                 }
-                $input = json_decode(file_get_contents('php://input'), true) ?? [];
-                createPublicHoliday($conn, $input, $username, $company_id);
+                createPublicHoliday($conn, $input, $username, $company_id, $app_role_id);
                 break;
             case 'DELETE':
                 if (!userHasPermission($conn, $app_role_id, 'notification.settings.manage')) {
                     jsonResponse(403, 'You do not have permission to manage notification settings');
                 }
                 if (!$sub_action) { jsonResponse(400, 'Holiday id is required'); }
-                deletePublicHoliday($conn, $sub_action, $username, $company_id);
+                deletePublicHoliday($conn, $sub_action, $username, $company_id, $app_role_id);
                 break;
             default:
                 methodNotAllowed(['GET', 'POST', 'DELETE']);

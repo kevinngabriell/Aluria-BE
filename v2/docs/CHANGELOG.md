@@ -7,6 +7,114 @@ Intended audience: frontend developers.
 
 ---
 
+## [2026-12-27 WIB] — Penyesuaian akhir bulan, HPP, dan syarat tutup periode
+
+### Added
+- `GET /period-adjustment` dan `POST /period-adjustment/{closing-rate,inventory,fx}`: penyesuaian persediaan (metode HPP manual) dan revaluasi saldo valas. Lihat `docs/api/period-adjustment.md`.
+- `GET /cogs-report`: `quantity_shipped`, dan `ledger` yang membandingkan HPP laporan dengan HPP di Laba Rugi.
+- `GET /profit-loss`: `inventory_adjusted_through`.
+- `GET /month-end`: cek baru untuk bulan yang belum berakhir, bulan sebelumnya yang masih terbuka, pembayaran, voucher dan usulan jurnal yang belum final, persediaan, dan revaluasi valas. Key `draft_documents` hanya muncul kalau tidak ada dokumen tertunda; selain itu satu key `draft_<tabel>` per jenis dokumen.
+- `GET /vat-report`: status rincian faktur `Koreksi` untuk faktur bulan lain yang PPN-nya dikoreksi di rentang ini.
+
+### Changed
+- **Breaking:** `POST /accounting-period` dengan `status: "closed"` ditolak (409) selama checklist tutup bulan masih punya `fail`.
+- **Breaking:** `PATCH /purchase-receive/{id}/approve` untuk PO mata uang asing butuh `kurs` di semua metode HPP. Isi lewat `POST` atau `PUT /purchase-receive`.
+- `GET /cogs-report`, `profit_summary` di `/dashboard`, `/analytics/finance`, dan margin di `/analytics/overview`: pendapatan dari faktur dan HPP dari barang yang keluar gudang, bukan dari dokumen Sales Profit.
+- `PUT /landed-cost-setting` dari `manual` ke `average`/`fifo` memposting saldo awal persediaan (`inventory_opening_journals`).
+- Retur penjualan pada metode manual menyimpan harga beli lot yang dulu dikirim.
+- Revaluasi piutang/utang valas: jurnal pembaliknya memakai `source_module` `fx_revaluation_subledger_rev`. Sebelumnya revaluasi selalu gagal diposting.
+
+## [2026-12-27 WIB] — Piutang & Hutang per tanggal, omset, Rekonsiliasi Bank, dan kas dashboard
+
+### Changed
+- `GET /ar-ap-report` dengan `as_of` lampau: invoice dan pembayaran yang di-void setelah tanggal itu tetap dihitung, dan retur sesudahnya belum mengurangi tagihan. Totalnya sama dengan Buku Besar di tanggal yang sama.
+- Omset (`GET /sales-report`, `/dashboard`, `/analytics/overview`, `/analytics/sales`, `/sales-target`): faktur dihitung di bulan fakturnya, void menjadi pengurang di bulan void. `summary.total_invoices` sekarang termasuk faktur yang kemudian di-void.
+- Belanja pembelian (`/analytics/purchase`, `purchase_spend` di `/analytics/overview`, `top_suppliers` di `/dashboard`): faktur dihitung di bulan fakturnya, void dan retur menjadi pengurang di bulannya masing-masing. Nilai satu baris bisa negatif.
+- Rekap harian (WhatsApp/notifikasi): piutang dan hutang yang segera jatuh tempo memakai sumber yang sama dengan `GET /ar-ap-report`.
+- `GET /bank-reconciliation/book-items`: mutasi sama dengan Buku Kas. Pembayaran valas di rekening IDR tampil dalam rupiah. Dokumen yang di-void tampil sebagai baris asli dan baris pembalik, dan jurnal pembalikan otomatis ikut tampil. Baris pembalik dicocokkan dengan `document_type` `general_journal`.
+- `GET /dashboard`: `cash_position.total_cash` dihitung dari semua rekening. `accounts` paling banyak 100 rekening, yang bersaldo lebih dulu. `neraca_snapshot` dan `buku_besar_summary` tidak lagi menghitung jurnal bertanggal setelah hari ini.
+
+### Added
+- `GET /sales-report`: `summary.invoice_omset`, `void_omset`, `return_omset`, `voided_invoices`, dan `total_returns`.
+- `GET /bank-reconciliation/book-items`: `total` dan `currency_code`.
+- `GET /dashboard`: `cash_position.total_accounts`.
+- `GET /ar-ap-report`: `summary.fx_revaluation` `{ receivables, payables }`, selisih kurs dari jurnal revaluasi yang berlaku di tanggal `as_of`. Juga ada di ekspor.
+
+## [2026-12-27 WIB] — PPN 11/12 selalu 11%, diskon pelanggan mengurangi penjualan
+
+### Changed
+- Faktur penjualan dari SO dengan PPN 11/12 selalu dihitung efektif 11%, apa pun `sales_invoice_tax_method` perusahaan. Faktur yang sudah diposting dengan 12% tidak berubah sampai dikoreksi dengan `scripts/correct_sales_ppn_11_12.php`.
+- `GET /sales-invoice/{id}`: `tax_method` adalah metode yang benar-benar dipakai untuk faktur itu.
+- Diskon pelunasan pelanggan diposting ke akun Potongan Penjualan (kontra pendapatan), bukan akun beban. `POST` dan `PUT /finance-payment` tidak lagi menolak diskon pelanggan saat akun default diskon belum diatur. Aturan untuk supplier tetap.
+
+### Added
+- `GET /sales-invoice/{id}`: `items[].effective_tax` (string, persen), tarif yang benar-benar dikenakan. Pakai field ini untuk menghitung dan menampilkan PPN baris, bukan `items[].tax`.
+- `source_module` baru di Jurnal Umum: `sales_invoice_tax_correction`, `finance_payment_discount_reclass`, dan `finance_payment_discount_reclass_void`. Hanya ditulis oleh skrip koreksi.
+
+## [2026-12-27 WIB] — Perbaikan rumus laporan: Buku Besar, Buku Kas, Neraca Saldo, Anggaran, Rekap PPN, Perbandingan
+
+### Changed
+- **Breaking:** `GET /budget/vs-actual`: `totals` sekarang `{ revenue, expense, profit }`, masing-masing berisi `{ budget, actual, variance }`. Field lama `totals.budget`, `totals.actual`, dan `totals.variance` dihapus, karena menjumlahkan pendapatan dengan beban. FE dan BE harus dirilis bersamaan.
+- `GET /general-ledger/{id}` dan `GET /cash-book/{id}`: `closing_balance` adalah saldo akhir periode dan sama di semua halaman. Sebelumnya nilainya saldo berjalan di baris terakhir halaman yang dibuka.
+- `GET /trial-balance`: `debit` dan `credit` adalah jumlah mutasi debit dan kredit periode, tidak saling dikurangi. Akun pendapatan dan beban mulai dari nol tiap 1 Januari, sama dengan Buku Besar.
+- `GET /vat-report`: `dpp` bertanda, searah dengan PPN. Retur bernilai negatif, dan faktur void bernilai negatif di bulan void. Faktur yang terbit dan di-void dalam rentang yang sama bernilai nol. DPP di e-Faktur tidak berubah.
+- Laporan dengan perbandingan periode: `pct` bernilai `null` bila angka periode pembanding nol atau negatif. Selisih nominal tetap dikirim.
+
+### Added
+- `GET /general-ledger/{id}` dan `GET /cash-book/{id}`: `period_movement`, `page_opening_balance`, dan `page_closing_balance`.
+- `GET /general-ledger`: `retained_earnings`, baris virtual laba (rugi) sebelum 1 Januari tahun `date_from`. Bernilai `null` bila nol.
+- `GET /trial-balance`: `is_virtual` per baris. Baris Laba Ditahan bernilai `true` dan `account_code_id`-nya `null`, jadi tidak bisa dibuka ke Buku Besar.
+- `GET /vat-report`: `totals.dpp_keluaran` dan `totals.dpp_masukan`, serta nomor faktur pajak untuk faktur pembelian dan retur pembelian.
+
+## [2026-12-24 WIB] — Daftar pembayaran: sembunyikan baris baseline
+
+### Changed
+- `GET /finance-payment` (daftar penerimaan/pembayaran mitra) hanya mengembalikan baris yang punya `payment_date`. Baris baseline tagihan (dibuat saat invoice di-approve, tanpa tanggal bayar) tidak lagi muncul sebagai pembayaran dengan nilai Rp 0. `total` ikut berkurang.
+
+## [2026-12-24 WIB] — Outstanding invoice customer: kurs dan mata uang
+
+### Added
+- `GET /finance-payment/outstanding-invoices?customer_id=` menambah `kurs`, `currency_code`, dan `currency_name` per invoice, dari sales invoice. Sebelumnya field ini hanya ada untuk supplier, sehingga halaman penerimaan piutang tidak bisa mengisi kurs per invoice.
+
+## [2026-12-24 WIB] — Lookup supplier/customer: payable vs menunggu approval
+
+### Added
+- `GET /lookup/supplier` dan `GET /lookup/customer` menambah `payable_amount` (number) dan `has_payable_outstanding` (boolean). Hanya invoice yang bisa dibayar sekarang, yaitu outstanding tanpa pembayaran `draft`, `submitted`, atau `partially_approved`.
+- `outstanding_amount` dan `has_outstanding` tidak berubah: tetap semua tagihan terbuka, sesuai laporan AR/AP.
+
+### Changed
+- `sort=outstanding` mengurutkan partner dengan `payable_amount > 0` lebih dulu, lalu yang hanya punya tagihan menunggu approval, lalu sisanya menurut nama.
+
+## [2026-12-24 WIB] — Outstanding invoices: pisahkan yang menunggu approval
+
+### Changed
+- `GET /finance-payment/outstanding-invoices` tidak lagi memasukkan invoice yang punya pembayaran berstatus `draft`, `submitted`, atau `partially_approved` (belum disetujui). Sebelumnya invoice itu tetap muncul, lalu submit ditolak dengan "sisa tagihan 0.00".
+- Invoice tersebut dikirim di field baru `pending_approval`: `[{ invoice_number, pending_amount }]`, dengan `pending_amount` = paid + diskon yang menunggu approval. Field `data` berisi invoice yang benar-benar bisa dibayar.
+
+### Frontend
+- Tampilkan `pending_approval` sebagai pemberitahuan, supaya user tahu kenapa invoice itu tidak ada di daftar.
+
+---
+
+## [2026-12-24 WIB] — Lookup supplier/customer: urutkan yang punya outstanding
+
+### Added
+- `GET /lookup/supplier` dan `GET /lookup/customer` menerima `sort=outstanding`. Partner yang punya saldo outstanding tampil paling atas (terbesar dulu), sisanya menurut nama. Urutan dihitung di SQL, jadi paging dan `search` tetap konsisten. Tanpa `sort`, urutan lama (nama, A–Z) tidak berubah.
+
+---
+
+## [2026-12-24 WIB] — Laporan laba rugi: HPP, laba kotor, dan subtotal
+
+### Added
+- `GET /profit-loss` sekarang mengembalikan `sections` (per kelompok: `pendapatan_usaha`, `hpp`, `beban_usaha`, `pendapatan_lain`, `beban_lain`, `beban_pajak`), `summary` (penjualan bersih, HPP, laba kotor, margin %, laba usaha, laba sebelum pajak, laba bersih), `hpp_method` (`manual` / `average` / `fifo`), dan `hpp_is_purchase_based` (`true` saat metode manual).
+- Kolom `account_code.report_group` (migrasi `v83_account_report_group.md`, **belum diterapkan** ke `aluria_dev` / `aluria`). Sebelum migrasi ini dijalankan, endpoint laba rugi dan ekspornya gagal.
+
+### Changed
+- Field lama tetap ada: `revenue`, `expense`, `net_profit` dengan arti yang sama. Laba bersih tetap `revenue - expense`, jadi neraca tidak berubah.
+- Ekspor `.xlsx` laba rugi mengikuti kelompok yang sama dan menulis Penjualan Bersih, Laba Kotor, Laba Usaha, serta Laba Sebelum Pajak.
+
+---
+
 ## [2026-10-21 WIB] — Stock report (weekly / monthly / yearly); employee directory
 
 ### Added

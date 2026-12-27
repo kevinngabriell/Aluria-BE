@@ -2,9 +2,6 @@
 require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../helpers/auth_response.php';
 
-header('X-Content-Type-Options: nosniff');
-header('X-Frame-Options: DENY');
-header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
 function getMyPermissions($conn, $app_role_id): void {
     $stmt = $conn->prepare(

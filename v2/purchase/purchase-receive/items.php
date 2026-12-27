@@ -1,20 +1,25 @@
 <?php
 
-function assertPurchaseReceiveBelongsToCompany($conn, $purchase_receive_id, $company_id) {
-    $purchase_receive_id = mysqli_real_escape_string($conn, $purchase_receive_id);
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_receive WHERE id = '$purchase_receive_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+function assertPurchaseReceiveBelongsToCompany($conn, $purchase_receive_id, $company_id): string {
+    $purchase_receive_id = requireSafeIdOrNotFound($purchase_receive_id, 'Purchase receive not found');
+    $escaped_id = mysqli_real_escape_string($conn, $purchase_receive_id);
+    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_receive WHERE id = '$escaped_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($check) === 0) {
         jsonResponse(404, 'Purchase receive not found');
-        return;
     }
+    return $purchase_receive_id;
 }
 
 function getAllPurchaseReceiveItems($conn, $purchase_receive_id, $company_id, $params = []) {
-    assertPurchaseReceiveBelongsToCompany($conn, $purchase_receive_id, $company_id);
+    $purchase_receive_id = assertPurchaseReceiveBelongsToCompany($conn, $purchase_receive_id, $company_id);
 
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+
+    $page   = $paging['page'];
+
+    $limit  = $paging['limit'];
+
+    $offset = $paging['offset'];
 
     $from   = APP_SCHEMA . ".purchase_receive_item pri
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = pri.created_by
@@ -36,6 +41,7 @@ function getAllPurchaseReceiveItems($conn, $purchase_receive_id, $company_id, $p
             'data'       => $items,
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -46,6 +52,7 @@ function getAllPurchaseReceiveItems($conn, $purchase_receive_id, $company_id, $p
             'data'       => [],
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -55,7 +62,7 @@ function getAllPurchaseReceiveItems($conn, $purchase_receive_id, $company_id, $p
 }
 
 function getDetailPurchaseReceiveItem($conn, $purchase_receive_id, $purchase_receive_item_id, $company_id) {
-    assertPurchaseReceiveBelongsToCompany($conn, $purchase_receive_id, $company_id);
+    $purchase_receive_id = assertPurchaseReceiveBelongsToCompany($conn, $purchase_receive_id, $company_id);
 
     $purchase_receive_item_id = mysqli_real_escape_string($conn, $purchase_receive_item_id);
 
@@ -77,29 +84,49 @@ function getDetailPurchaseReceiveItem($conn, $purchase_receive_id, $purchase_rec
 }
 
 function updatePurchaseReceiveItem($conn, $purchase_receive_id, $purchase_receive_item_id, $input, $username, $company_id) {
-    assertPurchaseReceiveBelongsToCompany($conn, $purchase_receive_id, $company_id);
+    $updates  = [];
+    $has_lots = array_key_exists('lots', $input);
 
-    $purchase_receive_item_id = mysqli_real_escape_string($conn, $purchase_receive_item_id);
-
-    $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".purchase_receive_item WHERE id = '$purchase_receive_item_id' AND purchase_receive_id = '$purchase_receive_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($check) === 0) {
-        jsonResponse(404, 'Purchase receive item not found');
-        return;
+    // R2-BE-17: nama dan product_id ditulis bersama dari master, supaya stok bergerak sesuai produk yang tampil.
+    if (isset($input['product_name']) || array_key_exists('product_id', $input)) {
+        $product = resolveDocumentItemProduct($conn, $company_id, $input['product_id'] ?? null, $input['product_name'] ?? null);
+        if ($product === null) { jsonResponse(404, 'Product not found'); return; }
+        if ($product['product_name'] === '') { jsonResponse(400, 'product_name cannot be empty'); return; }
+        $updates[] = "product_name = '" . mysqli_real_escape_string($conn, $product['product_name']) . "'";
+        $updates[] = "product_id = " . ($product['product_id'] !== null ? "'" . mysqli_real_escape_string($conn, $product['product_id']) . "'" : 'NULL');
     }
 
-    $updates   = [];
-    $has_lots  = array_key_exists('lots', $input);
-
-    if (isset($input['product_name'])) {
-        $val = trim(mysqli_real_escape_string($conn, $input['product_name']));
-        if ($val === '') { jsonResponse(400, 'product_name cannot be empty'); return; }
-        $updates[] = "product_name = '$val'";
-    }
-
-    $numeric_fields = ['quantity', 'packaging_size', 'unit_price', 'vat', 'total'];
+    // BE-TRX-17: qty > 0; harga dan kemasan tidak negatif.
+    // FE-PAGE-02: vat dan total tidak lagi diterima dari client; dihitung ulang setelah UPDATE.
+    $numeric_fields = ['quantity', 'packaging_size', 'unit_price'];
     foreach ($numeric_fields as $field) {
         if (isset($input[$field]) && $input[$field] !== '') {
-            $updates[] = "$field = " . mysqli_real_escape_string($conn, (string)$input[$field]);
+            if ($field === 'quantity') {
+                $value = sqlPositiveDecimal($input[$field], $field);
+            } else {
+                $value = sqlDecimal($input[$field], $field, !in_array($field, ['packaging_size', 'unit_price'], true));
+            }
+            $updates[] = "$field = $value";
+        }
+    }
+
+    // BE-71: baris PO item penerimaan diisi ulang bila produk atau purchase_order_item_id diubah.
+    if (array_key_exists('purchase_order_item_id', $input) || isset($input['product_name']) || array_key_exists('product_id', $input)) {
+        $pr_row = mysqli_fetch_assoc(mysqli_query($conn, "SELECT purchase_order_id FROM " . APP_SCHEMA . ".purchase_receive
+            WHERE id = '" . mysqli_real_escape_string($conn, $purchase_receive_id) . "' AND company_id = '" . mysqli_real_escape_string($conn, $company_id) . "' AND deleted_at IS NULL LIMIT 1"));
+        if (!empty($pr_row['purchase_order_id'])) {
+            try {
+                $link_id = resolvePurchaseOrderItemIdForReceive(
+                    loadPurchaseOrderItemsForLink($conn, $pr_row['purchase_order_id']),
+                    $input['purchase_order_item_id'] ?? null,
+                    $product['product_id'] ?? null,
+                    (string)($product['product_name'] ?? '')
+                );
+            } catch (BusinessRuleException $e) {
+                jsonResponse($e->getCode() ?: 422, $e->getMessage());
+                return;
+            }
+            $updates[] = "purchase_order_item_id = " . ($link_id !== null ? "'" . mysqli_real_escape_string($conn, $link_id) . "'" : 'NULL');
         }
     }
 
@@ -109,53 +136,62 @@ function updatePurchaseReceiveItem($conn, $purchase_receive_id, $purchase_receiv
     }
 
     $now = date('Y-m-d H:i:s');
-
-    $lot_rows = null;
-    if ($has_lots) {
-        // lots must sum to the item's quantity — the new quantity if this call
-        // is also correcting it, otherwise the quantity already on record.
-        if (isset($input['quantity']) && $input['quantity'] !== '') {
-            $effective_quantity = $input['quantity'];
-        } else {
-            $qty_result          = mysqli_query($conn, "SELECT quantity FROM " . APP_SCHEMA . ".purchase_receive_item WHERE id = '$purchase_receive_item_id' LIMIT 1");
-            $effective_quantity  = $qty_result ? mysqli_fetch_assoc($qty_result)['quantity'] : 0;
-        }
-        try {
-            $lot_rows = validateAndBuildPurchaseReceiveLots($input['lots'], $effective_quantity, 0, isQcHoldEnabledForCompany($conn, $company_id));
-        } catch (Exception $e) {
-            jsonResponse(400, $e->getMessage());
-            return;
-        }
-    }
-
     if (!empty($updates)) {
-        $updates[] = "updated_by = '$username'";
+        $updates[] = "updated_by = '" . mysqli_real_escape_string($conn, $username) . "'";
         $updates[] = "updated_at = '$now'";
     }
 
-    $conn->begin_transaction();
-    try {
-        if (!empty($updates) && !mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_receive_item SET " . implode(', ', $updates) . " WHERE id = '$purchase_receive_item_id' AND purchase_receive_id = '$purchase_receive_id'")) {
-            throw new Exception(mysqli_error($conn));
-        }
+    withDocumentLock($conn, APP_SCHEMA . '.purchase_receive', APP_SCHEMA . '.purchase_status', $purchase_receive_id, $company_id, ['Draft'], 'Purchase receive', 'change items',
+        function () use ($conn, $purchase_receive_id, $purchase_receive_item_id, $input, $username, $company_id, $updates, $has_lots, $now) {
+            $item_sql = mysqli_real_escape_string($conn, $purchase_receive_item_id);
+            $pr_sql   = mysqli_real_escape_string($conn, $purchase_receive_id);
+            $user_sql = mysqli_real_escape_string($conn, $username);
 
-        if ($lot_rows !== null) {
-            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_receive_item_lot SET deleted_at = '$now'
-                    WHERE purchase_receive_item_id = '$purchase_receive_item_id' AND deleted_at IS NULL")) {
+            $check = mysqli_query($conn, "SELECT quantity FROM " . APP_SCHEMA . ".purchase_receive_item WHERE id = '$item_sql' AND purchase_receive_id = '$pr_sql' AND deleted_at IS NULL LIMIT 1");
+            if (!$check || mysqli_num_rows($check) === 0) {
+                return ['code' => 404, 'message' => 'Purchase receive item not found'];
+            }
+            $current_quantity = mysqli_fetch_assoc($check)['quantity'];
+
+            // BE-TRX-18: quantity berubah tanpa lots membuat jumlah lot tersimpan tidak lagi sama
+            // dengan qty item (stok yang masuk mengikuti lot). Karena itu lots wajib dikirim ulang.
+            if (!$has_lots && isset($input['quantity']) && $input['quantity'] !== ''
+                && bccomp((string)$current_quantity, (string)$input['quantity'], 3) !== 0) {
+                return ['code' => 400, 'message' => 'lots wajib dikirim saat quantity diubah, agar jumlah lot sama dengan quantity'];
+            }
+
+            // lots must sum to the item's quantity — the new quantity if this call
+            // is also correcting it, otherwise the quantity already on record.
+            $lot_rows = null;
+            if ($has_lots) {
+                $effective_quantity = (isset($input['quantity']) && $input['quantity'] !== '') ? $input['quantity'] : $current_quantity;
+                try {
+                    $lot_rows = validateAndBuildPurchaseReceiveLots($input['lots'], $effective_quantity, 0, isQcHoldEnabledForCompany($conn, $company_id));
+                } catch (Exception $e) {
+                    return ['code' => 400, 'message' => $e->getMessage()];
+                }
+            }
+
+            if (!empty($updates) && !mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_receive_item SET " . implode(', ', $updates) . " WHERE id = '$item_sql' AND purchase_receive_id = '$pr_sql'")) {
                 throw new Exception(mysqli_error($conn));
             }
-            insertPurchaseReceiveItemLots($conn, $purchase_receive_item_id, $lot_rows, $username, $now);
-        }
-
-        $conn->commit();
-        jsonResponse(200, 'Purchase receive item updated successfully');
-    } catch (Exception $e) {
-        $conn->rollback();
-        jsonResponse(500, 'Failed to update purchase receive item', safeErrorResponse($e));
-    }
+            if (!empty($updates)) {
+                recalcPurchaseItemTax($conn, 'purchase_receive_item', $purchase_receive_item_id, purchaseOrderPpnTypeIdForDoc($conn, 'purchase_receive', $purchase_receive_id, $company_id));
+            }
+            if ($lot_rows !== null) {
+                if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_receive_item_lot SET deleted_at = '$now'
+                        WHERE purchase_receive_item_id = '$item_sql' AND deleted_at IS NULL")) {
+                    throw new Exception(mysqli_error($conn));
+                }
+                insertPurchaseReceiveItemLots($conn, $purchase_receive_item_id, $lot_rows, $username, $now);
+            }
+            // BE-TRX-16: qty baru tidak boleh melebihi sisa PO.
+            assertDocumentLinks($conn, $company_id, 'purchase_receive', $purchase_receive_id);
+            return ['code' => 200, 'message' => 'Purchase receive item updated successfully'];
+        });
 }
 
-$purchase_receive_item_id = $parts[5] ?? null;
+$purchase_receive_item_id = route_param_or_null(5);
 
 if ($purchase_receive_item_id) {
     switch ($method) {

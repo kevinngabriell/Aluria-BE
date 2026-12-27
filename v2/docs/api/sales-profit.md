@@ -17,6 +17,7 @@
 | DELETE | `/api/v2/sales-profit/{id}` | Delete a sales profit record |
 | PATCH  | `/api/v2/sales-profit/{id}/approve` | Approve a sales profit record |
 | PATCH  | `/api/v2/sales-profit/{id}/reject` | Reject a sales profit record |
+| PUT    | `/api/v2/sales-profit/{id}/revision` | Revise a rejected sales profit atomically (header, items, status Draft) |
 | PATCH  | `/api/v2/sales-profit/{id}/revise` | Move a rejected sales profit record back to Draft |
 | GET    | `/api/v2/sales-profit/{id}/export` | Download the sales profit record as an `.xlsx` file |
 
@@ -426,6 +427,67 @@ Reject a sales profit record. Server-side sets `status_id` to the `Rejected` sal
   "data": []
 }
 ```
+
+---
+
+### PUT `/api/v2/sales-profit/{id}/revision`
+
+Revise a rejected sales profit in one atomic request: correct the landed cost and item fields, then move it from `Rejected` back to `Draft`. Everything is written in a single database transaction. If any step fails, nothing is saved and the document stays `Rejected`.
+
+Use this instead of the separate `PUT` update → `PATCH .../revise` sequence. `PUT` is only allowed in `Draft`, so that sequence always fails for a `Rejected` document.
+
+Requires permission `sales_profit.approve`. Every active item must appear in `items`; an active item left out is rejected with `400`. Landed cost for non-manual methods is recalculated server-side; a value that cannot be calculated returns `422`.
+
+#### Path parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| id | string | The sales profit ID |
+
+#### Request body (`application/json`)
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+
+| notes | string | No | Optional note recorded on the audit log entry |
+| items | array | Yes | Non-empty list of items to update |
+
+Each entry of `items`:
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| id | string | Yes | Item ID. Unique within the request, must belong to this profit |
+| product_name | string | Yes | Must not be empty |
+| quantity | string or number | Yes | Must be greater than 0 |
+| price | string or number | Yes | Must be a valid number |
+| landed_cost | string or number | Conditional | Required when the company's landed-cost method is `manual`. Otherwise it is recalculated from the sales order and delivered unit cost |
+
+
+#### Response `200 OK`
+
+```json
+{
+  "status_code": 200,
+  "status_message": "Sales profit revised successfully",
+  "data": []
+}
+```
+
+#### Response `400 Bad Request`
+
+Returned before any write for invalid input, and inside the transaction when an active item is missing from `items`. Nothing is saved.
+
+#### Response `404 Not Found`
+
+The sales profit or one of its items was not found. Nothing is saved.
+
+#### Response `409 Conflict`
+
+The current status is not `Rejected`. Nothing is saved.
+
+#### Response `500 Internal Server Error`
+
+Unexpected database error, or the `Draft` status is not configured. Nothing is saved.
 
 ---
 

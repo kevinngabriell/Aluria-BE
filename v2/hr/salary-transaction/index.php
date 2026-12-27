@@ -2,11 +2,13 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/audit_log.php';
 
 function getAllSalaryTransactions($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     $where = "st.company_id = '$company_id' AND st.deleted_at IS NULL";
     if (isset($params['app_user_id']) && trim($params['app_user_id']) !== '') {
@@ -34,6 +36,7 @@ function getAllSalaryTransactions($conn, $company_id, $params) {
             'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -44,6 +47,7 @@ function getAllSalaryTransactions($conn, $company_id, $params) {
             'data'       => [],
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -63,7 +67,16 @@ function createSalaryTransaction($conn, $input, $username, $company_id) {
 
     $app_user_id        = mysqli_real_escape_string($conn, $input['app_user_id']);
     $salary_category_id = mysqli_real_escape_string($conn, $input['salary_category_id']);
-    $salary_amount       = mysqli_real_escape_string($conn, (string)$input['salary_amount']);
+    // BE-HR-01: strict decimal, no negatives. Safe to interpolate unquoted (see helpers/sql_numeric.php).
+    $salary_amount       = sqlDecimal($input['salary_amount'], 'salary_amount', false);
+
+    // BE-HR-01 (IDOR): the employee must belong to the caller's company. Without this, salary rows
+    // could be linked to another tenant's user.
+    $user_check = mysqli_query($conn, "SELECT 1 FROM " . CORE_SCHEMA . ".app_user WHERE user_id = '$app_user_id' AND company_id = '$company_id' LIMIT 1");
+    if (!$user_check || mysqli_num_rows($user_check) === 0) {
+        jsonResponse(404, 'Employee not found');
+        return;
+    }
 
     $category_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".salary_category WHERE id = '$salary_category_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($category_check) === 0) {
@@ -78,11 +91,11 @@ function createSalaryTransaction($conn, $input, $username, $company_id) {
             (id, company_id, app_user_id, salary_category_id, salary_amount, created_by, created_at)
             VALUES ('$salary_transaction_id', '$company_id', '$app_user_id', '$salary_category_id', $salary_amount, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Salary transaction created successfully', ['salary_transaction_id' => $salary_transaction_id]);
-    } else {
-        jsonResponse(500, 'Failed to create salary transaction', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    // Salary changes are audited (R2-BE-106): who, which employee, which amount.
+    insertAuditLog($conn, $company_id, 'salary_transaction', $salary_transaction_id, 'create', $username, null,
+        json_encode(['app_user_id' => $app_user_id, 'salary_category_id' => $salary_category_id, 'salary_amount' => $salary_amount], JSON_UNESCAPED_UNICODE));
+    jsonResponse(201, 'Salary transaction created successfully', ['salary_transaction_id' => $salary_transaction_id]);
 }
 
 function getDetailSalaryTransaction($conn, $salary_transaction_id, $company_id) {
@@ -112,6 +125,9 @@ function updateSalaryTransaction($conn, $salary_transaction_id, $input, $usernam
         return;
     }
 
+    // R2-BE-106: old values are read before the update, so the audit row holds from/to.
+    $audit_fields = ['salary_category_id', 'salary_amount'];
+    $before       = readAuditFields($conn, 'salary_transaction', $salary_transaction_id, $company_id, $audit_fields);
     $updates = [];
 
     if (isset($input['salary_category_id'])) {
@@ -126,7 +142,7 @@ function updateSalaryTransaction($conn, $salary_transaction_id, $input, $usernam
     }
 
     if (isset($input['salary_amount']) && $input['salary_amount'] !== '') {
-        $val = mysqli_real_escape_string($conn, (string)$input['salary_amount']);
+        $val = sqlDecimal($input['salary_amount'], 'salary_amount', false);
         $updates[] = "salary_amount = $val";
     }
 
@@ -139,11 +155,11 @@ function updateSalaryTransaction($conn, $salary_transaction_id, $input, $usernam
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".salary_transaction SET " . implode(', ', $updates) . " WHERE id = '$salary_transaction_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Salary transaction updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update salary transaction', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".salary_transaction SET " . implode(', ', $updates) . " WHERE id = '$salary_transaction_id' AND company_id = '$company_id'");
+    $after = readAuditFields($conn, 'salary_transaction', $salary_transaction_id, $company_id, $audit_fields);
+    insertAuditLog($conn, $company_id, 'salary_transaction', $salary_transaction_id, 'update', $username, null,
+        auditFieldDiff($before, $after));
+    jsonResponse(200, 'Salary transaction updated successfully');
 }
 
 function deleteSalaryTransaction($conn, $salary_transaction_id, $username, $company_id) {
@@ -157,11 +173,9 @@ function deleteSalaryTransaction($conn, $salary_transaction_id, $username, $comp
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".salary_transaction SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$salary_transaction_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Salary transaction deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete salary transaction', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".salary_transaction SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$salary_transaction_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'salary_transaction', $salary_transaction_id, 'delete', $username);
+    jsonResponse(200, 'Salary transaction deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
@@ -169,19 +183,26 @@ function deleteSalaryTransaction($conn, $salary_transaction_id, $username, $comp
 $authUser   = requireAuth();
 $method     = $_SERVER['REQUEST_METHOD'];
 $company_id = $authUser['company_id'] ?? null;
-$username   = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username   = currentActorId($authUser);
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
     exit;
 }
 
-$salary_transaction_id = !empty($action) ? $action : null;
+$salary_transaction_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
     $company_id = mysqli_real_escape_string($conn, $company_id);
     $username = mysqli_real_escape_string($conn, $username);
+
+    // BE-HR-02: salary data is the most sensitive HR record. Reads need hr_salary_transaction.view,
+    // writes go through the same deny-by-default gate as the other transaction modules.
+    if ($method === 'GET' && !userHasPermission($conn, $authUser['app_role_id'] ?? null, 'hr_salary_transaction.view')) {
+        jsonResponse(403, 'You do not have permission to view salary transactions');
+    }
+    requireModuleWrite($conn, $authUser['app_role_id'] ?? null, 'hr_salary_transaction', $method);
 
     if ($salary_transaction_id) {
         switch ($method) {

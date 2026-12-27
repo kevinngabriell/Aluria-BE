@@ -17,6 +17,7 @@
 | DELETE | `/api/v2/purchase-invoice/{id}` | Delete a purchase invoice |
 | PATCH  | `/api/v2/purchase-invoice/{id}/approve` | Approve a purchase invoice |
 | PATCH  | `/api/v2/purchase-invoice/{id}/reject` | Reject a purchase invoice |
+| PUT    | `/api/v2/purchase-invoice/{id}/revision` | Revise a rejected purchase invoice atomically (header, items, status Draft) |
 | PATCH  | `/api/v2/purchase-invoice/{id}/revise` | Revise a rejected purchase invoice back to Draft |
 | GET    | `/api/v2/purchase-invoice/{id}/export` | Download the purchase invoice as a `.docx` file |
 | GET    | `/api/v2/purchase-invoice/{id}/items` | List items of a purchase invoice |
@@ -449,6 +450,70 @@ Returned when the invoice's current status is not `Draft` — in particular, an 
   "data": []
 }
 ```
+
+---
+
+### PUT `/api/v2/purchase-invoice/{id}/revision`
+
+Revise a rejected purchase invoice in one atomic request: update its header and items, then move it from `Rejected` back to `Draft`. Everything is written in a single database transaction. If any step fails, nothing is saved and the document stays `Rejected`.
+
+Use this instead of the separate `PUT` header → `PUT .../items/{item_id}` → `PATCH .../revise` sequence. Those calls are not atomic, and the header and item `PUT` calls are only allowed in `Draft`, so the old sequence fails for a `Rejected` document.
+
+Requires permission `purchase_invoice.approve`. Every active item of the document must appear in `items`, so none is left on its old values.
+
+The current invoice date must be in an open accounting period (BE-TRX-21). Quantity may not exceed what remains on the purchase order (BE-TRX-16).
+
+#### Path parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| id | string | The purchase invoice ID |
+
+#### Request body (`application/json`)
+
+Header fields are optional. Only the fields you send are changed and validated.
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| invoice_display_number | string | No | Must not be empty if sent. Must be unique |
+| kurs | string or number | No | Must be greater than 0 if sent |
+| notes | string | No | Optional note recorded on the audit log entry |
+| items | array | Yes | Non-empty list of items to update |
+
+Each entry of `items`:
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| id | string | Yes | Item ID. Unique within the request, must belong to this document |
+| quantity | string or number | Yes | Must be greater than 0 |
+| unit_price | string or number | Yes | Must be 0 or greater |
+| product_name | string | No | Must not be empty if sent |
+
+#### Response `200 OK`
+
+```json
+{
+  "status_code": 200,
+  "status_message": "Purchase invoice revised successfully",
+  "data": []
+}
+```
+
+#### Response `400 Bad Request`
+
+Returned before any write for invalid input (for example a bad date, an empty required value, a quantity that is not greater than 0, or a duplicate item `id`). Also returned inside the transaction when an active item is missing from `items`, so nothing is saved.
+
+#### Response `404 Not Found`
+
+The purchase invoice or one of its items was not found. Nothing is saved.
+
+#### Response `409 Conflict`
+
+The current status is not `Rejected`. Nothing is saved.
+
+#### Response `500 Internal Server Error`
+
+Unexpected database error, or the `Draft` status is not configured. Nothing is saved.
 
 ---
 

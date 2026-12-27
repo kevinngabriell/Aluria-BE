@@ -1,12 +1,26 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+
+// Audit module -> the view permission of that document type (v80). Used for a single document's history.
+const AUDIT_DOCUMENT_VIEW_KEYS = [
+    'sales_order'         => 'sales_order.view',
+    'sales_invoice'       => 'sales_invoice.view',
+    'sales_delivery'      => 'sales_delivery.view',
+    'sales_sppb'          => 'sales_sppb.view',
+    'purchase_order'      => 'purchase_order.view',
+    'purchase_receive'    => 'purchase_receive.view',
+    'purchase_invoice'    => 'purchase_invoice.view',
+    'finance_transaction' => 'finance_transaction.view',
+    'finance_payment'     => 'finance_payment.view',
+];
 require_once __DIR__ . '/../../connection/db.php';
 
 function getAllAuditLogs($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
 
     $where = "al.company_id = '$company_id'";
     if (isset($params['module']) && trim($params['module']) !== '') {
@@ -30,7 +44,8 @@ function getAllAuditLogs($conn, $company_id, $params) {
             CONCAT(au.first_name, ' ', au.last_name) AS action_by,
             ap.position_name
             FROM $from WHERE $where ORDER BY al.action_at DESC LIMIT $limit OFFSET $offset");
-    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM $from WHERE $where");
+    // BE-AUD-01: count hanya dari audit_log. Filter di $where hanya memakai kolom al.*, jadi JOIN user tidak perlu.
+    $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".audit_log al WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
     if ($result && mysqli_num_rows($result) > 0) {
@@ -38,16 +53,18 @@ function getAllAuditLogs($conn, $company_id, $params) {
             'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
             ],
         ]);
     } else {
-        jsonResponse(200, 'No audit logs found', [
+        jsonResponse(200, 'Audit logs found', [
             'data'       => [],
             'pagination' => [
                 'total'       => $total,
+                'truncated'   => listTruncated($paging, $total),
                 'page'        => $page,
                 'limit'       => $limit,
                 'total_pages' => (int)ceil($total / $limit),
@@ -86,11 +103,27 @@ if (!$company_id) {
     exit;
 }
 
-$audit_log_id = !empty($action) ? $action : null;
+$audit_log_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
     $company_id = mysqli_real_escape_string($conn, $company_id);
+
+    // BE-HR-02: the company-wide trail (who did what) needs audit.log.view. A single document's history
+    // (module + reference_id, shown by HistoryTimeline on each document) stays open to users of the company.
+    $is_document_history = !$audit_log_id && isset($_GET['reference_id']) && trim($_GET['reference_id']) !== '';
+    if ($is_document_history) {
+        // The history of one document needs that document's <modul>.view (R2-BE-108). Modules without a view key
+        // keep the company-wide rule (see AUDIT_DOCUMENT_VIEW_KEYS).
+        // No module given: the document's type is unknown, so the company-wide permission is required.
+        $doc_module    = trim((string)($_GET['module'] ?? ''));
+        $document_view = $doc_module === '' ? 'audit.log.view' : (AUDIT_DOCUMENT_VIEW_KEYS[$doc_module] ?? null);
+        if ($document_view !== null && !userHasPermission($conn, $authUser['app_role_id'] ?? null, $document_view)) {
+            jsonResponse(403, 'You do not have permission to view the history of this document');
+        }
+    } elseif (!userHasPermission($conn, $authUser['app_role_id'] ?? null, 'audit.log.view')) {
+        jsonResponse(403, 'You do not have permission to view the audit log');
+    }
 
     if ($audit_log_id) {
         switch ($method) {

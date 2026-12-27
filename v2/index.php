@@ -8,34 +8,47 @@ $parts  = explode('/', $uri);
 // nginx's /venken-api/ location strips that segment and forwards the rest as
 // /v2/{module}/... — pad it back to api/v2/... so the indices below match
 // both that proxied shape and a direct /api/v2/... request.
+// Route::set() runs below, so read $parts directly here: route_param(0) is still empty at this point.
 if (($parts[0] ?? '') === 'v2') {
     array_unshift($parts, 'api');
 }
 
+// Modules read their segments through route_param() / route_action(), not through $parts (BE-CORE-27).
+Route::set($parts);
+
 // Expect: api / v2 / {module} / {action} [/ {sub_action} [/ {sub_id}]]
-$prefix  = $parts[0] ?? '';
-$version = $parts[1] ?? '';
-$module  = $parts[2] ?? '';
-$action  = $parts[3] ?? '';
+$prefix  = route_param(0);
+$version = route_param(1);
+$module  = route_param(2);
+$action  = route_param(3);
 
 if ($prefix !== 'api' || $version !== 'v2') {
     jsonResponse(404, 'Route not found');
 }
+
+// Route flags read by requireAuth() (rate limit tier) and checked before dispatch (BE-CORE-16).
+$GLOBALS['_api_heavy'] = isHeavyApiRoute($module, $parts);
+enforceJsonRequestBody($module === 'files' || ($module === 'subscription' && route_action() === 'webhook'));
 
 switch ($module) {
 
     case 'account':
         $actionMap = [
             'login'            => 'login.php',
+            'verify-login-otp' => 'verify-login-otp.php',
             'register'         => 'register.php',
             'register-owner'   => 'register-owner.php',
             'send-otp'         => 'send-otp.php',
+            'verify-email'               => 'verify-email.php',
+            'resend-email-verification'  => 'resend-email-verification.php',
             'forgot-password'  => 'forgot-password.php',
             'reset-password'   => 'reset-password.php',
+            'logout'           => 'logout.php',
+            'sessions'         => 'sessions.php',
+            'change-password'  => 'change-password.php',
             'my-permissions'   => 'my-permissions.php',
-            'sso-callback'     => 'sso-callback.php',
         ];
-        $file = isset($actionMap[$action]) ? __DIR__ . '/auth/' . $actionMap[$action] : null;
+        $file = isset($actionMap[route_action()]) ? __DIR__ . '/auth/' . $actionMap[route_action()] : null;
         if (!$file) jsonResponse(404, 'Route not found');
         require $file;
         break;
@@ -53,13 +66,23 @@ switch ($module) {
         break;
 
     case 'subscription':
-        if ($action === 'webhook') {
+        if (route_action() === 'webhook') {
             require __DIR__ . '/subscription/webhook.php';
-        } elseif ($action === 'plans' || $action === 'owner-checkout') {
+        } elseif (route_action() === 'plans' || route_action() === 'owner-checkout') {
             require __DIR__ . '/subscription/public.php';
         } else {
             require __DIR__ . '/subscription/index.php';
         }
+        break;
+
+    // ── Reference lookups for transaction dropdowns (no master.*.view needed) ──
+    case 'lookup':
+        require __DIR__ . '/lookup/index.php';
+        break;
+
+    // Deploy health check and smoke test (R2-BE-39). No login, no data.
+    case 'health':
+        require __DIR__ . '/health/index.php';
         break;
 
     // ── Master data — global lookups ────────────────────────────────────────
@@ -135,12 +158,8 @@ switch ($module) {
         require __DIR__ . '/master/document-signature/index.php';
         break;
     case 'company-setting-menu':
-        $sub_action = $parts[4] ?? '';
-        if ($sub_action === 'details') {
-            require __DIR__ . '/master/company-setting-menu/details.php';
-        } else {
-            require __DIR__ . '/master/company-setting-menu/index.php';
-        }
+        // The module index runs requireAuth() and routes .../{id}/details to details.php itself.
+        require __DIR__ . '/master/company-setting-menu/index.php';
         break;
     case 'sales-target':
         require __DIR__ . '/master/sales-target/index.php';
@@ -176,6 +195,15 @@ switch ($module) {
     case 'sales-profit':
         require __DIR__ . '/sales/sales-profit/index.php';
         break;
+    case 'landed-cost-setting': // BE-TRX-21
+        require __DIR__ . '/sales/landed-cost-setting/index.php';
+        break;
+    case 'sales-return': // BE-TRX-21
+        require __DIR__ . '/sales/sales-return/index.php';
+        break;
+    case 'purchase-return': // BE-TRX-21
+        require __DIR__ . '/purchase/purchase-return/index.php';
+        break;
 
     // ── Finance ──────────────────────────────────────────────────────────────
     case 'finance-transaction':
@@ -184,8 +212,26 @@ switch ($module) {
     case 'finance-payment':
         require __DIR__ . '/finance/finance-payment/index.php';
         break;
+    case 'bank-reconciliation': // BE-96: rekonsiliasi rekening koran sederhana
+        require __DIR__ . '/finance/bank-reconciliation/index.php';
+        break;
     case 'general-journal':
         require __DIR__ . '/finance/general-journal/index.php';
+        break;
+    case 'accounting-period': // BE-TRX-21
+        require __DIR__ . '/finance/accounting-period/index.php';
+        break;
+    case 'budget': // R2-BE-97: anggaran laba rugi per akun per bulan, dan anggaran vs realisasi
+        require __DIR__ . '/finance/budget/index.php';
+        break;
+    case 'auto-reversal': // R2-BE-97: jurnal pembalik otomatis
+        require __DIR__ . '/finance/auto-reversal/index.php';
+        break;
+    case 'period-adjustment': // penyesuaian persediaan dan revaluasi valas akhir bulan
+        require __DIR__ . '/finance/period-adjustment/index.php';
+        break;
+    case 'month-end': // R2-BE-97: checklist tutup bulan (hanya baca)
+        require __DIR__ . '/reports/month-end/index.php';
         break;
 
     // ── Warehouse ────────────────────────────────────────────────────────────
@@ -204,8 +250,26 @@ switch ($module) {
     case 'warehouse-setting':
         require __DIR__ . '/warehouse/warehouse-setting/index.php';
         break;
+    case 'sales-setting':
+        require __DIR__ . '/sales/sales-setting/index.php';
+        break;
     case 'warehouse-summary':
         require __DIR__ . '/warehouse/warehouse-summary/index.php';
+        break;
+    case 'stock-card': // FE-69: kartu stok dengan saldo berjalan di BE
+        require __DIR__ . '/warehouse/stock-card/index.php';
+        break;
+    case 'unit-cost-gaps': // K1: lot bersaldo tanpa harga beli
+        require __DIR__ . '/warehouse/unit-cost-gaps/index.php';
+        break;
+    case 'unit-cost-fill': // K1: isi harga lot (pembelian terakhir atau manual)
+        require __DIR__ . '/warehouse/unit-cost-fill/index.php';
+        break;
+    case 'stock-opname': // BE-103: stok opname
+        require __DIR__ . '/warehouse/stock-opname/index.php';
+        break;
+    case 'transfer-request': // BE-103: approval transfer gudang
+        require __DIR__ . '/warehouse/transfer-request/index.php';
         break;
 
     // ── HR ───────────────────────────────────────────────────────────────────
@@ -268,6 +332,15 @@ switch ($module) {
         break;
     case 'cash-book':
         require __DIR__ . '/reports/cash-book/index.php';
+        break;
+    case 'trial-balance': // BE-GAP-01
+        require __DIR__ . '/reports/trial-balance/index.php';
+        break;
+    case 'vat-report': // BE-GAP-01: rekap PPN keluaran/masukan per bulan
+        require __DIR__ . '/reports/vat-report/index.php';
+        break;
+    case 'cash-flow': // BE-GAP-01: arus kas metode langsung
+        require __DIR__ . '/reports/cash-flow/index.php';
         break;
     case 'cogs-report':
         require __DIR__ . '/reports/cogs-report/index.php';

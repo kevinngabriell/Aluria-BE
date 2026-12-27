@@ -135,7 +135,7 @@ Create a new sales order together with its items.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| so_display_number | string | Yes | Unique display number for the SO |
+| so_display_number | string | No | Nomor SO manual (opsional). Kalau diisi, dipakai apa adanya setelah dicek unik: `409` kalau sudah dipakai, `400` kalau format tidak valid (maks 50 karakter: huruf, angka, `/`, `-`, `.`, `_`, spasi). Kalau kosong, server mengalokasikan nomor dari format SO. |
 | so_date | string (date) | Yes | SO date |
 | ppn_type_id | string | Yes | PPN type ID |
 | customer_id | string | Yes | Customer ID |
@@ -486,6 +486,80 @@ Returned when the sales order's current status is not `Rejected` (e.g. it's `Dra
   "data": []
 }
 ```
+
+---
+
+### PUT `/api/v2/sales-order/{id}/revision`
+
+Revise a rejected sales order in one atomic request: update its header, the qty and unit price of every item, and move it from `Rejected` back to `Draft`. Everything is written in a single database transaction. If any step fails, nothing is saved and the order stays `Rejected`.
+
+Use this endpoint instead of the separate `PUT` → `PATCH …/revise` → `PUT …/items/{item_id}` sequence. That sequence is not safe: `PUT` on the header is only allowed in `Draft`, so it fails for a `Rejected` order, and a failure midway can leave the order half-updated.
+
+Requires permission `sales_order.approve`. Sends the full set of items: every item of the order must be listed, and each `id` must belong to this sales order.
+
+#### Path parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| id | string | The sales order ID |
+
+#### Request body (`application/json`)
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| so_date | string | No | Sales order date, `YYYY-MM-DD`. If sent, must be a valid date |
+| send_date | string | No | Planned shipping date, `YYYY-MM-DD`. If sent, must be a valid date |
+| send_to_address | string | No | Shipping address. If sent, must not be empty |
+| items | array | Yes | Non-empty list of items to update (see below) |
+| notes | string | No | Optional note recorded on the audit log entry |
+
+Each entry of `items`:
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| id | string | Yes | Sales order item ID. Must be unique within the request and belong to this order |
+| quantity | string or number | Yes | Must be greater than 0 |
+| unit_price | string or number | Yes | Must be 0 or greater |
+
+Example:
+
+```json
+{
+  "so_date": "2026-12-10",
+  "send_date": "2026-12-12",
+  "send_to_address": "Jl. Contoh No. 1",
+  "items": [
+    { "id": "item-uuid-1", "quantity": 4, "unit_price": 1500.5 },
+    { "id": "item-uuid-2", "quantity": 1, "unit_price": 2000 }
+  ]
+}
+```
+
+#### Response `200 OK`
+
+```json
+{
+  "status_code": 200,
+  "status_message": "Sales order revised successfully",
+  "data": []
+}
+```
+
+#### Response `400 Bad Request`
+
+Returned before any write when validation fails, for example an invalid date, an empty `send_to_address`, an empty or duplicate `items` list, or a quantity that is not greater than 0. The message names the field, e.g. `items[1].quantity must be greater than 0`.
+
+#### Response `404 Not Found`
+
+Returned when the sales order does not exist, or when an item `id` does not belong to this order. Nothing is saved.
+
+#### Response `409 Conflict`
+
+Returned when the sales order's current status is not `Rejected`, e.g. `Sales order is DRAFT; cannot revise (allowed: Rejected)`. Nothing is saved.
+
+#### Response `500 Internal Server Error`
+
+Returned on an unexpected database error or when the `Draft` status is not configured. Nothing is saved.
 
 ---
 

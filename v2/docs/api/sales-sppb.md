@@ -18,6 +18,7 @@
 | DELETE | `/api/v2/sales-sppb/{id}` | Delete a sales SPPB |
 | PATCH  | `/api/v2/sales-sppb/{id}/approve` | Approve a sales SPPB |
 | PATCH  | `/api/v2/sales-sppb/{id}/reject` | Reject a sales SPPB |
+| PUT    | `/api/v2/sales-sppb/{id}/revision` | Revise a rejected sales SPPB atomically (header, items, status Draft) |
 | PATCH  | `/api/v2/sales-sppb/{id}/revise` | Move a rejected sales SPPB back to Draft |
 | GET    | `/api/v2/sales-sppb/{id}/export` | Download the sales SPPB as an `.xlsx` file |
 
@@ -445,6 +446,69 @@ Reject a sales SPPB. Server-side sets `status_id` to the `Rejected` sales status
   "data": []
 }
 ```
+
+---
+
+### PUT `/api/v2/sales-sppb/{id}/revision`
+
+Revise a rejected sales SPPB in one atomic request: correct the item fields (product, quantity, UoM, ship-to address, ship date, description), then move it from `Rejected` back to `Draft`. Everything is written in a single database transaction. If any step fails, nothing is saved and the document stays `Rejected`.
+
+Use this instead of the separate `PUT` update → `PATCH .../revise` sequence. `PUT` is only allowed in `Draft`, so that sequence always fails for a `Rejected` document.
+
+Requires permission `sales_sppb.approve`. Every active item must appear in `items`; an active item left out is rejected with `400`.
+
+#### Path parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| id | string | The sales SPPB ID |
+
+#### Request body (`application/json`)
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+
+| notes | string | No | Optional note recorded on the audit log entry |
+| items | array | Yes | Non-empty list of items to update |
+
+Each entry of `items`:
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| id | string | Yes | Item ID. Unique within the request, must belong to this SPPB |
+| product_name | string | Yes | Must not be empty |
+| quantity | string or number | Yes | Must be greater than 0 |
+| uom_id | string | Yes | Unit of measure ID |
+| send_to_address | string | Yes | Must not be empty |
+| send_date | string | Yes | `YYYY-MM-DD` |
+| description | string | No | Item description; empty value clears it |
+
+
+#### Response `200 OK`
+
+```json
+{
+  "status_code": 200,
+  "status_message": "Sales SPPB revised successfully",
+  "data": []
+}
+```
+
+#### Response `400 Bad Request`
+
+Returned before any write for invalid input, and inside the transaction when an active item is missing from `items`. Nothing is saved.
+
+#### Response `404 Not Found`
+
+The sales SPPB or one of its items was not found. Nothing is saved.
+
+#### Response `409 Conflict`
+
+The current status is not `Rejected`. Nothing is saved.
+
+#### Response `500 Internal Server Error`
+
+Unexpected database error, or the `Draft` status is not configured. Nothing is saved.
 
 ---
 

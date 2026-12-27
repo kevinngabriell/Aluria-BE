@@ -94,7 +94,7 @@ function postContentSurveyResponse($conn, string $campaign_id, string $company_i
 $authUser    = requireAuth();
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$app_user_id = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$app_user_id = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id || !$app_user_id) {
@@ -102,8 +102,8 @@ if (!$company_id || !$app_user_id) {
     exit;
 }
 
-$campaign_id = !empty($action) ? $action : null;
-$sub_action  = $parts[4] ?? '';
+$campaign_id = !empty(route_action()) ? route_action() : null;
+$sub_action  = route_param(4);
 
 try {
     $conn = getConn();

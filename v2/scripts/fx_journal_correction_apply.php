@@ -20,24 +20,34 @@ if (PHP_SAPI !== "cli") { http_response_code(404); exit; }
  * Rows still flagged needs_review by fx_journal_correction_lib.php are skipped
  * no matter what — this script never guesses a kurs.
  *
- * Writes a timestamped backup table in `aluria` with every detail row's amount
+ * Writes a timestamped backup table in APP_SCHEMA with every detail row's amount
  * before this script touches it, and one audit_log entry, before running the
  * UPDATEs inside a single transaction.
  *
+ * Target DB = DB_HOST + APP_SCHEMA dari .env (BE-CORE-20). Tidak ada host atau schema
+ * hardcoded. --host=<db_host> override DB_HOST untuk satu run. --execute meminta
+ * konfirmasi interaktif: ketik persis label target yang dicetak (host/schema).
+ *
  * Usage:
- *   php v2/scripts/fx_journal_correction_apply.php              (preview only, no writes)
- *   php v2/scripts/fx_journal_correction_apply.php --execute     (writes to aluria)
+ *   php v2/scripts/fx_journal_correction_apply.php                          (preview only, no writes)
+ *   php v2/scripts/fx_journal_correction_apply.php --host=<db_host> --execute  (writes after confirmation)
  */
 
-require __DIR__ . '/../config.php';
-require __DIR__ . '/fx_journal_correction_lib.php';
+require_once __DIR__ . '/../config.php';
+require_once __DIR__ . '/fx_journal_correction_lib.php';
 
-$opts    = getopt('', ['execute', 'company:']);
+$opts    = getopt('', ['execute', 'company:', 'host:']);
 $execute = isset($opts['execute']);
 $company_id = $opts['company'] ?? null;
 
-$conn = fxConnectProd();
+$conn = fxConnect($opts['host'] ?? null);
 $conn->set_charset('utf8mb4');
+$schema = APP_SCHEMA;
+if (!preg_match('/^[A-Za-z0-9_]+$/', $schema)) {
+    fwrite(STDERR, "APP_SCHEMA tidak valid: $schema\n");
+    exit(1);
+}
+echo "Target DB: " . fxTargetLabel($conn) . " (" . ($execute ? 'EXECUTE' : 'preview') . ")\n\n";
 
 $rows = computeFxMismatchRows($conn, $company_id);
 $toApply = array_values(array_filter($rows, fn($r) => !str_starts_with($r['needs_review'], 'YA')));
@@ -68,7 +78,7 @@ foreach ($toApply as $r) {
 $id_list = implode(',', array_map(fn($id) => "'" . $conn->real_escape_string($id) . "'", $journal_ids));
 $detail_result = $conn->query("
     SELECT id, general_journal_id, account_code_id, amount
-    FROM `aluria`.`general_journal_detail`
+    FROM `{$schema}`.`general_journal_detail`
     WHERE general_journal_id IN ($id_list)
     ORDER BY general_journal_id
 ");
@@ -115,23 +125,26 @@ if (!$execute) {
     exit(0);
 }
 
+// Konfirmasi target sebelum transaksi tulis (BE-CORE-20).
+fxConfirmTarget($conn);
+
 // ── Backup, then apply, inside one transaction ────────────────────────────────
 $backup_table = 'fx_journal_correction_backup_' . date('Ymd_His');
 $conn->begin_transaction();
 try {
     $conn->query("
-        CREATE TABLE `aluria`.`$backup_table` AS
+        CREATE TABLE `{$schema}`.`$backup_table` AS
         SELECT gjd.id, gjd.general_journal_id, gjd.account_code_id, gjd.amount AS amount_before, gjd.memo,
                gj.source_module, gj.source_document_id
-        FROM `aluria`.`general_journal_detail` gjd
-        JOIN `aluria`.`general_journal` gj ON gj.id = gjd.general_journal_id
+        FROM `{$schema}`.`general_journal_detail` gjd
+        JOIN `{$schema}`.`general_journal` gj ON gj.id = gjd.general_journal_id
         WHERE gjd.general_journal_id IN ($id_list)
     ");
     if ($conn->error) throw new Exception("Backup table failed: {$conn->error}");
 
     foreach ($updates as $detail_id => $new_amount) {
         $detail_id_sql = $conn->real_escape_string($detail_id);
-        $conn->query("UPDATE `aluria`.`general_journal_detail` SET amount = $new_amount WHERE id = '$detail_id_sql'");
+        $conn->query("UPDATE `{$schema}`.`general_journal_detail` SET amount = $new_amount WHERE id = '$detail_id_sql'");
         if ($conn->error) throw new Exception("Update failed for detail $detail_id: {$conn->error}");
     }
 
@@ -141,7 +154,7 @@ try {
     $notes_sql = $conn->real_escape_string($notes);
     $now = date('Y-m-d H:i:s');
     $conn->query("
-        INSERT INTO `aluria`.`audit_log` (id, company_id, module, reference_id, action, action_by, action_at, notes)
+        INSERT INTO `{$schema}`.`audit_log` (id, company_id, module, reference_id, action, action_by, action_at, notes)
         VALUES ('$log_id', 'cmp7738323d94503bbc', 'general_journal', 'BULK', 'fx_journal_correction_applied', 'migration', '$now', '$notes_sql')
     ");
 
@@ -152,7 +165,7 @@ try {
     exit(1);
 }
 
-echo "Applied. Backup table: aluria.$backup_table\n";
+echo "Applied. Backup table: {$schema}.$backup_table\n";
 echo "Audit log written.\n\n";
 
 echo "Re-checking...\n";

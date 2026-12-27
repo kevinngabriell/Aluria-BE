@@ -5,6 +5,8 @@ require_once __DIR__ . '/../helpers/rate_limit.php';
 require_once __DIR__ . '/../helpers/auth_log.php';
 require_once __DIR__ . '/../connection/db.php';
 require_once __DIR__ . '/../helpers/subscription.php';
+require_once __DIR__ . '/../helpers/email_verification.php';
+require_once __DIR__ . '/../helpers/password_timing.php';
 
 // Default: what can be bought online (sign-up). ?catalog=1 is the landing-page price list, which also
 // shows one-time plans (billing_cycle = 'one_time') that are sold through sales.
@@ -21,14 +23,19 @@ function ownerCheckout($conn, array $input): void {
         return;
     }
 
+    // One bucket with login (BE-CORE-22): a failed password check is logged as login_failed, so
+    // guesses against an email share the same quota whichever endpoint they go through.
+    // R2-BE-26: counted atomically before the password check. A correct password gives the units back below.
     $ip = getUserIP();
-    if (checkRateLimitByIP($conn, $ip, 'owner_checkout_failed', 10, 15) || checkRateLimitByEmail($conn, $email, 'owner_checkout_failed', 5, 15)) {
+    $ip_scope    = 'login_failed:ip:' . $ip;
+    $email_scope = 'login_failed:email:' . $email;
+    if (consumeRateLimit($conn, $ip_scope, 10, 15) || consumeRateLimit($conn, $email_scope, 5, 15)) {
         authResponse(429, 'Too many attempts. Please try again in 15 minutes.', 'RATE_001');
         return;
     }
 
     $stmt = $conn->prepare(
-        "SELECT u.user_id, u.password, u.account_status, u.company_id, r.role_name
+        "SELECT u.user_id, u.password, u.account_status, u.company_id, u.email_verified_at, r.role_name
          FROM " . CORE_SCHEMA . ".app_user u
          LEFT JOIN " . CORE_SCHEMA . ".app_role r ON r.app_role_id = u.app_role_id
          WHERE u.email = ? AND u.app_id = '" . APP_ID . "' LIMIT 1"
@@ -38,10 +45,21 @@ function ownerCheckout($conn, array $input): void {
     $user = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    // Same answer for unknown email and wrong password (no account enumeration).
+    // Same answer for unknown email and wrong password (no account enumeration). The dummy verify
+    // keeps the timing equal for unknown emails (BE-CORE-22).
+    if (!$user) {
+        password_verify($password, DUMMY_BCRYPT_HASH);
+    }
     if (!$user || !password_verify($password, $user['password'])) {
-        writeAuthLog($conn, 'owner_checkout_failed', $user['user_id'] ?? null, $email);
+        writeAuthLog($conn, 'login_failed', $user['user_id'] ?? null, $email);
         authResponse(401, 'Invalid email or password', 'AUTH_001');
+        return;
+    }
+    releaseRateLimit($conn, $ip_scope, 15);
+    releaseRateLimit($conn, $email_scope, 15);
+    // No payment link before the email is verified (BE-CORE-06): otherwise a fake sign-up could pay or trial without proof.
+    if (emailVerificationPending($user)) {
+        authResponse(403, 'Please verify your email address first.', 'EMAIL_001');
         return;
     }
     // Two cases may pay from the login screen: a sign-up that never paid (waiting_payment), and an
@@ -57,14 +75,13 @@ function ownerCheckout($conn, array $input): void {
     $company_id = mysqli_real_escape_string($conn, $user['company_id']);
     expireStaleSubscriptionPayments($conn, $company_id);
 
-    // Still-valid pending link: hand it back instead of failing with 409.
-    $result = mysqli_query($conn, "SELECT p.id AS payment_id, p.order_id, p.service_id, p.amount, p.status, p.payment_link_url, p.expires_at
+    // Still-valid pending transfer: hand it back (with the bank details) instead of failing with 409.
+    $result = mysqli_query($conn, "SELECT p.id AS payment_id, p.order_id, p.service_id, p.amount, p.status, p.expires_at
         FROM " . APP_SCHEMA . ".subscription_payment p
-        WHERE p.company_id = '$company_id' AND p.status = 'pending' AND p.payment_link_url IS NOT NULL LIMIT 1");
+        WHERE p.company_id = '$company_id' AND p.status = 'pending' LIMIT 1");
     $pending = $result ? mysqli_fetch_assoc($result) : null;
     if ($pending) {
-        $pending['amount'] = (int)$pending['amount'];
-        authResponse(200, 'Payment pending', null, $pending);
+        authResponse(200, 'Payment pending', null, subscriptionPaymentResponse($conn, $company_id, $pending));
         return;
     }
 
@@ -89,7 +106,7 @@ function ownerCheckout($conn, array $input): void {
         return;
     }
 
-    $result = startSubscriptionPayment($conn, $user['company_id'], $packages[0], $email);
+    $result = startSubscriptionPayment($conn, $user['company_id'], $packages[0], $user['user_id']);
     authResponse($result['code'], $result['message'], null, $result['data']);
 }
 
@@ -97,9 +114,9 @@ try {
     $conn   = getConn();
     $method = $_SERVER['REQUEST_METHOD'];
 
-    if ($action === 'plans' && $method === 'GET') {
+    if (route_action() === 'plans' && $method === 'GET') {
         listPublicPlans($conn);
-    } elseif ($action === 'owner-checkout' && $method === 'POST') {
+    } elseif (route_action() === 'owner-checkout' && $method === 'POST') {
         validateJsonContentType();
         ownerCheckout($conn, json_decode(file_get_contents('php://input'), true) ?? []);
     } else {

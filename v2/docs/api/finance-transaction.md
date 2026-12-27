@@ -112,7 +112,8 @@ Create a new finance transaction together with its detail lines (one or more GL 
 |-------|------|----------|-------------|
 | bank_account_id | string | Yes | Must reference an existing, non-deleted bank account in the company |
 | transaction_date | string (date) | Yes | — |
-| amount | number | Yes | Total transaction amount. Must equal the sum of `details[].amount` |
+| amount | number | Yes | Total transaction amount, dalam mata uang rekening bank. Must equal the sum of `details[].amount` |
+| exchange_rate | number | Conditional | Wajib dan harus > 0 kalau mata uang rekening bank bukan IDR (kurs ke IDR). Untuk rekening IDR diabaikan dan disimpan sebagai `1` (v77) |
 | details | array | Yes | Non-empty array of detail lines — see below |
 | finance_category_id | string | Yes | — |
 | voucher_number | string | No | — |
@@ -719,6 +720,8 @@ Soft-deletes the detail line (sets `deleted_at`) — it will no longer appear in
 - No enum-constrained fields exist on this module — `bank_account_id`, `account_code_id` (on detail lines), and `finance_category_id` are validated only for existence (bank account and account code) or presence (finance category), not against a fixed value list.
 - `bank_account_id` and `details[].account_code_id` must reference an existing, non-deleted record in the same company; `finance_category_id` is only checked for presence, not existence.
 - Header + detail creation is wrapped in a single database transaction — either the finance transaction and all its detail lines are created together, or nothing is saved.
+- **Jurnal saat approve (v77).** Voucher yang menjadi `posted` membentuk satu jurnal `general_journal` (`source_module = 'finance_transaction'`) dalam IDR, di transaksi approve yang sama. Sisi bank = `amount × exchange_rate` (debit untuk kas masuk, kredit untuk kas keluar). Sisi lawan = tiap detail × kurs. Selisih pembulatan masuk ke sisi lawan terbesar. Kalau jurnal gagal (rekening belum punya `account_code_id`, periode tertutup, kurs kosong untuk rekening valas), approve ditolak dengan `422` dan dokumen tetap belum posted.
+- **Rekening yang diarsipkan** (`bank_account.is_active = false`) tidak bisa dipakai untuk voucher baru: `409`.
 - **`SUM(details[].amount)` must equal `amount` on create**, or the request is rejected with `400 Sum of details.amount must equal amount`. This is only enforced at create time — `PUT` on the header and the details sub-resource endpoints do not re-check reconciliation after the fact.
 - create/update/delete write `audit_log` rows with action `created`/`updated`/`deleted`; approve writes `approved_owner` or `approved_treasury` depending on which slot was filled; reject writes `rejected`. Detail line sub-resource endpoints do not write their own audit_log rows. Query history via `GET /api/v2/audit-log?module=finance_transaction&reference_id={id}` — see the `audit-log` module doc.
 - **`created_by` and `updated_by` are now resolved to the acting user's full name** (`"First Last"`, joined from the core user directory), on every endpoint that returns a finance transaction or a finance transaction detail line — list, detail, and the nested `details` array. Previously these fields held the raw user ID; there is no separate `*_id` field for them, the resolved name **is** the value. `updated_by` is `null` until the record has actually been updated; `created_by` can be `null` only if the creating user has since been deleted.

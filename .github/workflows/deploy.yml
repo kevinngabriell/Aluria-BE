@@ -2,63 +2,189 @@ name: Deploy Venken API
 
 on:
   push:
-    branches: [main, "dev/release/v*"]
+    branches: [main]
+  # Pull requests run only the quality job (lint, tests, audit). The deploy jobs
+  # check github.ref, so they are skipped for pull_request runs.
+  pull_request:
+    branches: [main]
+
+# One deploy per branch at a time. Never cancel a running deploy: a cancelled
+# run can leave the server half-updated.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PROD_DIR: /home/ubuntu/apps/erpAPI-v.1.0
+  REQUIRED_PHP_EXTENSIONS: xml zip gd mbstring intl bcmath
 
 jobs:
+  # Runs on a GitHub-hosted runner, so pushed code never executes on the
+  # self-hosted server before it has passed these checks.
+  quality:
+    name: Lint, test, audit
+    runs-on: ubuntu-latest
+    # MySQL for the DB-backed security tests (tests/security). Runs only on the GitHub runner.
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: test-root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -ptest-root"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: xml, zip, gd, mbstring, intl, bcmath
+          tools: composer:v2
+          coverage: none
+
+      - name: Validate composer.json
+        run: composer validate --no-check-publish
+
+      - name: Install dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: PHP syntax check
+        run: find . -path ./vendor -prune -o -name '*.php' -print0 | xargs -0 -n1 php -l
+
+      # Same MySQL service as the PHPUnit step below. REQUIRE_DB_TESTS=1 turns an unreachable database
+      # into a failure instead of a silent SKIP (R2-BE-83). doc_flow_db_test.php is not run here: it checks
+      # the schema of a migrated dev or prod database, which this service does not have. Run it by hand:
+      # TEST_DB_NAME=aluria_dev php v2/tests/doc_flow_db_test.php
+      - name: Unit tests (CLI scripts, exit 0 = pass)
+        env:
+          REQUIRE_DB_TESTS: "1"
+          TEST_DB_HOST: 127.0.0.1
+          TEST_DB_PORT: "3306"
+          TEST_DB_USER: root
+          TEST_DB_PASS: test-root
+        run: |
+          for f in tests/*_test.php v2/tests/*_test.php; do
+            if [ "$f" = "v2/tests/doc_flow_db_test.php" ]; then
+              continue
+            fi
+            echo "== $f"
+            php "$f"
+          done
+
+      # Fails (does not skip) when MySQL is unreachable: REQUIRE_DB_TESTS=1.
+      - name: Security tests (PHPUnit, MySQL-backed)
+        env:
+          REQUIRE_DB_TESTS: "1"
+          TEST_DB_HOST: 127.0.0.1
+          TEST_DB_PORT: "3306"
+          TEST_DB_USER: root
+          TEST_DB_PASS: test-root
+        run: vendor/bin/phpunit
+
+      - name: Dependency audit
+        run: composer audit --no-dev
+
   deploy-prod:
+    name: Deploy production
+    needs: quality
     if: github.ref == 'refs/heads/main'
     runs-on: self-hosted
+    environment: production
+    timeout-minutes: 20
+    env:
+      HEALTH_URL: ${{ vars.HEALTH_URL }}
     steps:
       - name: Pull latest code
         run: |
-          sudo chown -R $USER:$USER /home/ubuntu/apps/erpAPI-v.1.0
-          git config --global --add safe.directory /home/ubuntu/apps/erpAPI-v.1.0
-          cd /home/ubuntu/apps/erpAPI-v.1.0
+          # .env is excluded: it stays root:www-data 640 (see Fix permissions).
+          sudo find "$PROD_DIR" -name .env -prune -o -exec chown "$USER:$USER" {} +
+          git config --global --add safe.directory "$PROD_DIR"
+          cd "$PROD_DIR"
+          # Remember the running commit so a failed deploy can roll back to it.
+          echo "PREV_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           git fetch origin main
           git reset --hard origin/main
           git clean -fd
 
-      - name: Install PHP extensions
+      - name: Ensure PHP extensions (apt only when one is missing)
         run: |
-          sudo apt-get install -y php8.3-xml php8.3-zip php8.3-gd php8.3-mbstring php8.3-intl php8.3-bcmath
-
-      - name: Install dependencies
-        run: |
-          cd /home/ubuntu/apps/erpAPI-v.1.0
-          composer install --no-dev --optimize-autoloader
-
-      - name: Fix permissions
-        run: |
-          sudo chown -R www-data:www-data /home/ubuntu/apps/erpAPI-v.1.0
-          sudo chmod -R 755 /home/ubuntu/apps/erpAPI-v.1.0
-
-  deploy-dev:
-    if: startsWith(github.ref, 'refs/heads/dev/release/v')
-    runs-on: self-hosted
-    steps:
-      - name: Pull latest code
-        run: |
-          sudo mkdir -p /home/ubuntu/apps/erpAPI-dev
-          sudo chown -R $USER:$USER /home/ubuntu/apps/erpAPI-dev
-          git config --global --add safe.directory /home/ubuntu/apps/erpAPI-dev
-          cd /home/ubuntu/apps/erpAPI-dev
-          if [ ! -d .git ]; then
-            git clone https://github.com/kevinngabriell/erpAPI-v.1.0.git .
+          missing=""
+          for ext in $REQUIRED_PHP_EXTENSIONS; do
+            php -m | grep -qix "$ext" || missing="$missing php8.3-$ext"
+          done
+          if [ -n "$missing" ]; then
+            sudo apt-get install -y $missing
           fi
-          git fetch origin "${GITHUB_REF#refs/heads/}"
-          git reset --hard "origin/${GITHUB_REF#refs/heads/}"
-          git clean -fd
-
-      - name: Install PHP extensions
-        run: |
-          sudo apt-get install -y php8.3-xml php8.3-zip php8.3-gd php8.3-mbstring php8.3-intl php8.3-bcmath
 
       - name: Install dependencies
         run: |
-          cd /home/ubuntu/apps/erpAPI-dev
-          composer install --no-dev --optimize-autoloader
+          cd "$PROD_DIR"
+          composer install --no-dev --optimize-autoloader --no-interaction
 
       - name: Fix permissions
+        if: always()
         run: |
-          sudo chown -R www-data:www-data /home/ubuntu/apps/erpAPI-dev
-          sudo chmod -R 755 /home/ubuntu/apps/erpAPI-dev
+          sudo chown -R www-data:www-data "$PROD_DIR"
+          sudo find "$PROD_DIR" -type d -exec chmod 755 {} +
+          sudo find "$PROD_DIR" -type f -perm -u+x -exec chmod 755 {} +
+          sudo find "$PROD_DIR" -type f ! -perm -u+x -exec chmod 644 {} +
+          # .env holds secrets: readable by PHP-FPM (www-data) only.
+          sudo find "$PROD_DIR" -name .env -type f -exec chown root:www-data {} \; -exec chmod 640 {} \;
+
+      # Migration gate: fails when a file in v2/migrations/ is pending or drifted
+      # (migration_status.php exits 1). Apply the migration and record it first.
+      # Runs as www-data because .env is readable by PHP-FPM only.
+      - name: Migration gate
+        run: sudo -u www-data php "$PROD_DIR/v2/scripts/migration_status.php"
+
+      - name: Reload PHP-FPM (flush opcache)
+        run: sudo systemctl reload php8.3-fpm
+
+      - name: Restart WebSocket daemon (loads ws-server.php code)
+        run: |
+          # The daemon is set up by hand per host. A host without it has no real-time push,
+          # which must not fail (and roll back) the whole release.
+          if ! systemctl cat notification-ws >/dev/null 2>&1; then
+            echo "::warning::notification-ws is not installed; restart skipped (see v2/docs/NOTIFICATION_CRON_WEBSOCKET_DEPLOY_GUIDE.md)"
+            exit 0
+          fi
+          sudo systemctl restart notification-ws
+          sudo systemctl is-active --quiet notification-ws
+
+      # HEALTH_URL (repository variable) = https://<host>/api/v2/health. Missing = the deploy fails here,
+      # so a release is never reported as healthy without a check. Failure rolls back (below).
+      - name: Health check
+        run: |
+          if [ -z "$HEALTH_URL" ]; then
+            echo "::error::vars.HEALTH_URL is not set. Set it to https://<host>/api/v2/health"
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 10 --retry 5 --retry-delay 3 "$HEALTH_URL" -o /dev/null
+
+      # Smoke test: the health endpoint must answer with status ok (DB reachable after the new code runs).
+      - name: Smoke test
+        run: |
+          body=$(curl --fail --silent --show-error --max-time 10 "$HEALTH_URL")
+          echo "$body" | grep -q '"status":"ok"' || { echo "::error::Smoke test failed: $body"; exit 1; }
+
+      # Runs only when an earlier step failed: restore the previous commit,
+      # its dependencies, permissions and services. Database migrations are NOT
+      # reverted here; they are applied by hand (see v2/docs/migrations/).
+      - name: Roll back to previous commit
+        if: failure() && env.PREV_SHA != ''
+        run: |
+          cd "$PROD_DIR"
+          sudo chown -R "$USER:$USER" .
+          git reset --hard "$PREV_SHA"
+          composer install --no-dev --optimize-autoloader --no-interaction
+          sudo chown -R www-data:www-data "$PROD_DIR"
+          sudo find "$PROD_DIR" -name .env -type f -exec chown root:www-data {} \; -exec chmod 640 {} \;
+          sudo systemctl reload php8.3-fpm
+          if systemctl cat notification-ws >/dev/null 2>&1; then sudo systemctl restart notification-ws; fi
+          echo "::warning::Rolled back to $PREV_SHA. Check migrations before retrying."

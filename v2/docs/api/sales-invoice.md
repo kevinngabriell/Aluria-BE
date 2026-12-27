@@ -18,6 +18,7 @@
 | DELETE | `/api/v2/sales-invoice/{id}` | Delete a sales invoice |
 | PATCH  | `/api/v2/sales-invoice/{id}/approve` | Approve a sales invoice |
 | PATCH  | `/api/v2/sales-invoice/{id}/reject` | Reject a sales invoice |
+| PUT    | `/api/v2/sales-invoice/{id}/revision` | Revise a rejected sales invoice atomically (header, items, status Draft) |
 | PATCH  | `/api/v2/sales-invoice/{id}/revise` | Move a rejected sales invoice back to Draft |
 | GET    | `/api/v2/sales-invoice/{id}/export` | Download the sales invoice as an `.xlsx` file |
 
@@ -25,7 +26,7 @@
 
 ### GET `/api/v2/sales-invoice/generate-number`
 
-Generate the next `invoice_display_number` for the authenticated company. This is a read-only preview — it does not reserve or persist the number; it is not guaranteed to remain the next number if another sales invoice is created in the meantime. Call it right before submitting the `POST` request.
+Generate the next `invoice_display_number` for the authenticated company. This is a read-only preview — it does not reserve or persist the number; it is not guaranteed to remain the next number if another sales invoice is created in the meantime. Optional query `invoice_date` (YYYY-MM-DD) sets the month/year in the preview. To get an allocated number, omit `invoice_display_number` from the `POST` body.
 
 Format: `{seq}/{company_code}-INV/{roman_month}/{year}` — e.g. `001/VIK-INV/VII/2026`. `seq` is a zero-padded 3-digit counter that resets to `001` at the start of each calendar month and is scoped per company; `company_code` is the authenticated company's code (`app_company.company_code`, uppercased); the month is a Roman numeral (`I`–`XII`).
 
@@ -133,7 +134,7 @@ Create a new sales invoice together with its items. Server-side sets `status_id`
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| invoice_display_number | string | Yes | Unique display number for the invoice |
+| invoice_display_number | string | No | Manual number (max 50 chars, unique per company). Omit to let the server allocate one using the month/year of `invoice_date` |
 | customer_id | string | Yes | Customer ID |
 | sales_order_id | string | Yes | Must reference an existing, non-deleted sales order in the same company |
 | invoice_date | string (date) | Yes | — |
@@ -279,7 +280,8 @@ Get detail of a single sales invoice, including its nested `items` array.
         "product_name": "Steel Rod 12mm",
         "quantity": 100,
         "unit_price": 50000,
-        "tax": 11,
+        "tax": 12,
+        "effective_tax": "11",
         "created_by": "Budi Santoso",
         "created_at": "2026-07-01 10:00:00",
         "updated_by": null,
@@ -488,6 +490,57 @@ Returned when the invoice's current status is not `Draft` — in particular, an 
 
 ---
 
+### PUT `/api/v2/sales-invoice/{id}/revision`
+
+Revise a rejected sales invoice in one atomic request: update the bill-to and ship-to addresses, then move it from `Rejected` back to `Draft`. Everything is written in a single database transaction. If any step fails, nothing is saved and the document stays `Rejected`.
+
+Use this instead of the separate `PUT` update → `PATCH .../revise` sequence. `PUT` is only allowed in `Draft`, so that sequence always fails for a `Rejected` document.
+
+Requires permission `sales_invoice.approve`. Quantity, price, and tax are not editable here: they come from the approved SO/SPPB/DO chain. Customer must still match the sales order (BE-TRX-16).
+
+#### Path parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| id | string | The sales invoice ID |
+
+#### Request body (`application/json`)
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| bill_to_address | string | Yes | Must not be empty |
+| ship_to_address | string | Yes | Must not be empty |
+
+| notes | string | No | Optional note recorded on the audit log entry |
+
+#### Response `200 OK`
+
+```json
+{
+  "status_code": 200,
+  "status_message": "Sales invoice revised successfully",
+  "data": []
+}
+```
+
+#### Response `400 Bad Request`
+
+Returned before any write for invalid input, and inside the transaction when an active item is missing from `items`. Nothing is saved.
+
+#### Response `404 Not Found`
+
+The sales invoice or one of its items was not found. Nothing is saved.
+
+#### Response `409 Conflict`
+
+The current status is not `Rejected`. Nothing is saved.
+
+#### Response `500 Internal Server Error`
+
+Unexpected database error, or the `Draft` status is not configured. Nothing is saved.
+
+---
+
 ### PATCH `/api/v2/sales-invoice/{id}/revise`
 
 Move a rejected sales invoice back to `Draft` status so it can be edited and resubmitted for approval. Only allowed when the invoice's current status is `Rejected`.
@@ -591,6 +644,7 @@ The filename's `invoice_display_number` has any character outside `[A-Za-z0-9_-]
 - Header + items creation is wrapped in a single database transaction — either the sales invoice and all its items are created together, or nothing is saved.
 - Create/update/delete write `audit_log` rows with action `created`/`updated`/`deleted` and module string `sales_invoice`; approve/reject/revise write `approved`/`rejected`/`revised`. Query this history via `GET /api/v2/audit-log?module=sales_invoice&reference_id={id}` — see the `audit-log` module doc.
 - The list endpoint (`GET /api/v2/sales-invoice`) does not include the nested `items` array; only the detail endpoint (`GET /api/v2/sales-invoice/{id}`) does. The create response only returns `sales_invoice_id`.
+- **Mata uang dan kurs (v77).** `currency_id` dan `kurs` diambil dari item order penjualan (`sales_order_item`) saat faktur dibuat. Satu order hanya boleh satu mata uang dan satu kurs, kalau tidak create ditolak dengan `422`. Kurs `NULL` berarti IDR. Baseline piutang (`finance_payment`) tetap dalam valas, sedangkan jurnal pengakuan dan laporan memakai IDR = total × kurs.
 - No enum constraints are enforced on any field other than `status_id`, which is server-resolved (see below) — never client-supplied.
 - **List and detail responses now include resolved names alongside their IDs** — `customer_name` (joined from `customer`), `so_display_number` (joined from `sales_order`), `do_display_number` (joined from `sales_delivery`), and `status_name` (joined from `sales_status`) are returned next to `customer_id`, `sales_order_id`, `sales_delivery_id`, and `status_id` respectively. The frontend no longer needs a separate lookup call just to display these values in a list or detail view; the IDs are still returned and still required for `PUT`/filter requests. `do_display_number` is `null` whenever `sales_delivery_id` is `null` (it's an optional link); the others may be `null` only if the referenced record was deleted.
 - **`created_by`, `updated_by`, and `approved_by` are now resolved to the acting user's full name** (`"First Last"`, joined from the core user directory), on both the sales invoice itself and its items. Previously `created_by`/`updated_by` held the raw user ID; there is no separate `*_id` field for them, the resolved name **is** the value. `updated_by`/`approved_by` are `null` until the record has actually been updated/approved; `created_by` can be `null` only if the creating user has since been deleted.

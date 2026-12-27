@@ -1,13 +1,17 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
+require_once __DIR__ . '/../../helpers/master_usage.php'; // BE-MST-07
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/cash_balance_snapshot.php'; // R2-BE-94
 
 function getAllCurrencies($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -16,13 +20,11 @@ function getAllCurrencies($conn, $params) {
         $where .= " AND (cur.currency_code LIKE '%$search%' OR cur.currency_name LIKE '%$search%')";
     }
 
-    $from = APP_SCHEMA . ".currency cur
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = cur.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = cur.updated_by";
+    $from = APP_SCHEMA . ".currency cur";
 
     $result       = mysqli_query($conn, "SELECT cur.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY cur.currency_code ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".currency cur WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -37,6 +39,7 @@ function getAllCurrencies($conn, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -45,6 +48,8 @@ function getAllCurrencies($conn, $params) {
 }
 
 function createCurrency($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'currency', $input);
     $required = ['currency_code', 'currency_symbol'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -72,22 +77,17 @@ function createCurrency($conn, $input, $username) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".currency (id, currency_code, currency_symbol, currency_name, created_by, created_at)
             VALUES ('$currency_id', '$currency_code', '$currency_symbol', $currency_name_sql, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Currency created successfully', ['currency_id' => $currency_id]);
-    } else {
-        jsonResponse(500, 'Failed to create currency', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Currency created successfully', ['currency_id' => $currency_id]);
 }
 
 function getDetailCurrency($conn, $currency_id) {
     $currency_id = mysqli_real_escape_string($conn, $currency_id);
 
-    $from   = APP_SCHEMA . ".currency cur
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = cur.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = cur.updated_by";
+    $from   = APP_SCHEMA . ".currency cur";
     $result = mysqli_query($conn, "SELECT cur.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE cur.id = '$currency_id' AND cur.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Currency not found');
@@ -98,6 +98,8 @@ function getDetailCurrency($conn, $currency_id) {
 }
 
 function updateCurrency($conn, $currency_id, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'currency', $input);
     $currency_id = mysqli_real_escape_string($conn, $currency_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".currency WHERE id = '$currency_id' AND deleted_at IS NULL LIMIT 1");
@@ -142,14 +144,17 @@ function updateCurrency($conn, $currency_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".currency SET " . implode(', ', $updates) . " WHERE id = '$currency_id'")) {
-        jsonResponse(200, 'Currency updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update currency', safeDbError($conn));
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".currency SET " . implode(', ', $updates) . " WHERE id = '$currency_id'");
+    // R2-BE-94: nama mata uang menentukan kurs voucher rekening IDR, jadi snapshot perusahaan yang memakai mata uang ini dibangun ulang.
+    $companies = mysqli_query($conn, "SELECT DISTINCT company_id FROM " . APP_SCHEMA . ".bank_account WHERE currency_id = '$currency_id'");
+    foreach (mysqli_fetch_all($companies, MYSQLI_ASSOC) as $c) {
+        cashBalanceRebuildIfBuilt($conn, $c['company_id']);
     }
+    jsonResponse(200, 'Currency updated successfully');
 }
 
 function deleteCurrency($conn, $currency_id, $username) {
+    $raw_currency_id = (string)$currency_id; // BE-MST-07: rujukan dicek dengan nilai mentah (prepared)
     $currency_id = mysqli_real_escape_string($conn, $currency_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".currency WHERE id = '$currency_id' AND deleted_at IS NULL LIMIT 1");
@@ -158,21 +163,22 @@ function deleteCurrency($conn, $currency_id, $username) {
         return;
     }
 
+    // BE-MST-07: mata uang yang sudah dipakai (rekening, dokumen, pelunasan) tidak boleh dihapus.
+    assertMasterNotInUse($conn, 'currency', 'currency_id', $raw_currency_id, 'Mata uang');
+
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".currency SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$currency_id'")) {
-        jsonResponse(200, 'Currency deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete currency', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".currency SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$currency_id'");
+    jsonResponse(200, 'Currency deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.currency.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -180,7 +186,7 @@ if (!$company_id) {
     exit;
 }
 
-$currency_id = !empty($action) ? $action : null;
+$currency_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -193,14 +199,14 @@ try {
                 getDetailCurrency($conn, $currency_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.currency.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updateCurrency($conn, $currency_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.currency.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deleteCurrency($conn, $currency_id, $username);
@@ -214,7 +220,7 @@ try {
                 getAllCurrencies($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.currency.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

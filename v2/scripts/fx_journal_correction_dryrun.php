@@ -11,11 +11,15 @@ if (PHP_SAPI !== "cli") { http_response_code(404); exit; }
  * prints a report. See fx_journal_correction_apply.php for the script that
  * actually writes the correction.
  *
- * Usage: php v2/scripts/fx_journal_correction_dryrun.php [--csv=out.csv] [--xlsx=out.xlsx] [--company=<company_id>]
+ * Usage: php v2/scripts/fx_journal_correction_dryrun.php [--csv=out.csv] [--xlsx=out.xlsx] [--company=<company_id>] [--host=<db_host>]
+ *
+ * Target DB = DB_HOST + APP_SCHEMA dari .env (BE-CORE-20). --host overrides DB_HOST for this run.
+ * The target is printed before the report runs.
  */
 
-require __DIR__ . '/../config.php';
+require_once __DIR__ . '/../config.php';
 require __DIR__ . '/../../vendor/autoload.php';
+require_once __DIR__ . '/../helpers/excel_export.php'; // BE-RPT-05: binder anti formula injection untuk xlsx
 require __DIR__ . '/fx_journal_correction_lib.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
@@ -23,12 +27,13 @@ use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 
-$opts = getopt('', ['csv:', 'xlsx:', 'company:']);
+$opts = getopt('', ['csv:', 'xlsx:', 'company:', 'host:']);
 $csv_path   = $opts['csv'] ?? null;
 $xlsx_path  = $opts['xlsx'] ?? null;
 $company_id = $opts['company'] ?? null;
 
-$conn = fxConnectProd();
+$conn = fxConnect($opts['host'] ?? null);
+echo "Target DB: " . fxTargetLabel($conn) . "\n\n";
 $rows = computeFxMismatchRows($conn, $company_id);
 
 // "clean" = safe to correct: either never flagged, or flagged but now confirmed by the client.
@@ -52,8 +57,9 @@ echo 'Total understatement on Hutang/Kas (corrected - posted), clean rows only: 
 
 if ($csv_path) {
     $fh = fopen($csv_path, 'w');
+    // Nilai teks dari database (nama partner, nomor invoice) bisa berupa formula; diberi prefix supaya tidak dieksekusi Excel.
     fputcsv($fh, array_keys($rows[0] ?? []), ',', '"', '\\');
-    foreach ($rows as $r) fputcsv($fh, $r, ',', '"', '\\');
+    foreach ($rows as $r) fputcsv($fh, array_map('csvSafeValue', $r), ',', '"', '\\');
     fclose($fh);
     echo "\nCSV written to $csv_path\n";
 }

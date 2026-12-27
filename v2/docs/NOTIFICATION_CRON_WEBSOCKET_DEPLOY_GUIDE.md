@@ -105,6 +105,38 @@ picked it up.
 
 ---
 
+## 1b. Crontab — WhatsApp outbox worker (every minute)
+
+The daily digest and the other WhatsApp notifications write rows to
+`notification_outbox` (status `pending`). The worker sends them through WAHA
+and retries on failure. Without this cron line, nothing is sent (see the v79
+migration note).
+
+```cron
+* * * * * flock -n /tmp/notification_outbox.lock php /home/ubuntu/apps/erpAPI-dev/v2/notification/outbox-worker.php >> /var/log/notification_outbox.log 2>&1
+```
+
+Use the same path as the deploy (`erpAPI-v.1.0` for prod). Create the log file
+with the `www-data` owner, as for the digest log. `flock -n` stops a second
+run from starting while the first is still sending.
+
+**Queue-age alert.** Alert when the oldest pending row is older than 10 minutes.
+This means the worker is stopped or WAHA is down. Run it from the monitoring
+system, not from cron, with read-only credentials:
+
+```sql
+SELECT COUNT(*) AS pending_rows,
+       TIMESTAMPDIFF(MINUTE, MIN(created_at), NOW()) AS oldest_age_minutes
+FROM <APP_SCHEMA>.notification_outbox
+WHERE status = 'pending';
+```
+
+Alert when `oldest_age_minutes > 10`. Rows stuck in `processing` for longer
+than the stale-lock window are reset to `pending` by the worker itself, so a
+long-lived `processing` row also means the worker is down.
+
+---
+
 ## 2. WebSocket daemon — systemd service
 
 `ws-server.php` is a long-running CLI daemon (Workerman), not a PHP-FPM
@@ -188,9 +220,11 @@ sudo journalctl -u notification-ws -n 100 --no-pager
 
 Only `WS_PORT` (9502) needs to be reachable from outside, and only via Nginx
 (section 3) — don't open it directly if Nginx is terminating TLS. Never open
-`WS_PUBLISH_PORT` (9503) to anything outside `127.0.0.1`; it has no auth and
-is meant to be written to only by local PHP-FPM requests via
-`pushWebSocketEvent()` in `v2/helpers/notification.php`.
+`WS_PUBLISH_PORT` (9503) to anything outside `127.0.0.1`. Publish lines are
+also checked against `WS_PUBLISH_SECRET` (set in `v2/.env` on the same host,
+e.g. `openssl rand -hex 32`); the daemon drops any line without the right
+secret, and `pushWebSocketEvent()` in `v2/helpers/notification.php` skips the
+push entirely when the secret is empty. Restart the WS service after changing it.
 
 ```bash
 sudo ufw status

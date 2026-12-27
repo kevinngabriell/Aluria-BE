@@ -1,58 +1,29 @@
 <?php
 
+require_once __DIR__ . '/../helpers/cash_balance_snapshot.php'; // R2-BE-94: saldo kas dari snapshot per bulan
+require_once __DIR__ . '/../helpers/gross_profit.php'; // laba kotor, sama dengan laporan HPP
+require_once __DIR__ . '/../helpers/report_summary.php'; // BE-07, BE-11: sumber omzet dan pembelian bersama
+require_once __DIR__ . '/../helpers/ar_ap_as_of.php'; // saldo piutang/hutang per tanggal
 function buildOverviewSummary($conn, $company_id, $ytd_from, $ytd_to) {
-    $revenue_result = mysqli_query($conn, "SELECT COALESCE(SUM(sii.quantity * sii.unit_price), 0) AS revenue
-        FROM " . APP_SCHEMA . ".sales_invoice si
-        JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
-          AND si.invoice_date BETWEEN '$ytd_from' AND '$ytd_to'");
-    $revenue_ytd = bcadd(mysqli_fetch_assoc($revenue_result)['revenue'], '0', 2);
+    // Omset bersih, sama dengan laporan omset (helpers/sales_revenue.php).
+    $revenue_ytd = salesRevenueTotal($conn, $company_id, $ytd_from, $ytd_to);
 
-    $margin_result = mysqli_query($conn, "SELECT
-            COALESCE(SUM(spi.price * spi.quantity), 0) AS revenue,
-            COALESCE(SUM(spi.landed_cost * spi.quantity), 0) AS cogs
-        FROM " . APP_SCHEMA . ".sales_profit sp
-        JOIN " . APP_SCHEMA . ".sales_profit_item spi ON spi.sales_profit_id = sp.id AND spi.deleted_at IS NULL
-        WHERE sp.company_id = '$company_id' AND sp.deleted_at IS NULL
-          AND sp.created_at BETWEEN '$ytd_from 00:00:00' AND '$ytd_to 23:59:59'");
-    $margin_row            = mysqli_fetch_assoc($margin_result);
-    $profit_revenue         = bcadd($margin_row['revenue'], '0', 2);
-    $profit_cogs            = bcadd($margin_row['cogs'], '0', 2);
-    $gross_margin_percent   = bccomp($profit_revenue, '0', 2) > 0 ? round((float)bcdiv(bcsub($profit_revenue, $profit_cogs, 2), $profit_revenue, 8) * 100, 2) : 0;
+    $gross_margin_percent = grossProfitTotals(grossProfitByMonth($conn, (string)$company_id, $ytd_from, $ytd_to))['margin_percent'];
 
     // Point-in-time balances — cash position and AR/AP are "as of now", not
     // scoped to the requested window, same convention as the dashboard's
     // cash_position/ar_ap_summary widgets and the ar-ap-report endpoint.
-    $cash_result = mysqli_query($conn, "SELECT COALESCE(SUM(ft.amount), 0) AS total
-        FROM " . APP_SCHEMA . ".bank_account ba
-        LEFT JOIN " . APP_SCHEMA . ".finance_transaction ft ON ft.bank_account_id = ba.id AND ft.deleted_at IS NULL
-        WHERE ba.company_id = '$company_id' AND ba.deleted_at IS NULL");
-    $cash_position = bcadd(mysqli_fetch_assoc($cash_result)['total'], '0', 2);
-
-    $ar_result = mysqli_query($conn, "SELECT COALESCE(SUM(outstanding), 0) AS total FROM (
-            SELECT MAX(fp.due_amount) - SUM(COALESCE(fp.paid_amount, 0)) AS outstanding
-            FROM " . APP_SCHEMA . ".finance_payment fp
-            WHERE fp.company_id = '$company_id' AND fp.customer_id IS NOT NULL AND fp.deleted_at IS NULL
-            GROUP BY fp.invoice_number
-            HAVING outstanding > 0
-        ) t");
-    $total_ar = bcadd(mysqli_fetch_assoc($ar_result)['total'], '0', 2);
-
-    $ap_result = mysqli_query($conn, "SELECT COALESCE(SUM(outstanding), 0) AS total FROM (
-            SELECT MAX(fp.due_amount) - SUM(COALESCE(fp.paid_amount, 0)) AS outstanding
-            FROM " . APP_SCHEMA . ".finance_payment fp
-            WHERE fp.company_id = '$company_id' AND fp.supplier_id IS NOT NULL AND fp.deleted_at IS NULL
-            GROUP BY fp.invoice_number
-            HAVING outstanding > 0
-        ) t");
-    $total_ap = bcadd(mysqli_fetch_assoc($ap_result)['total'], '0', 2);
+    // Semuanya per hari ini: kas dari buku kas semua rekening, AR/AP dari sumber laporan Piutang & Hutang.
+    $today         = date('Y-m-d');
+    $cash_position = cashBalanceTotal($conn, $company_id, $today);
+    $ar_ap         = arApAsOfTotals($conn, $company_id, $today);
 
     return [
         'revenue_ytd'          => $revenue_ytd,
         'gross_margin_percent' => $gross_margin_percent,
         'cash_position'        => $cash_position,
-        'total_ar'             => $total_ar,
-        'total_ap'             => $total_ap,
+        'total_ar'             => $ar_ap['ar'],
+        'total_ap'             => $ar_ap['ap'],
     ];
 }
 
@@ -62,26 +33,12 @@ function buildOverviewMonthly($conn, $company_id, $monthly_from, $monthly_to) {
         $months[$ym] = ['month' => $ym, 'revenue' => '0.00', 'purchase_spend' => '0.00'];
     }
 
-    $revenue_result = mysqli_query($conn, "SELECT DATE_FORMAT(si.invoice_date, '%Y-%m') AS ym,
-            SUM(sii.quantity * sii.unit_price) AS total
-        FROM " . APP_SCHEMA . ".sales_invoice si
-        JOIN " . APP_SCHEMA . ".sales_invoice_item sii ON sii.sales_invoice_id = si.id AND sii.deleted_at IS NULL
-        WHERE si.company_id = '$company_id' AND si.deleted_at IS NULL
-          AND si.invoice_date BETWEEN '$monthly_from' AND '$monthly_to'
-        GROUP BY ym LIMIT 100");
-    while ($row = mysqli_fetch_assoc($revenue_result)) {
-        if (isset($months[$row['ym']])) $months[$row['ym']]['revenue'] = bcadd($row['total'], '0', 2);
+    foreach (salesRevenueByMonth($conn, $company_id, $monthly_from, $monthly_to) as $ym => $revenue) {
+        if (isset($months[$ym])) $months[$ym]['revenue'] = $revenue;
     }
 
-    $purchase_result = mysqli_query($conn, "SELECT DATE_FORMAT(pi.invoice_date, '%Y-%m') AS ym,
-            SUM(pii.quantity * pii.unit_price) AS total
-        FROM " . APP_SCHEMA . ".purchase_invoice pi
-        JOIN " . APP_SCHEMA . ".purchase_invoice_item pii ON pii.purchase_invoice_id = pi.id AND pii.deleted_at IS NULL
-        WHERE pi.company_id = '$company_id' AND pi.deleted_at IS NULL
-          AND pi.invoice_date BETWEEN '$monthly_from' AND '$monthly_to'
-        GROUP BY ym LIMIT 100");
-    while ($row = mysqli_fetch_assoc($purchase_result)) {
-        if (isset($months[$row['ym']])) $months[$row['ym']]['purchase_spend'] = bcadd($row['total'], '0', 2);
+    foreach (purchaseSpendByMonth($conn, $company_id, $monthly_from, $monthly_to) as $ym => $spend) {
+        if (isset($months[$ym])) $months[$ym]['purchase_spend'] = $spend;
     }
 
     return array_values($months);
@@ -96,8 +53,9 @@ function getOverviewAnalytics($conn, $company_id, $params) {
     $monthly_from = mysqli_real_escape_string($conn, $monthly_from);
     $monthly_to   = mysqli_real_escape_string($conn, $monthly_to);
 
-    jsonResponse(200, 'Overview analytics found', [
+    // BE-94: mengembalikan data (bukan jsonResponse) supaya analytics/index.php bisa menyimpannya di cache.
+    return [
         'summary' => buildOverviewSummary($conn, $company_id, $ytd_from, $ytd_to),
         'monthly' => buildOverviewMonthly($conn, $company_id, $monthly_from, $monthly_to),
-    ]);
+    ];
 }

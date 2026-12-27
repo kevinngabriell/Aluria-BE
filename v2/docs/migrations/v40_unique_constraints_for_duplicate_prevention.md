@@ -1,6 +1,8 @@
 # Aluria Schema Addendum — v40: unique constraints for duplicate prevention (CRIT-12)
 
-Adds soft-delete-aware `UNIQUE` indexes to the 11 `APP_SCHEMA` tables that carry a business-facing document/party number, closing the race-condition gap where two concurrent `create{Thing}()` calls can generate the same display number and both insert successfully (the app-layer `SELECT … LIMIT 1` duplicate check is not atomic under concurrency). The database-level constraint makes the second insert fail with `1062` instead of silently creating a duplicate.
+> **Catatan BE-MIG-01 (2026-12-23):** `finance_payment` dikeluarkan dari v40. Index `uq_fp_invoice_active` dengan kunci `(company_id, invoice_number, deleted_flag)` menolak pembayaran cicilan kedua untuk invoice yang sama, karena modul pembayaran menyimpan banyak baris per invoice. Penggantinya ada di **v72**: `uq_fp_baseline_active (company_id, baseline_key)`, yang hanya mengunci baris baseline (`payment_date IS NULL`). v72 Langkah 1 juga melepas `uq_fp_invoice_active` jika sudah ada di dev. Usulan review untuk memakai `payment_number` tidak dipakai, karena `finance_payment` tidak punya kolom itu.
+
+Adds soft-delete-aware `UNIQUE` indexes to the 10 `APP_SCHEMA` tables that carry a business-facing document/party number, closing the race-condition gap where two concurrent `create{Thing}()` calls can generate the same display number and both insert successfully (the app-layer `SELECT … LIMIT 1` duplicate check is not atomic under concurrency). The database-level constraint makes the second insert fail with `1062` instead of silently creating a duplicate.
 
 ## Why a generated column, not `deleted_at` directly
 
@@ -30,7 +32,7 @@ This addendum maps the CRIT-12 spec's column names to the **actual** column name
 
 **`purchase_receive` is excluded from this migration.** It has no human-facing display/document-number column at all (`DESCRIBE`-equivalent via `v2/purchase/purchase-receive/index.php`: `id, company_id, purchase_order_id, supplier_id, receiving_date, ship_via_id, status_id, approved_by, created_by, created_at, updated_by, deleted_at`). It is identified by its `id` and FK-linked to `purchase_order_id`. A `(company_id, purchase_order_id, deleted_flag)` constraint would be **wrong** — multiple receives against one PO are legitimate (partial shipments). Adding a duplicate-prevention constraint here requires a prior migration to add and backfill a `receiving_number` column; that is a separate task and is **not** included here.
 
-Final constraint set (11 tables):
+Final constraint set (10 tables):
 
 | Table | Display column | Index name |
 |-------|---------------|------------|
@@ -44,7 +46,6 @@ Final constraint set (11 tables):
 | `supplier` | `supplier_name` | `uq_supplier_name_active` |
 | `product` | `product_code` | `uq_product_code_active` |
 | `finance_transaction` | `voucher_number` | `uq_ft_voucher_active` |
-| `finance_payment` | `invoice_number` | `uq_fp_invoice_active` |
 
 > `product.product_code` is nullable ([[v34]]), and `finance_transaction.voucher_number` / `finance_payment.invoice_number` may be `NULL` when the caller omits the field. `NULL` values in the unique index are distinct, so rows with no code/number are never blocked — only non-`NULL` active duplicates collide. This matches the app-layer duplicate checks, which also skip when the value is empty.
 
@@ -76,7 +77,7 @@ SELECT company_id, customer_name, COUNT(*) AS dup_count FROM aluria_dev.customer
 SELECT company_id, supplier_name, COUNT(*) AS dup_count FROM aluria_dev.supplier               WHERE deleted_at IS NULL AND supplier_name           IS NOT NULL GROUP BY company_id, supplier_name           HAVING COUNT(*) > 1;
 SELECT company_id, product_code, COUNT(*) AS dup_count FROM aluria_dev.product                 WHERE deleted_at IS NULL AND product_code            IS NOT NULL GROUP BY company_id, product_code            HAVING COUNT(*) > 1;
 SELECT company_id, voucher_number, COUNT(*) AS dup_count FROM aluria_dev.finance_transaction    WHERE deleted_at IS NULL AND voucher_number          IS NOT NULL GROUP BY company_id, voucher_number          HAVING COUNT(*) > 1;
-SELECT company_id, invoice_number, COUNT(*) AS dup_count FROM aluria_dev.finance_payment        WHERE deleted_at IS NULL AND invoice_number          IS NOT NULL GROUP BY company_id, invoice_number          HAVING COUNT(*) > 1;
+-- (finance_payment dikeluarkan, lihat BE-MIG-01) SELECT company_id, invoice_number, COUNT(*) AS dup_count FROM aluria_dev.finance_payment        WHERE deleted_at IS NULL AND invoice_number          IS NOT NULL GROUP BY company_id, invoice_number          HAVING COUNT(*) > 1;
 
 -- ----------------------------------------------------------------------------
 -- STEP 1 — add deleted_flag generated column + UNIQUE index per table.
@@ -187,6 +188,7 @@ SET @alter_sql := CASE
 END;
 PREPARE stmt FROM @alter_sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
+/* finance_payment DIKELUARKAN dari v40 (BE-MIG-01). Lihat catatan di atas.
 -- finance_payment (company_id, invoice_number, deleted_flag)
 SET @col_exists := (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE table_schema='aluria_dev' AND table_name='finance_payment' AND column_name='deleted_flag');
 SET @idx_exists := (SELECT COUNT(*) FROM information_schema.STATISTICS WHERE table_schema='aluria_dev' AND table_name='finance_payment' AND index_name='uq_fp_invoice_active');
@@ -196,6 +198,7 @@ SET @alter_sql := CASE
   ELSE 'ALTER TABLE aluria_dev.finance_payment ADD COLUMN deleted_flag TINYINT(1) GENERATED ALWAYS AS (IF(deleted_at IS NULL, 0, NULL)) VIRTUAL AFTER deleted_at, ADD UNIQUE KEY uq_fp_invoice_active (company_id, invoice_number, deleted_flag)'
 END;
 PREPARE stmt FROM @alter_sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+*/
 
 -- ----------------------------------------------------------------------------
 -- STEP 2 — VERIFICATION
@@ -206,17 +209,17 @@ SELECT table_name, column_name, generation_expression, extra
 FROM information_schema.COLUMNS
 WHERE table_schema='aluria_dev' AND column_name='deleted_flag'
 ORDER BY table_name;
--- Expect: 11 rows, GENERATION_EXPRESSION = IF(deleted_at IS NULL,0,NULL), EXTRA = 'VIRTUAL GENERATED'.
+-- Expect: 10 rows, GENERATION_EXPRESSION = IF(deleted_at IS NULL,0,NULL), EXTRA = 'VIRTUAL GENERATED'.
 
 SELECT table_name, index_name, non_unique
 FROM information_schema.STATISTICS
 WHERE table_schema='aluria_dev'
   AND index_name IN ('uq_po_display_active','uq_so_display_active','uq_pinv_display_active','uq_sinv_display_active',
                      'uq_sd_display_active','uq_sppb_display_active','uq_customer_name_active','uq_supplier_name_active',
-                     'uq_product_code_active','uq_ft_voucher_active','uq_fp_invoice_active')
+                     'uq_product_code_active','uq_ft_voucher_active')
 GROUP BY table_name, index_name, non_unique
 ORDER BY table_name;
--- Expect: 11 rows, non_unique = 0 for every row (unique).
+-- Expect: 10 rows, non_unique = 0 for every row (unique).
 
 -- 2b. Functional smoke: insert a second active row with a duplicate number → must fail with 1062.
 -- (Run from a throwaway transaction; roll back after. Do NOT leave test rows in the DB.)
@@ -228,7 +231,7 @@ ORDER BY table_name;
 -- ROLLBACK;
 ```
 
-**DEV note:** Step 0 (duplicate audit) returned 0 rows on every one of the 11 queries — no active duplicates existed in dev, so the `ADD UNIQUE KEY` statements applied cleanly. Re-run is a safe no-op: the `@idx_exists` branch short-circuits every block.
+**DEV note:** Step 0 (duplicate audit) returned 0 rows on every one of the 10 queries — no active duplicates existed in dev, so the `ADD UNIQUE KEY` statements applied cleanly. Re-run is a safe no-op: the `@idx_exists` branch short-circuits every block.
 
 ---
 
@@ -259,7 +262,7 @@ SET @sql := CONCAT('SELECT company_id, customer_name, COUNT(*) AS dup_count FROM
 SET @sql := CONCAT('SELECT company_id, supplier_name, COUNT(*) AS dup_count FROM ', @app_schema, '.supplier WHERE deleted_at IS NULL AND supplier_name IS NOT NULL GROUP BY company_id, supplier_name HAVING COUNT(*) > 1'); PREPARE q FROM @sql; EXECUTE q; DEALLOCATE PREPARE q;
 SET @sql := CONCAT('SELECT company_id, product_code, COUNT(*) AS dup_count FROM ', @app_schema, '.product WHERE deleted_at IS NULL AND product_code IS NOT NULL GROUP BY company_id, product_code HAVING COUNT(*) > 1'); PREPARE q FROM @sql; EXECUTE q; DEALLOCATE PREPARE q;
 SET @sql := CONCAT('SELECT company_id, voucher_number, COUNT(*) AS dup_count FROM ', @app_schema, '.finance_transaction WHERE deleted_at IS NULL AND voucher_number IS NOT NULL GROUP BY company_id, voucher_number HAVING COUNT(*) > 1'); PREPARE q FROM @sql; EXECUTE q; DEALLOCATE PREPARE q;
-SET @sql := CONCAT('SELECT company_id, invoice_number, COUNT(*) AS dup_count FROM ', @app_schema, '.finance_payment WHERE deleted_at IS NULL AND invoice_number IS NOT NULL GROUP BY company_id, invoice_number HAVING COUNT(*) > 1'); PREPARE q FROM @sql; EXECUTE q; DEALLOCATE PREPARE q;
+-- (finance_payment dikeluarkan, lihat BE-MIG-01) SET @sql := CONCAT('SELECT company_id, invoice_number, COUNT(*) AS dup_count FROM ', @app_schema, '.finance_payment WHERE deleted_at IS NULL AND invoice_number IS NOT NULL GROUP BY company_id, invoice_number HAVING COUNT(*) > 1'); PREPARE q FROM @sql; EXECUTE q; DEALLOCATE PREPARE q;
 
 -- ----------------------------------------------------------------------------
 -- STEP 1 — add deleted_flag + UNIQUE index per table (idempotent CASE guard).
@@ -367,6 +370,7 @@ SET @sql := CASE
 END;
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
+/* finance_payment DIKELUARKAN dari v40 (BE-MIG-01). Lihat catatan di atas.
 -- finance_payment
 SET @col_exists := (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE table_schema=@app_schema AND table_name='finance_payment' AND column_name='deleted_flag');
 SET @idx_exists := (SELECT COUNT(*) FROM information_schema.STATISTICS WHERE table_schema=@app_schema AND table_name='finance_payment' AND index_name='uq_fp_invoice_active');
@@ -376,15 +380,16 @@ SET @sql := CASE
   ELSE CONCAT('ALTER TABLE `', @app_schema, '`.finance_payment ADD COLUMN deleted_flag TINYINT(1) GENERATED ALWAYS AS (IF(deleted_at IS NULL, 0, NULL)) VIRTUAL AFTER deleted_at, ADD UNIQUE KEY uq_fp_invoice_active (company_id, invoice_number, deleted_flag)')
 END;
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+*/
 
 -- ----------------------------------------------------------------------------
 -- STEP 2 — VERIFICATION
 -- ----------------------------------------------------------------------------
 SET @sql := CONCAT('SELECT table_name, column_name, generation_expression, extra FROM information_schema.COLUMNS WHERE table_schema=''', @app_schema, ''' AND column_name=''deleted_flag'' ORDER BY table_name'); PREPARE q FROM @sql; EXECUTE q; DEALLOCATE PREPARE q;
--- Expect: 11 rows.
+-- Expect: 10 rows.
 
-SET @sql := CONCAT('SELECT table_name, index_name, non_unique FROM information_schema.STATISTICS WHERE table_schema=''', @app_schema, ''' AND index_name IN (''uq_po_display_active'',''uq_so_display_active'',''uq_pinv_display_active'',''uq_sinv_display_active'',''uq_sd_display_active'',''uq_sppb_display_active'',''uq_customer_name_active'',''uq_supplier_name_active'',''uq_product_code_active'',''uq_ft_voucher_active'',''uq_fp_invoice_active'') GROUP BY table_name, index_name, non_unique ORDER BY table_name'); PREPARE q FROM @sql; EXECUTE q; DEALLOCATE PREPARE q;
--- Expect: 11 rows, non_unique = 0.
+SET @sql := CONCAT('SELECT table_name, index_name, non_unique FROM information_schema.STATISTICS WHERE table_schema=''', @app_schema, ''' AND index_name IN (''uq_po_display_active'',''uq_so_display_active'',''uq_pinv_display_active'',''uq_sinv_display_active'',''uq_sd_display_active'',''uq_sppb_display_active'',''uq_customer_name_active'',''uq_supplier_name_active'',''uq_product_code_active'',''uq_ft_voucher_active'') GROUP BY table_name, index_name, non_unique ORDER BY table_name'); PREPARE q FROM @sql; EXECUTE q; DEALLOCATE PREPARE q;
+-- Expect: 10 rows, non_unique = 0.
 ```
 
 **Deploy order:** schema-first. The constraint is inert to existing code — the app-layer duplicate check still runs first and returns a `409` as before; the DB constraint is the safety net for the race window between that `SELECT` and the `INSERT`. Old code against the new schema is safe (the `deleted_flag` column is virtual and never referenced by app code). New code is not required for this migration to be effective. No code change blocks this deploy, but see the checklist for the `1062` handling note.
@@ -393,10 +398,10 @@ SET @sql := CONCAT('SELECT table_name, index_name, non_unique FROM information_s
 
 ## Post-migration checklist (both environments)
 
-- [ ] **Step 0 duplicate audit returned 0 rows on all 11 queries in prod before Step 1 ran.** If any returned rows, the `ADD UNIQUE KEY` would have failed with `errno 1062` — resolve the duplicates (merge or soft-delete the surplus active row) and re-run Step 1 for that table only (idempotent guard makes this safe).
-- [ ] Verification query 2a returns **11 `deleted_flag` rows** (one per target table, `VIRTUAL GENERATED`).
-- [ ] Verification query 2b returns **11 unique indexes** (`non_unique = 0`).
-- [ ] **App-layer `1062` handling:** every `create{Thing}()` in `v2/` that inserts into one of these 11 tables should catch `mysqli` errno `1062` and return `409 Duplicate` instead of `500`. Currently the app relies on its own pre-`INSERT` duplicate `SELECT`, which is not atomic under concurrency — the DB constraint is now the real guard. Auditing/updating the catch blocks is a **separate code task**, not part of this schema migration.
+- [ ] **Step 0 duplicate audit returned 0 rows on all 10 queries in prod before Step 1 ran.** If any returned rows, the `ADD UNIQUE KEY` would have failed with `errno 1062` — resolve the duplicates (merge or soft-delete the surplus active row) and re-run Step 1 for that table only (idempotent guard makes this safe).
+- [ ] Verification query 2a returns **10 `deleted_flag` rows** (one per target table, `VIRTUAL GENERATED`).
+- [ ] Verification query 2b returns **10 unique indexes** (`non_unique = 0`).
+- [ ] **App-layer `1062` handling:** every `create{Thing}()` in `v2/` that inserts into one of these 10 tables should catch `mysqli` errno `1062` and return `409 Duplicate` instead of `500`. Currently the app relies on its own pre-`INSERT` duplicate `SELECT`, which is not atomic under concurrency — the DB constraint is now the real guard. Auditing/updating the catch blocks is a **separate code task**, not part of this schema migration.
 - [ ] `purchase_receive` is intentionally excluded (no display-number column exists — see "Schema reconciliation note" above). A separate migration to add + backfill `receiving_number` is required before a constraint can be added there; tracked as a follow-up, not in this addendum.
 - [ ] Soft-deleting a record (setting `deleted_at` to a timestamp) flips `deleted_flag` to `NULL`, which removes it from the active-unique set — so a soft-deleted number can be reused on a new active record. Confirm this matches the business intent (it does for every module today — soft-delete means "gone", and reusing the number is desired, not a bug).
 - [ ] No role or permission changes involved — constraints are transparent to auth.

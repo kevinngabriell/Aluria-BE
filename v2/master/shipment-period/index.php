@@ -1,13 +1,15 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllShipmentPeriods($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -16,13 +18,11 @@ function getAllShipmentPeriods($conn, $params) {
         $where .= " AND sp.period_name LIKE '%$search%'";
     }
 
-    $from = APP_SCHEMA . ".shipment_period sp
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sp.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sp.updated_by";
+    $from = APP_SCHEMA . ".shipment_period sp";
 
     $result       = mysqli_query($conn, "SELECT sp.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY sp.sort_order ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".shipment_period sp WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -37,6 +37,7 @@ function getAllShipmentPeriods($conn, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -45,6 +46,8 @@ function getAllShipmentPeriods($conn, $params) {
 }
 
 function createShipmentPeriod($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'shipment_period', $input);
     $required = ['period_name', 'sort_order'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || (is_string($input[$field]) && trim($input[$field]) === '')) {
@@ -62,28 +65,23 @@ function createShipmentPeriod($conn, $input, $username) {
         return;
     }
 
-    $shipment_period_id = 'shp_' . uniqid();
+    $shipment_period_id = 'shp_' . bin2hex(random_bytes(10));
     $now                = date('Y-m-d H:i:s');
 
     $sql = "INSERT INTO " . APP_SCHEMA . ".shipment_period (id, period_name, sort_order, created_by, created_at)
             VALUES ('$shipment_period_id', '$period_name', $sort_order, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Shipment period created successfully', ['shipment_period_id' => $shipment_period_id]);
-    } else {
-        jsonResponse(500, 'Failed to create shipment period', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Shipment period created successfully', ['shipment_period_id' => $shipment_period_id]);
 }
 
 function getDetailShipmentPeriod($conn, $shipment_period_id) {
     $shipment_period_id = mysqli_real_escape_string($conn, $shipment_period_id);
 
-    $from   = APP_SCHEMA . ".shipment_period sp
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = sp.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = sp.updated_by";
+    $from   = APP_SCHEMA . ".shipment_period sp";
     $result = mysqli_query($conn, "SELECT sp.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE sp.id = '$shipment_period_id' AND sp.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Shipment period not found');
@@ -94,6 +92,8 @@ function getDetailShipmentPeriod($conn, $shipment_period_id) {
 }
 
 function updateShipmentPeriod($conn, $shipment_period_id, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'shipment_period', $input);
     $shipment_period_id = mysqli_real_escape_string($conn, $shipment_period_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".shipment_period WHERE id = '$shipment_period_id' AND deleted_at IS NULL LIMIT 1");
@@ -123,11 +123,8 @@ function updateShipmentPeriod($conn, $shipment_period_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".shipment_period SET " . implode(', ', $updates) . " WHERE id = '$shipment_period_id'")) {
-        jsonResponse(200, 'Shipment period updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update shipment period', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".shipment_period SET " . implode(', ', $updates) . " WHERE id = '$shipment_period_id'");
+    jsonResponse(200, 'Shipment period updated successfully');
 }
 
 function deleteShipmentPeriod($conn, $shipment_period_id, $username) {
@@ -141,19 +138,17 @@ function deleteShipmentPeriod($conn, $shipment_period_id, $username) {
 
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".shipment_period SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$shipment_period_id'")) {
-        jsonResponse(200, 'Shipment period deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete shipment period', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".shipment_period SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$shipment_period_id'");
+    jsonResponse(200, 'Shipment period deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.shipment_period.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -161,7 +156,7 @@ if (!$company_id) {
     exit;
 }
 
-$shipment_period_id = !empty($action) ? $action : null;
+$shipment_period_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -174,14 +169,14 @@ try {
                 getDetailShipmentPeriod($conn, $shipment_period_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.shipment_period.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updateShipmentPeriod($conn, $shipment_period_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.shipment_period.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deleteShipmentPeriod($conn, $shipment_period_id, $username);
@@ -195,7 +190,7 @@ try {
                 getAllShipmentPeriods($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.shipment_period.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

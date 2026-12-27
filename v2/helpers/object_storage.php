@@ -1,6 +1,7 @@
 <?php
 // Minimal S3-compatible object storage client (AWS Signature V4, path-style) for
-// the Cloudeka object storage. No SDK dependency — uses curl only.
+// any S3-compatible object storage (currently Cloudflare R2 via SumoPod; region "auto").
+// No SDK dependency — uses curl only.
 // Config comes from .env (never hard-code credentials):
 //   S3_ENDPOINT, S3_REGION, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY
 

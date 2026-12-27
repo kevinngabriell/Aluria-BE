@@ -1,13 +1,16 @@
 <?php
 
 require_once __DIR__ . '/../../general.php';
+require_once __DIR__ . '/../../helpers/master_usage.php'; // BE-MST-07
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05/06
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllUnitOfMeasures($conn, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -16,13 +19,11 @@ function getAllUnitOfMeasures($conn, $params) {
         $where .= " AND uom.uom_name LIKE '%$search%'";
     }
 
-    $from = APP_SCHEMA . ".unit_of_measure uom
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = uom.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = uom.updated_by";
+    $from = APP_SCHEMA . ".unit_of_measure uom";
 
     $result       = mysqli_query($conn, "SELECT uom.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE $where ORDER BY uom.uom_name ASC LIMIT $limit OFFSET $offset");
     $count_result = mysqli_query($conn, "SELECT COUNT(*) AS total FROM " . APP_SCHEMA . ".unit_of_measure uom WHERE $where");
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
@@ -37,6 +38,7 @@ function getAllUnitOfMeasures($conn, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -45,6 +47,8 @@ function getAllUnitOfMeasures($conn, $params) {
 }
 
 function createUnitOfMeasure($conn, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'unit_of_measure', $input);
     $required = ['uom_name'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -55,8 +59,9 @@ function createUnitOfMeasure($conn, $input, $username) {
 
     $uom_name = trim(mysqli_real_escape_string($conn, $input['uom_name']));
 
+    // BE-MST-06: faktor konversi harus > 0 dan disimpan sebagai DECIMAL (bukan float).
     $conversion_factor_sql = isset($input['conversion_factor']) && $input['conversion_factor'] !== ''
-        ? (float)$input['conversion_factor']
+        ? masterDecimal($input['conversion_factor'], 'conversion_factor', '0.000001')
         : 'NULL';
 
     $dup = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".unit_of_measure WHERE uom_name = '$uom_name' AND deleted_at IS NULL LIMIT 1");
@@ -71,22 +76,17 @@ function createUnitOfMeasure($conn, $input, $username) {
     $sql = "INSERT INTO " . APP_SCHEMA . ".unit_of_measure (id, uom_name, conversion_factor, created_by, created_at)
             VALUES ('$unit_of_measure_id', '$uom_name', $conversion_factor_sql, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Unit of measure created successfully', ['unit_of_measure_id' => $unit_of_measure_id]);
-    } else {
-        jsonResponse(500, 'Failed to create unit of measure', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    jsonResponse(201, 'Unit of measure created successfully', ['unit_of_measure_id' => $unit_of_measure_id]);
 }
 
 function getDetailUnitOfMeasure($conn, $unit_of_measure_id) {
     $unit_of_measure_id = mysqli_real_escape_string($conn, $unit_of_measure_id);
 
-    $from   = APP_SCHEMA . ".unit_of_measure uom
-            LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = uom.created_by
-            LEFT JOIN " . CORE_SCHEMA . ".app_user uu ON uu.user_id COLLATE utf8mb4_general_ci = uom.updated_by";
+    $from   = APP_SCHEMA . ".unit_of_measure uom";
     $result = mysqli_query($conn, "SELECT uom.*,
-            CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
-            CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
+            NULL AS created_by, /* BE-NIT-08: master global, nama user tidak ditampilkan */
+            NULL AS updated_by /* BE-NIT-08 */
             FROM $from WHERE uom.id = '$unit_of_measure_id' AND uom.deleted_at IS NULL LIMIT 1");
     if (!$result || mysqli_num_rows($result) === 0) {
         jsonResponse(404, 'Unit of measure not found');
@@ -97,6 +97,8 @@ function getDetailUnitOfMeasure($conn, $unit_of_measure_id) {
 }
 
 function updateUnitOfMeasure($conn, $unit_of_measure_id, $input, $username) {
+    $input = requireMasterInputObject($input);
+    masterTextLimits($conn, 'unit_of_measure', $input);
     $unit_of_measure_id = mysqli_real_escape_string($conn, $unit_of_measure_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".unit_of_measure WHERE id = '$unit_of_measure_id' AND deleted_at IS NULL LIMIT 1");
@@ -114,7 +116,9 @@ function updateUnitOfMeasure($conn, $unit_of_measure_id, $input, $username) {
     }
 
     if (isset($input['conversion_factor'])) {
-        $conversion_factor_sql = $input['conversion_factor'] !== '' ? (float)$input['conversion_factor'] : 'NULL';
+        $conversion_factor_sql = $input['conversion_factor'] !== ''
+            ? masterDecimal($input['conversion_factor'], 'conversion_factor', '0.000001')
+            : 'NULL';
         $updates[] = "conversion_factor = $conversion_factor_sql";
     }
 
@@ -127,14 +131,12 @@ function updateUnitOfMeasure($conn, $unit_of_measure_id, $input, $username) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".unit_of_measure SET " . implode(', ', $updates) . " WHERE id = '$unit_of_measure_id'")) {
-        jsonResponse(200, 'Unit of measure updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update unit of measure', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".unit_of_measure SET " . implode(', ', $updates) . " WHERE id = '$unit_of_measure_id'");
+    jsonResponse(200, 'Unit of measure updated successfully');
 }
 
 function deleteUnitOfMeasure($conn, $unit_of_measure_id, $username) {
+    $raw_unit_of_measure_id = (string)$unit_of_measure_id; // BE-MST-07
     $unit_of_measure_id = mysqli_real_escape_string($conn, $unit_of_measure_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".unit_of_measure WHERE id = '$unit_of_measure_id' AND deleted_at IS NULL LIMIT 1");
@@ -143,21 +145,22 @@ function deleteUnitOfMeasure($conn, $unit_of_measure_id, $username) {
         return;
     }
 
+    // BE-MST-07: UOM yang masih dirujuk item transaksi atau pesanan tidak boleh dihapus.
+    assertMasterNotInUse($conn, 'unit_of_measure', 'uom_id', $raw_unit_of_measure_id, 'Satuan');
+
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".unit_of_measure SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$unit_of_measure_id'")) {
-        jsonResponse(200, 'Unit of measure deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete unit of measure', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".unit_of_measure SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$unit_of_measure_id'");
+    jsonResponse(200, 'Unit of measure deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.unit_of_measure.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -165,7 +168,7 @@ if (!$company_id) {
     exit;
 }
 
-$unit_of_measure_id = !empty($action) ? $action : null;
+$unit_of_measure_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
@@ -178,14 +181,14 @@ try {
                 getDetailUnitOfMeasure($conn, $unit_of_measure_id);
                 break;
             case 'PUT':
-                if (!userHasPermission($conn, $app_role_id, 'master.unit_of_measure.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];
                 updateUnitOfMeasure($conn, $unit_of_measure_id, $input, $username);
                 break;
             case 'DELETE':
-                if (!userHasPermission($conn, $app_role_id, 'master.unit_of_measure.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 deleteUnitOfMeasure($conn, $unit_of_measure_id, $username);
@@ -199,7 +202,7 @@ try {
                 getAllUnitOfMeasures($conn, $_GET);
                 break;
             case 'POST':
-                if (!userHasPermission($conn, $app_role_id, 'master.unit_of_measure.manage')) {
+                if (!userHasPermission($conn, $app_role_id, 'platform.master.manage')) {
                     jsonResponse(403, 'You do not have permission to manage this master data');
                 }
                 $input = json_decode(file_get_contents('php://input'), true) ?? [];

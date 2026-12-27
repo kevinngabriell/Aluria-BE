@@ -64,11 +64,11 @@ Requires `analytics.overview.view`.
 }
 ```
 
-- `revenue_ytd` — `SUM(sales_invoice_item.quantity * unit_price)`, `sales_invoice.invoice_date` in the YTD window.
+- `revenue_ytd`, `monthly[].revenue` — omset, definisi sama dengan `/sales-report`: faktur di tanggal faktur, void dan retur menjadi pengurang di tanggalnya sendiri.
 - `gross_margin_percent` — from `sales_profit`/`sales_profit_item` (`price` vs `landed_cost`) in the YTD window, same method as `gross_margin_percent` on `/analytics/finance` and the dashboard's `profit_summary` widget.
-- `cash_position` — `SUM(finance_transaction.amount)` across all bank accounts. Point-in-time.
-- `total_ar` / `total_ap` — sum of all outstanding `finance_payment` balances (customer-linked / supplier-linked). Point-in-time.
-- `monthly[].purchase_spend` — `SUM(purchase_invoice_item.quantity * unit_price)`, `purchase_invoice.invoice_date` in that month.
+- `cash_position` — saldo Buku Kas semua rekening sampai hari ini, dalam IDR. Point-in-time.
+- `total_ar` / `total_ap` — total piutang dan hutang per hari ini, aturan sama dengan `/ar-ap-report`. Point-in-time.
+- `monthly[].purchase_spend` — belanja pembelian sebelum PPN dalam IDR (`helpers/purchase_spend.php`): faktur di bulan faktur, dikurangi void di bulan void dan retur di bulan retur. Sama dengan jurnal pembelian per bulan.
 
 ---
 
@@ -101,7 +101,8 @@ Requires `analytics.sales.view`.
 
 - `target_sales` — `sales_target.target_value` for the YTD window's year (`YEAR(to)`). `0` if no target row exists for that year.
 - `avg_order_value` — `total_sales_ytd / COUNT(DISTINCT sales_order_id invoiced in the window)`. `0` if no orders were invoiced.
-- `top_products` — top 10 by `SUM(quantity * unit_price)` from `sales_invoice_item`, grouped by `product_name` (denormalized text on the item row — there's no `product_id` FK on sales items).
+- `total_sales_ytd`, `monthly[].total_sales` — omset, definisi sama dengan `/sales-report`.
+- `top_products` — top 10 menurut omset, grouped by `product_name` (denormalized text on the item row — there's no `product_id` FK on sales items).
 - `funnel` — of sales orders **placed** (`so_date`) in the window, `so` is always `100`; `sppb`/`delivery`/`invoice` are the percentage of those orders that have at least one linked `sales_sppb`/`sales_delivery`/`sales_invoice` row (ever, not restricted to the window). Stops at invoice — does not include a `profit` stage (see Notes).
 
 ---
@@ -138,6 +139,7 @@ Requires `analytics.purchase.view`.
 }
 ```
 
+- Semua nilai belanja di tab ini memakai aturan yang sama dengan `purchase_spend` di `/analytics/overview`. Nilai satu baris bisa negatif kalau di rentang itu hanya ada void atau retur.
 - `avg_cycle_time_days` — mean `DATEDIFF(first purchase_receive.receiving_date, purchase_order.po_date)`, over POs whose **first** receipt fell in the window. `0` if no PO received its first receipt in the window.
 - `import_share_percent` / `monthly[].total_import` / `monthly[].total_local` — classified via `purchase_invoice.purchase_order_id → purchase_order.type_id → purchase_type.type_name`, matching `import`/`local` case-insensitively (same `str_contains` convention already used by the purchase-order export template picker). A `purchase_type` name containing neither word contributes to neither bucket.
 - `supplier_origin.country` — `supplier.supplier_origin_id → origin.origin_name` (the supplier's registered origin, not the PO's shipment `origin_id`), summed by invoiced purchase value in the window.
@@ -163,7 +165,7 @@ Requires `analytics.finance.view`.
       "gross_margin_percent": 16.55
     },
     "monthly": [
-      { "month": "2025-09", "revenue": 0, "cogs": 0, "net_profit": 0 }
+      { "month": "2025-09", "revenue": 0, "cogs": 0, "gross_profit": 0, "net_profit": 0 }
     ],
     "top_debtors": [
       { "partner_name": "PT Contoh Sejahtera", "outstanding": 5017761469.08 }
@@ -176,8 +178,9 @@ Requires `analytics.finance.view`.
 ```
 
 - `revenue` / `cogs` / `gross_profit` / `gross_margin_percent` — from `sales_profit`/`sales_profit_item` (`price` vs `landed_cost`), bucketed by `sales_profit.created_at` (not `sales_invoice.invoice_date` — see Notes), YTD window for `summary`, monthly window for `monthly`.
-- `monthly[].net_profit` — actually **gross profit** (`revenue - cogs`), not profit after operating expenses. See Notes.
-- `top_debtors` / `top_creditors` — top 10 partners by outstanding balance, aggregated from the same `finance_payment` base data `/ar-ap-report` uses, grouped by partner instead of by invoice. Point-in-time, not window-scoped.
+- `monthly[].gross_profit` — `revenue - cogs`, **bukan** laba setelah beban operasional. See Notes.
+- `monthly[].net_profit` — alias lama dengan nilai yang sama dengan `gross_profit`. Tetap ada agar klien lama tidak putus, tetapi namanya menyesatkan; jangan dipakai sebagai laba bersih. Akan dihapus setelah FE pindah ke `gross_profit`.
+- `top_debtors` / `top_creditors` — top 10 partners by outstanding balance, dari sumber yang sama dengan `/ar-ap-report` (`helpers/ar_ap_as_of.php`), grouped by partner instead of by invoice. Point-in-time, not window-scoped.
 
 ---
 

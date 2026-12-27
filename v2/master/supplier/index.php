@@ -2,12 +2,18 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/master_import.php'; // BE-GAP-03
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/finance_payment.php';
+require_once __DIR__ . '/../../helpers/master_input.php'; // BE-MST-05: input array/objek ditolak 422
+require_once __DIR__ . '/../../helpers/master_usage.php'; // BE-MST-07: guard pemakaian
+require_once __DIR__ . '/../../helpers/audit_log.php';    // BE-MST-07: audit before/after
 
 function getAllSuppliers($conn, $company_id, $params) {
-    $page   = max(1, (int)($params['page']  ?? 1));
-    $limit  = min(15, max(1, (int)($params['limit'] ?? 15)));
-    $offset = ($page - 1) * $limit;
+    $paging = resolveListPaging($params, MASTER_LIST_MAX_PAGE_SIZE);
+    $page   = $paging['page'];
+    $limit  = $paging['limit'];
+    $offset = $paging['offset'];
     $search = isset($params['search']) ? mysqli_real_escape_string($conn, $params['search']) : '';
     $search = str_replace(['%', '_'], ['\%', '\_'], $search);
 
@@ -21,10 +27,10 @@ function getAllSuppliers($conn, $company_id, $params) {
     }
 
     $outstanding_join = "LEFT JOIN (
-            SELECT supplier_id, SUM(due_amount - COALESCE(paid_amount, 0)) AS outstanding_amount
-            FROM " . APP_SCHEMA . ".finance_payment
-            WHERE company_id = '$company_id' AND supplier_id IS NOT NULL AND deleted_at IS NULL
-            GROUP BY supplier_id
+            SELECT party_id AS supplier_id, SUM(outstanding) AS outstanding_amount
+            FROM (" . financeInvoiceBalanceSql('supplier_id', $company_id) . ") b
+            WHERE b.outstanding > 0
+            GROUP BY party_id
         ) fpo ON fpo.supplier_id = s.id";
 
     $from = APP_SCHEMA . ".supplier s
@@ -54,6 +60,7 @@ function getAllSuppliers($conn, $company_id, $params) {
         'data'       => $data,
         'pagination' => [
             'total'       => $total,
+            'truncated'   => listTruncated($paging, $total),
             'page'        => $page,
             'limit'       => $limit,
             'total_pages' => (int)ceil($total / $limit),
@@ -61,7 +68,16 @@ function getAllSuppliers($conn, $company_id, $params) {
     ]);
 }
 
+// true/false = asal domestik atau tidak; null = asal tidak ditemukan. $origin_id harus sudah di-escape.
+function supplierOriginIsDomestic($conn, $origin_id) {
+    $res = mysqli_query($conn, "SELECT is_domestic FROM " . APP_SCHEMA . ".origin WHERE id = '$origin_id' AND deleted_at IS NULL LIMIT 1");
+    if (!$res || mysqli_num_rows($res) === 0) return null;
+    return (bool)(int)mysqli_fetch_assoc($res)['is_domestic'];
+}
+
 function createSupplier($conn, $input, $username, $company_id) {
+    $input    = requireMasterInputObject($input);
+    masterTextLimits($conn, 'supplier', $input); // R2-BE-105
     $required = ['supplier_name', 'supplier_origin_id'];
     foreach ($required as $field) {
         if (!isset($input[$field]) || is_string($input[$field]) && trim($input[$field]) === '') {
@@ -73,8 +89,8 @@ function createSupplier($conn, $input, $username, $company_id) {
     $supplier_name      = trim(mysqli_real_escape_string($conn, $input['supplier_name']));
     $supplier_origin_id = mysqli_real_escape_string($conn, $input['supplier_origin_id']);
 
-    $origin_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".origin WHERE id = '$supplier_origin_id' AND deleted_at IS NULL LIMIT 1");
-    if (mysqli_num_rows($origin_check) === 0) {
+    $origin_is_domestic = supplierOriginIsDomestic($conn, $supplier_origin_id);
+    if ($origin_is_domestic === null) {
         jsonResponse(404, 'Origin not found');
         return;
     }
@@ -88,6 +104,12 @@ function createSupplier($conn, $input, $username, $company_id) {
             return;
         }
         $supplier_currency_id_sql = "'$supplier_currency_id'";
+    }
+
+    // Asal luar negeri wajib punya mata uang (PO impor membutuhkannya untuk kurs dan dokumen ekspor).
+    if (!$origin_is_domestic && $supplier_currency_id_sql === 'NULL') {
+        jsonResponse(400, 'supplier_currency_id is required for a foreign origin');
+        return;
     }
 
     $supplier_term_id_sql = 'NULL';
@@ -139,11 +161,9 @@ function createSupplier($conn, $input, $username, $company_id) {
             (id, company_id, supplier_name, supplier_origin_id, supplier_address, supplier_phone, supplier_pic_name, supplier_pic_contact, supplier_currency_id, supplier_term_id, supplier_bank_information, npwp, tax_invoice_name, tax_invoice_address, created_by, created_at)
             VALUES ('$supplier_id', '$company_id', '$supplier_name', '$supplier_origin_id', $supplier_address_sql, $supplier_phone_sql, $supplier_pic_name_sql, $supplier_pic_contact_sql, $supplier_currency_id_sql, $supplier_term_id_sql, $supplier_bank_information_sql, $npwp_sql, $tax_invoice_name_sql, $tax_invoice_address_sql, '$username', '$now')";
 
-    if (mysqli_query($conn, $sql)) {
-        jsonResponse(201, 'Supplier created successfully', ['supplier_id' => $supplier_id]);
-    } else {
-        jsonResponse(500, 'Failed to create supplier', safeDbError($conn));
-    }
+    mysqli_query($conn, $sql);
+    insertAuditLog($conn, $company_id, 'supplier', $supplier_id, 'created', $username);
+    jsonResponse(201, 'Supplier created successfully', ['supplier_id' => $supplier_id]);
 }
 
 function getDetailSupplier($conn, $supplier_id, $company_id) {
@@ -165,11 +185,28 @@ function getDetailSupplier($conn, $supplier_id, $company_id) {
 }
 
 function updateSupplier($conn, $supplier_id, $input, $username, $company_id) {
-    $supplier_id = mysqli_real_escape_string($conn, $supplier_id);
+    $input           = requireMasterInputObject($input);
+    masterTextLimits($conn, 'supplier', $input); // R2-BE-105
+    $raw_supplier_id = (string)$supplier_id; // readAuditFields memakai prepared statement, jadi nilai mentah
+    $supplier_id     = mysqli_real_escape_string($conn, $supplier_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".supplier WHERE id = '$supplier_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($check) === 0) {
         jsonResponse(404, 'Supplier not found');
+        return;
+    }
+
+    // Asal luar negeri wajib punya mata uang. Dicek terhadap nilai efektif (setelah update),
+    // jadi mengubah asal atau mengosongkan mata uang sama-sama dicegah.
+    $current = mysqli_fetch_assoc(mysqli_query($conn, "SELECT supplier_origin_id, supplier_currency_id FROM " . APP_SCHEMA . ".supplier WHERE id = '$supplier_id' LIMIT 1"));
+    $effective_origin_id   = isset($input['supplier_origin_id'])
+        ? mysqli_real_escape_string($conn, trim((string)$input['supplier_origin_id']))
+        : (string)$current['supplier_origin_id'];
+    $effective_currency_id = array_key_exists('supplier_currency_id', $input)
+        ? trim((string)($input['supplier_currency_id'] ?? ''))
+        : (string)($current['supplier_currency_id'] ?? '');
+    if (supplierOriginIsDomestic($conn, $effective_origin_id) === false && $effective_currency_id === '') {
+        jsonResponse(400, 'supplier_currency_id is required for a foreign origin');
         return;
     }
 
@@ -290,15 +327,20 @@ function updateSupplier($conn, $supplier_id, $input, $username, $company_id) {
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".supplier SET " . implode(', ', $updates) . " WHERE id = '$supplier_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Supplier updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update supplier', safeDbError($conn));
-    }
+    // BE-MST-07: perubahan field bernilai dicatat before/after (rekening, pajak, mata uang, TOP).
+    $audit_fields = ['supplier_name', 'supplier_origin_id', 'supplier_address', 'supplier_phone', 'supplier_pic_name',
+        'supplier_pic_contact', 'supplier_currency_id', 'supplier_term_id', 'supplier_bank_information', 'npwp',
+        'tax_invoice_name', 'tax_invoice_address'];
+    $before = readAuditFields($conn, 'supplier', $raw_supplier_id, $company_id, $audit_fields);
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".supplier SET " . implode(', ', $updates) . " WHERE id = '$supplier_id' AND company_id = '$company_id'");
+    $after = readAuditFields($conn, 'supplier', $raw_supplier_id, $company_id, $audit_fields);
+    insertAuditLog($conn, $company_id, 'supplier', $raw_supplier_id, 'updated', $username, null, auditFieldDiff($before, $after));
+    jsonResponse(200, 'Supplier updated successfully');
 }
 
 function deleteSupplier($conn, $supplier_id, $username, $company_id) {
-    $supplier_id = mysqli_real_escape_string($conn, $supplier_id);
+    $raw_supplier_id = (string)$supplier_id;
+    $supplier_id     = mysqli_real_escape_string($conn, $supplier_id);
 
     $check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".supplier WHERE id = '$supplier_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($check) === 0) {
@@ -306,21 +348,23 @@ function deleteSupplier($conn, $supplier_id, $username, $company_id) {
         return;
     }
 
+    // R2-BE-104: supplier yang sudah dirujuk dokumen (PO, faktur, pembayaran) tidak boleh dihapus.
+    assertMasterNotInUse($conn, 'supplier', 'supplier_id', $raw_supplier_id, 'Supplier');
+
     $now = date('Y-m-d H:i:s');
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".supplier SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$supplier_id' AND company_id = '$company_id'")) {
-        jsonResponse(200, 'Supplier deleted successfully');
-    } else {
-        jsonResponse(500, 'Failed to delete supplier', safeDbError($conn));
-    }
+    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".supplier SET deleted_at = '$now', updated_by = '$username', updated_at = '$now' WHERE id = '$supplier_id' AND company_id = '$company_id'");
+    insertAuditLog($conn, $company_id, 'supplier', $raw_supplier_id, 'deleted', $username);
+    jsonResponse(200, 'Supplier deleted successfully');
 }
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
+requireMasterView(getConn(), $authUser['app_role_id'] ?? null, 'master.supplier.view', $_SERVER['REQUEST_METHOD']);
 $method      = $_SERVER['REQUEST_METHOD'];
 $company_id  = $authUser['company_id'] ?? null;
-$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$username    = currentActorId($authUser);
 $app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
@@ -328,14 +372,25 @@ if (!$company_id) {
     exit;
 }
 
-$supplier_id = !empty($action) ? $action : null;
+$supplier_id = !empty(route_action()) ? route_action() : null;
 
 try {
     $conn = getConn();
     $company_id = mysqli_real_escape_string($conn, $company_id);
     $username = mysqli_real_escape_string($conn, $username);
 
-    if ($supplier_id) {
+    // BE-GAP-03: import CSV (dry-run dulu) dan pemulihan supplier yang sudah dihapus.
+    if ($method === 'POST' && $supplier_id === 'import') {
+        if (!userHasPermission($conn, $app_role_id, 'master.supplier.create')) {
+            jsonResponse(403, 'You do not have permission to manage this master data');
+        }
+        handleMasterCsvImport($conn, 'supplier', json_decode(file_get_contents('php://input'), true) ?? [], $company_id, $username);
+    } elseif ($method === 'POST' && $supplier_id && route_param(4) === 'restore') {
+        if (!userHasPermission($conn, $app_role_id, 'master.supplier.update')) {
+            jsonResponse(403, 'You do not have permission to manage this master data');
+        }
+        handleMasterRestore($conn, 'supplier', $supplier_id, $company_id, $username);
+    } elseif ($supplier_id) {
         switch ($method) {
             case 'GET':
                 getDetailSupplier($conn, $supplier_id, $company_id);
@@ -373,6 +428,6 @@ try {
         }
     }
 
-} catch (Exception $e) {
+} catch (Throwable $e) {
     handleModuleException($e);
 }
