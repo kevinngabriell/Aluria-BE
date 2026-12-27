@@ -86,7 +86,7 @@ foreach (['APP_ID', 'CORE_SCHEMA', 'APP_SCHEMA'] as $required_env) {
             'status_message' => "$required_env must be configured in .env",
             'data'           => []
         ]);
-        exit;
+        exit(PHP_SAPI === 'cli' ? 1 : 0); // CLI: fail the migration gate and cron jobs
     }
 }
 
@@ -123,7 +123,7 @@ if (!defined('JWT_SECRET')) {
             'status_message' => 'JWT_SECRET_V2 must be configured with a minimum 32-character secret',
             'data'           => []
         ]);
-        exit;
+        exit(PHP_SAPI === 'cli' ? 1 : 0); // CLI: fail the migration gate and cron jobs
     }
     $legacy_secret = $_ENV['JWT_SECRET'] ?? getenv('JWT_SECRET') ?: '';
     if ($legacy_secret !== '' && hash_equals($legacy_secret, $jwt_secret)) {
@@ -134,7 +134,7 @@ if (!defined('JWT_SECRET')) {
             'status_message' => 'JWT_SECRET_V2 must differ from the legacy JWT_SECRET',
             'data'           => []
         ]);
-        exit;
+        exit(PHP_SAPI === 'cli' ? 1 : 0); // CLI: fail the migration gate and cron jobs
     }
     define('JWT_SECRET', $jwt_secret);
 }
@@ -149,7 +149,7 @@ if (!defined('OTP_PEPPER')) {
             'status_message' => 'OTP_PEPPER must be configured in .env',
             'data'           => []
         ]);
-        exit;
+        exit(PHP_SAPI === 'cli' ? 1 : 0); // CLI: fail the migration gate and cron jobs
     }
     define('OTP_PEPPER', $otp_pepper);
 }
