@@ -127,7 +127,7 @@ Added by `migrations/v67_transaction_write_permissions.md` (BE-TRX-03). Enforced
 | Finance | `finance_transaction`, `finance_payment`: `.create`, `.update`, `.delete`; `general_journal.view` |
 | Warehouse | `warehouse_transaction`, `warehouse_lot`, `reorder_point`: `.create`, `.update`, `.delete` |
 
-Only Business Owner holds these by default. Role grants for the other roles are still undecided.
+Role grants for the other eight tenant roles are in `migrations/v2.0.0/2026-12-27_role_permission_matrix.sql` (applied in dev and prod on 2026-12-27). Without that file only Business Owner holds most of these keys.
 
 ## HR and audit view keys
 
