@@ -90,6 +90,7 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
             'currency_id'      => null,
             'kurs'             => null,
             'purchase_order_id' => null,
+            'po_number'        => null,
         ];
         if ($is_new) {
             foreach (['uom_id', 'currency_id'] as $field) {
@@ -106,6 +107,8 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
                 if ($used_in_so !== null) { jsonResponse(409, "Purchase order sudah dipakai di Sales Order $used_in_so"); return; }
                 $row['purchase_order_id'] = $po_id;
             }
+            // Nomor PO manual (dikosongkan bila item memakai PO sumber).
+            $row['po_number'] = documentItemPoNumber($item['po_number'] ?? null, $row['purchase_order_id']);
         }
         $rows[] = $row;
     }
@@ -215,8 +218,8 @@ function reviseSalesOrderWithItems($conn, $sales_order_id, $input, $username, $c
                 $pid_sql  = $row['product']['product_id'] !== null ? "'" . mysqli_real_escape_string($conn, $row['product']['product_id']) . "'" : 'NULL';
                 $po_sql   = $row['purchase_order_id'] !== null ? "'" . mysqli_real_escape_string($conn, $row['purchase_order_id']) . "'" : 'NULL';
                 if (!mysqli_query($conn, "INSERT INTO " . APP_SCHEMA . ".sales_order_item
-                        (id, sales_order_id, purchase_order_id, product_id, product_name, quantity, uom_id, currency_id, unit_price, kurs, created_by, created_at)
-                        VALUES ('$new_id', '$id_sql', $po_sql, $pid_sql, '$name_sql', {$row['quantity']},
+                        (id, sales_order_id, purchase_order_id, po_number, product_id, product_name, quantity, uom_id, currency_id, unit_price, kurs, created_by, created_at)
+                        VALUES ('$new_id', '$id_sql', $po_sql, " . ($row['po_number'] !== null ? "'" . mysqli_real_escape_string($conn, $row['po_number']) . "'" : 'NULL') . ", $pid_sql, '$name_sql', {$row['quantity']},
                                 '" . mysqli_real_escape_string($conn, $row['uom_id']) . "',
                                 '" . mysqli_real_escape_string($conn, $row['currency_id']) . "',
                                 {$row['unit_price']}, {$row['kurs']}, '$user_sql', '$now')")) {

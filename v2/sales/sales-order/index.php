@@ -115,6 +115,7 @@ function createSalesOrder($conn, $input, $username, $company_id) {
     // PO sumber yang sudah dipakai SO aktif lain tidak boleh dipakai lagi (dicek sekali per PO).
     $checked_po_ids = [];
     foreach ($input['items'] as $item) {
+        documentItemPoNumber($item['po_number'] ?? null, $item['purchase_order_id'] ?? null); // validasi panjang sebelum transaksi
         $po_id = trim((string)($item['purchase_order_id'] ?? ''));
         if ($po_id === '' || isset($checked_po_ids[$po_id])) { continue; }
         $checked_po_ids[$po_id] = true;
@@ -197,6 +198,8 @@ function createSalesOrder($conn, $input, $username, $company_id) {
                 return;
             }
             $purchase_order_id_sql = isset($item['purchase_order_id']) && trim($item['purchase_order_id']) !== '' ? "'" . mysqli_real_escape_string($conn, $item['purchase_order_id']) . "'" : 'NULL';
+            $po_number              = documentItemPoNumber($item['po_number'] ?? null, $item['purchase_order_id'] ?? null);
+            $po_number_sql          = $po_number !== null ? "'" . mysqli_real_escape_string($conn, $po_number) . "'" : 'NULL';
 
             // product_id is optional; when provided it was already validated against
             // this company's product master above, and the item's product_name is
@@ -213,8 +216,8 @@ function createSalesOrder($conn, $input, $username, $company_id) {
             }
 
             $item_sql = "INSERT INTO " . APP_SCHEMA . ".sales_order_item
-                         (id, sales_order_id, purchase_order_id, product_name, product_id, quantity, uom_id, currency_id, unit_price, kurs, created_by, created_at)
-                         VALUES ('$item_id', '$sales_order_id', $purchase_order_id_sql, '$product_name', $product_id_sql, $quantity, '$uom_id', '$currency_id', $unit_price, $kurs, '$username', '$now')";
+                         (id, sales_order_id, purchase_order_id, po_number, product_name, product_id, quantity, uom_id, currency_id, unit_price, kurs, created_by, created_at)
+                         VALUES ('$item_id', '$sales_order_id', $purchase_order_id_sql, $po_number_sql, '$product_name', $product_id_sql, $quantity, '$uom_id', '$currency_id', $unit_price, $kurs, '$username', '$now')";
 
             if (!mysqli_query($conn, $item_sql)) {
                 throw new Exception(mysqli_error($conn));
@@ -579,7 +582,7 @@ function exportSalesOrder($conn, $sales_order_id, $company_id) {
     $sheet->setCellValue('F3', 'ALAMAT :');
     $sheet->setCellValue('G3', $sales_order['customer_address']);
     $sheet->setCellValue('F4', 'PO NO :');
-    $sheet->setCellValue('G4', $items[0]['po_display_number'] ?? '-');
+    $sheet->setCellValue('G4', $items[0]['po_display_number'] ?? $items[0]['po_number'] ?? '-');
     $sheet->setCellValue('A3', 'Tanggal :');
     $sheet->setCellValue('B3', formatIndonesianDate($sales_order['so_date']));
     $sheet->setCellValue('A4', 'PPN/NO PPN : ');

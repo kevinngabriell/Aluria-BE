@@ -106,3 +106,24 @@ function documentItemProduct($conn, string $company_id, $product_id): array {
         WHERE id = ? AND company_id = ? AND deleted_at IS NULL LIMIT 1", [$product_id, $company_id]);
     return ['product_id' => $product_id, 'product_name' => (string)($row['product_name'] ?? '')];
 }
+
+/**
+ * Nomor PO manual pada item Sales Order (kolom sales_order_item.po_number).
+ * Bila item memakai PO sumber (purchase_order_id terisi), nomor diambil dari PO itu, jadi
+ * kolom ini dikosongkan (null). Selain itu, nilai diketik user dipangkas; kosong berarti null.
+ * Mengembalikan string|null. Melebihi 100 karakter berarti 400.
+ */
+function documentItemPoNumber($raw, $purchase_order_id): ?string {
+    if ($purchase_order_id !== null && trim((string)$purchase_order_id) !== '') {
+        return null;
+    }
+    $value = trim((string)($raw ?? ''));
+    if ($value === '') {
+        return null;
+    }
+    if (mb_strlen($value) > 100) {
+        jsonResponse(400, 'po_number maksimal 100 karakter');
+        exit;
+    }
+    return $value;
+}

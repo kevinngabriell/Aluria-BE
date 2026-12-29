@@ -78,18 +78,21 @@ function createSalesOrderItem($conn, $sales_order_id, $input, $username, $compan
         $used_in_so = findActiveSalesOrderUsingPurchaseOrder($conn, $company_id, (string)$input['purchase_order_id'], $sales_order_id);
         if ($used_in_so !== null) { jsonResponse(409, "Purchase order sudah dipakai di Sales Order $used_in_so"); return; }
     }
+    // Nomor PO manual (kosong bila item memakai PO sumber).
+    $po_number     = documentItemPoNumber($input['po_number'] ?? null, $input['purchase_order_id'] ?? null);
+    $po_number_sql = $po_number !== null ? "'" . mysqli_real_escape_string($conn, $po_number) . "'" : 'NULL';
 
     $item_id = generateUUID();
     $now     = date('Y-m-d H:i:s');
 
     // Item hanya boleh diubah saat SO Rejected (dikunci lewat dokumen induk).
     withDocumentLock($conn, APP_SCHEMA . '.sales_order', APP_SCHEMA . '.sales_status', $sales_order_id, $company_id, ['Rejected'], 'Sales order', 'add items to',
-        function () use ($conn, $sales_order_id, $purchase_order_id_sql, $product_id_sql, $product_name, $quantity, $uom_id, $currency_id, $unit_price, $kurs, $item_id, $now, $username) {
+        function () use ($conn, $sales_order_id, $purchase_order_id_sql, $po_number_sql, $product_id_sql, $product_name, $quantity, $uom_id, $currency_id, $unit_price, $kurs, $item_id, $now, $username) {
             $so_sql   = mysqli_real_escape_string($conn, $sales_order_id);
             $user_sql = mysqli_real_escape_string($conn, $username);
             $sql = "INSERT INTO " . APP_SCHEMA . ".sales_order_item
-                    (id, sales_order_id, purchase_order_id, product_id, product_name, quantity, uom_id, currency_id, unit_price, kurs, created_by, created_at)
-                    VALUES ('$item_id', '$so_sql', $purchase_order_id_sql, $product_id_sql, '$product_name', $quantity, '$uom_id', '$currency_id', $unit_price, $kurs, '$user_sql', '$now')";
+                    (id, sales_order_id, purchase_order_id, po_number, product_id, product_name, quantity, uom_id, currency_id, unit_price, kurs, created_by, created_at)
+                    VALUES ('$item_id', '$so_sql', $purchase_order_id_sql, $po_number_sql, $product_id_sql, '$product_name', $quantity, '$uom_id', '$currency_id', $unit_price, $kurs, '$user_sql', '$now')";
             if (!mysqli_query($conn, $sql)) {
                 throw new Exception(mysqli_error($conn));
             }
