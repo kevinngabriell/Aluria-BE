@@ -4,6 +4,7 @@ require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/accounting_period.php';
 require_once __DIR__ . '/../../helpers/audit_log.php'; // insertAuditLog() dipakai saat tutup/buka periode
+require_once __DIR__ . '/../../helpers/month_end_checklist.php'; // assertPeriodCanBeClosed() dipakai saat menutup periode
 
 // BE-TRX-21: tutup dan buka periode akuntansi. Periode 'closed' menolak posting jurnal baru
 // (lihat assertAccountingPeriodOpen()). Setiap perubahan status dicatat di audit log.
